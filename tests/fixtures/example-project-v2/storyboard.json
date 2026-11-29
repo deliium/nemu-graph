@@ -1,0 +1,140 @@
+{
+  "schema_version": 2,
+  "id": "11111111-1111-4111-8111-111111111111",
+  "source": {"kind": "authored"},
+  "title": "NemuGraph Example Project",
+  "locale": "ja-JP",
+  "chapters": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "source": {"kind": "authored"},
+      "title": "雨の日の約束",
+      "scenes": [
+        {
+          "id": "20000000-0000-4000-8000-000000000001",
+          "source": {"kind": "authored"},
+          "intent": "雨のバス停で二人が再会する。",
+          "location_id": "80000000-0000-4000-8000-000000000003",
+          "beats": [
+            {
+              "id": "30000000-0000-4000-8000-000000000001",
+              "source": {"kind": "authored"},
+              "intent": "二人は雨の中で再会する。",
+              "spatial_state": {
+                "location_id": "80000000-0000-4000-8000-000000000003",
+                "placements": [
+                  {
+                    "character_id": "80000000-0000-4000-8000-000000000001",
+                    "appearance_variant_id": "80000000-0000-4000-8000-000000000002",
+                    "position": "画面左",
+                    "facing": "右"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "pages": [
+        {
+          "id": "40000000-0000-4000-8000-000000000001",
+          "source": {"kind": "authored"},
+          "canvas": {"width_px": 800, "height_px": 1200},
+          "reading_order": {
+            "direction": "rtl",
+            "panel_ids": [
+              "50000000-0000-4000-8000-000000000002",
+              "50000000-0000-4000-8000-000000000001"
+            ]
+          },
+          "panels": [
+            {
+              "id": "50000000-0000-4000-8000-000000000001",
+              "source": {"kind": "authored"},
+              "intent": "雨のバス停で二人が向かい合う。",
+              "beat_id": "30000000-0000-4000-8000-000000000001",
+              "camera": {"framing": "medium", "angle": "eye level", "movement": null},
+              "geometry": {
+                "x_px": 0,
+                "y_px": 0,
+                "width_px": 400,
+                "height_px": 300,
+                "z_index": 1
+              },
+              "dialogue": [
+                {
+                  "id": "60000000-0000-4000-8000-000000000001",
+                  "source": {"kind": "authored"},
+                  "text": "「待った？」",
+                  "kind": "speech",
+                  "speaker_id": "80000000-0000-4000-8000-000000000001"
+                }
+              ],
+              "sfx": [
+                {
+                  "id": "70000000-0000-4000-8000-000000000001",
+                  "source": {"kind": "authored"},
+                  "text": "ザアア",
+                  "meaning": "雨"
+                }
+              ]
+            },
+            {
+              "id": "50000000-0000-4000-8000-000000000002",
+              "source": {"kind": "authored"},
+              "intent": "右側のコマ。",
+              "beat_id": "30000000-0000-4000-8000-000000000001",
+              "camera": {"framing": "close", "angle": null, "movement": null},
+              "geometry": {
+                "x_px": 400,
+                "y_px": 0,
+                "width_px": 400,
+                "height_px": 300,
+                "z_index": 0
+              },
+              "dialogue": [
+                {
+                  "id": "60000000-0000-4000-8000-000000000002",
+                  "source": {"kind": "authored"},
+                  "text": "「ううん、今来たところ」",
+                  "kind": "speech",
+                  "speaker_id": "80000000-0000-4000-8000-000000000001"
+                }
+              ],
+              "sfx": []
+            }
+          ]
+        },
+        {
+          "id": "40000000-0000-4000-8000-000000000002",
+          "source": {"kind": "authored"},
+          "canvas": null,
+          "reading_order": {
+            "direction": "rtl",
+            "panel_ids": ["50000000-0000-4000-8000-000000000003"]
+          },
+          "panels": [
+            {
+              "id": "50000000-0000-4000-8000-000000000003",
+              "source": {"kind": "authored"},
+              "intent": "ページ2のコマ。",
+              "beat_id": null,
+              "camera": {"framing": "wide", "angle": null, "movement": null},
+              "geometry": null,
+              "dialogue": [
+                {
+                  "id": "60000000-0000-4000-8000-000000000003",
+                  "source": {"kind": "authored"},
+                  "text": "「また明日」",
+                  "kind": "speech",
+                  "speaker_id": "80000000-0000-4000-8000-000000000001"
+                }
+              ],
+              "sfx": []
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

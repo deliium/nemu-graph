@@ -7,7 +7,10 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from support import asset_manifest, two_page_project
 
+from nemu_graph.domain.editor_map import EditorMap
+from nemu_graph.domain.project import Project
 from nemu_graph.domain.revisions import ProjectDescriptor, RevisionManifest
 from nemu_graph.domain.storyboard import Storyboard
 from nemu_graph.errors import StorageError
@@ -135,3 +138,35 @@ def test_graph_reads_a_real_published_revision_without_writing(tmp_path: Path) -
         page_count=1,
     )
     assert store.head_revision_id() == head_before == REVISION_1
+
+
+class _PassingVerifier:
+    def verify(self, ref: object) -> None:
+        del ref
+
+    def verify_catalog_blob(self, ref: object) -> None:
+        del ref
+
+
+def test_graph_counts_pages_for_a_published_v2_revision(tmp_path: Path) -> None:
+    workspace, store = _real_store(tmp_path)
+    project = two_page_project()
+    assets = asset_manifest(project, revision_id=REVISION_1)
+    editor = EditorMap(schema_version=1, project_id=project.id, revision_id=REVISION_1)
+
+    store.project_revision_transaction(None, _PassingVerifier()).commit(
+        REVISION_1,
+        project,
+        assets,
+        editor,
+        origin="artist",
+    )
+    status = run_project_status(store)
+
+    assert status == ProjectStatus(
+        project_id=_descriptor().project_id,
+        head_revision_id=REVISION_1,
+        page_count=2,
+    )
+    assert isinstance(store.load_revision(REVISION_1)[1], Project)
+    assert workspace.root.joinpath(".nemu", "state.sqlite3").is_file()

@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from uuid import UUID
 
+from nemu_graph.domain.project import Project
 from nemu_graph.services.ports import ProjectStore
 
 _LOGGER = logging.getLogger("nemu_graph.services.projects")
@@ -26,8 +27,11 @@ def inspect_project(store: ProjectStore) -> ProjectStatus:
     if head is None:
         page_count = 0
     else:
-        _, storyboard = store.load_revision(head)
-        page_count = len(storyboard.pages)
+        _, document = store.load_revision(head)
+        if isinstance(document, Project):
+            page_count = sum(len(chapter.pages) for chapter in document.chapters)
+        else:
+            page_count = len(document.pages)
 
     context: dict[str, object] = {
         "event": "project_inspected",

@@ -1,9 +1,13 @@
+[Back to README](../README.md) · [Project Format →](project-format.md)
+
 # NemuGraph Architecture
 
 ## Status
 
-Foundation milestone (`v1-01`). The Core installs and runs offline. Composition,
-export, the localhost API, and the Krita plugin are reserved boundaries only.
+Domain and persistence milestone (`v1-02`). The Core installs, runs offline, and
+publishes versioned v2 creative snapshots with visual-bible/asset and editor-map
+sidecars. Composition, export, the localhost API, and the Krita plugin remain
+reserved boundaries only.
 
 ## Process model
 
@@ -58,26 +62,36 @@ from the location of `.env`.
 |---|---|
 | `project.json` | Workspace descriptor: schema version, project ID, display title. |
 | `scripts/`, `knowledge/` | Artist-authored input and references. |
-| `visual-bible/`, `visual-bible/concepts/` | Artist-authored notes and concept assets. |
+| `visual-bible/`, `visual-bible/concepts/` | Artist-authored notes, explicit Markdown sources, and concept assets. |
 | `storyboard/revisions/<revision_id>/storyboard.json` | Core-owned immutable creative snapshot. |
-| `storyboard/revisions/<revision_id>/manifest.json` | Core-owned sidecar: revision/parent IDs, storyboard digest, ordered asset refs. |
+| `storyboard/revisions/<revision_id>/manifest.json` | Core-owned sidecar: revision/parent IDs, storyboard digest, ordered asset refs (v1) or revision identity/origin/reviews and three sidecar digests (v2). |
+| `storyboard/revisions/<revision_id>/assets.json` | Core-owned v2 sidecar: normalized sources, visual-bible catalog, immutable artifact metadata. |
+| `storyboard/revisions/<revision_id>/editor-map.json` | Core-owned v2 sidecar: ORA and artist working-document associations, tagged layer/group bindings. |
 | `renders/` | Generated render files. |
 | `pages/layered/` | Generated layered SVG/OpenRaster assets. |
 | `pages/exported/` | Generated flattened/exported pages. |
-| `krita/` | Artist-owned `.kra` working files. Core only creates the directory. |
+| `krita/` | Artist-owned `.kra` working files. Core only creates the directory and never reads or writes file bytes. |
+| `.nemu/assets/` | Immutable generated reference/concept blobs addressed by blob ID plus digest. |
 | `.nemu/state.sqlite3` | SQLite publication and head state, local to the project. |
 
 ### Data ownership
 
-- **Storyboard JSON** owns creative structure: pages, panels, descriptions,
-  dialogue, and reading order. It contains no revision IDs, file paths, or raster
-  data.
-- **Sidecar manifests** own revision identity, parent linkage, storyboard
-  checksum, and generated artifact references (ID, kind, canonical path, SHA-256).
+- **Storyboard JSON** owns creative structure: chapters, scenes, beats, pages,
+  panels, descriptions/intent, camera direction, geometry, dialogue, SFX, and
+  explicit panel reading order. It contains no revision IDs, file paths, prompts,
+  media bytes, or raster data.
+- **V2 sidecars** own revision identity, parent linkage, origin, reviews,
+  normalized source provenance, the visual-bible catalog, ordered immutable
+  artifact references (ID, kind, canonical path, SHA-256), and explicit
+  ORA/`.kra`/layer associations. A mapping is data, not a convention that layer
+  names encode panel IDs.
 - **SQLite** owns publication state, the current head, and revision lookup rows.
   Only rows committed here are visible through the store.
-- **`.kra` files** own manual artist edits. Generated references cannot point at
-  them.
+- **`.kra` files** own manual artist edits and are never read or written by Core.
+  Generated references cannot point at them.
+
+Canonical JSON is UTF-8, sorted-key, compact, and newline-terminated. Manifest
+artifact refs and semantic arrays are ordered; list order is meaningful.
 
 Canonical JSON is UTF-8, sorted-key, compact, and newline-terminated. Manifest
 artifact refs are ordered; list order is meaningful.
@@ -88,9 +102,10 @@ A revision transaction is a scoped compare-and-swap, not a generic unit of work:
 
 ```
 validate current state
-  -> verify artifacts through ArtifactStore.read()
+  -> verify artifacts through the injected verifier
   -> publish immutable manifest.json
   -> publish immutable storyboard.json
+  -> publish assets.json and editor-map.json (v2 only)
   -> insert revision row and update head under BEGIN IMMEDIATE
   -> commit SQLite
 ```
@@ -105,13 +120,25 @@ validate current state
   rolls back SQLite; the revision remains invisible because no row exists.
   Orphan files are retained for future explicit recovery tooling.
 - An identical retry may finish publication while the expected head still
-  matches. If another revision advanced the head, the caller must rebase and use
-  a new ID.
-- Replaying an already committed ID returns the stored manifest only when
-  parent, canonical storyboard bytes, and ordered artifact refs match. A
-  different payload with the same ID is a conflict.
+  matches. Replaying an already committed ID returns the stored manifest only
+  when version, canonical payload, origin, and reviews match (v1: ordered
+  artifact refs). The stored parent remains authoritative, so a committed replay
+  succeeds even when the caller supplies a later or absent `expected_head`; the
+  supplied head guards only initial or orphan publication. If another revision
+  advanced the head before the publication became visible, the caller must
+  rebase and use a new ID.
 - There is no automatic fallback to older or corrupted data, and no
   cross-filesystem atomicity promise.
+
+### Read paths
+
+`SQLiteProjectStore.open` is the initializing/write entrypoint: it creates the
+database only when no publication history exists. `open_existing` opens the
+descriptor and an existing regular database read-only, never bootstraps, and
+returns an inspection-only store whose write entrypoints fail with
+`storage_error`. Reads dispatch on the manifest version, require canonical bytes
+and matching digests for v2, validate all sidecar links, and never fall back to
+an older head or an empty sidecar.
 
 ### Local filesystem assumptions
 
@@ -140,8 +167,11 @@ independent.
   metadata but are not claimed as tested.
 - SQLite: `>=3.35` in tested environments; only basic transactions, constraints,
   PRAGMAs, and SQLite features available in that version are used.
-- JSON schemas: version 1 only. Unknown or missing versions are rejected; no
-  migration exists before schema v2.
+- JSON schemas: creative documents support v1 (read-only, migrated in memory)
+  and v2 (canonical). V2 revision manifests and both v2 sidecars are schema v1.
+  Unknown or missing versions are rejected; future breaking shapes require a new
+  explicit version, a pure sequential migration with validated inputs, and a
+  reader-first rollout. V1 bytes are never rewritten on read.
 - SQLite: `user_version = 1`; unknown versions are rejected.
 - Future HTTP API: major 1; additive fields tolerated; breaking changes require
   `/v2`. Clients check the major before use.
@@ -177,3 +207,12 @@ non-secret IDs. Tokens, query strings, paths, and payload contents are excluded.
 
 See [ADR 0001](adr/0001-standalone-core.md) and the
 [future Krita contract](krita-contract.md).
+
+## See Also
+
+- [Project Format and Compatibility](project-format.md) — exact on-disk schemas,
+  migration, paths, and ownership.
+- [Future Krita and Localhost Contract](krita-contract.md) — editor boundary and
+  mapping sidecar.
+- [ADR 0001: standalone Core](adr/0001-standalone-core.md) — rationale for the
+  process and storage boundaries.

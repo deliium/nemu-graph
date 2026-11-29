@@ -5,8 +5,9 @@ Core is a standalone Python process that owns creative structure, revisions,
 generation boundaries, and future composition. Krita remains the editor; the
 Core does not embed a canvas or GUI.
 
-This repository currently contains the foundation milestone: an installable
-offline Core, typed configuration, JSON/SQLite local storage, a read-only
+This repository contains the foundation and domain/persistence milestones: an
+installable offline Core, typed configuration, versioned v2 creative and sidecar
+schemas, JSON/SQLite local storage with v1 read-through migration, a read-only
 LangGraph status workflow, and a replaceable DeepSeek adapter. There is no
 renderer, localhost server, Krita plugin, export pipeline, or custom UI yet.
 
@@ -67,26 +68,32 @@ Storage uses an explicitly selected project root:
 
 ```
 project/
-  project.json                     # workspace identity/display title
+  project.json                     # workspace identity/display title (schema v1)
   scripts/                         # artist-authored input
-  knowledge/                       # artist-authored references
-  visual-bible/                    # notes
+  knowledge/                       # artist-authored references / Markdown sources
+  visual-bible/                    # artist-authored notes and Markdown sources
   visual-bible/concepts/           # concept assets
   storyboard/revisions/<id>/       # Core-owned immutable snapshots + sidecars
   renders/                         # generated render files
   pages/layered/                   # generated layered SVG/OpenRaster assets
   pages/exported/                  # generated exports
   krita/                           # artist-owned .kra working files (never written)
+  .nemu/assets/                    # immutable reference/concept blobs
   .nemu/state.sqlite3              # publication and head state
 ```
 
 Creative structure lives in `storyboard/revisions/<revision_id>/storyboard.json`.
-Sidecar `manifest.json` files own revision identity, parent linkage, checksums,
-and generated asset references. SQLite owns publication and head state. Artist
-`.kra` files are never written, replaced, deleted, or synchronized by Core.
+A published v2 revision also has `assets.json` (visual-bible catalog, source
+provenance, immutable artifact metadata) and `editor-map.json` (ORA/`.kra`
+associations and tagged layer/group bindings). `manifest.json` binds all three
+sidecars by digest. SQLite owns publication and head state. Artist `.kra` files
+are never written, replaced, deleted, or synchronized by Core.
 
-A small valid fixture lives in
-[tests/fixtures/example-project](tests/fixtures/example-project).
+A small v1 fixture lives in
+[tests/fixtures/example-project](tests/fixtures/example-project), and a
+two-page v2 authoring fixture with Markdown visual-bible sources lives in
+[tests/fixtures/example-project-v2](tests/fixtures/example-project-v2). The
+format contract is in [docs/project-format.md](docs/project-format.md).
 
 ## Development
 
@@ -102,9 +109,13 @@ credentials, model downloads, services, or live AI requests are required.
 
 ## Documentation
 
-- [Architecture](docs/architecture.md)
-- [ADR 0001: standalone Core](docs/adr/0001-standalone-core.md)
-- [Future Krita/localhost contract](docs/krita-contract.md)
+| Guide | Description |
+|-------|-------------|
+| [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
+| [Project Format](docs/project-format.md) | Schemas, sidecars, migration, paths, artist ownership |
+| [Krita Contract](docs/krita-contract.md) | Future loopback API and editor mapping contract |
+
+Design record: [ADR 0001: standalone Core](docs/adr/0001-standalone-core.md).
 
 ## License
 

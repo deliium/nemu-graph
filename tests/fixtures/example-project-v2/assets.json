@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "project_id": "11111111-1111-4111-8111-111111111111",
+  "revision_id": "b0000000-0000-4000-8000-000000000001",
+  "sources": [],
+  "references": [
+    {
+      "id": "a0000000-0000-4000-8000-000000000001",
+      "version": 1,
+      "source": {"kind": "authored"},
+      "blob": {
+        "blob_id": "a0000000-0000-4000-8000-000000000001",
+        "path": ".nemu/assets/a0000000-0000-4000-8000-000000000001.png",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "label": "Rain reference"
+    }
+  ],
+  "concepts": [
+    {
+      "id": "a0000000-0000-4000-8000-000000000002",
+      "version": 1,
+      "source": {"kind": "authored"},
+      "blob": {
+        "blob_id": "a0000000-0000-4000-8000-000000000002",
+        "path": ".nemu/assets/a0000000-0000-4000-8000-000000000002.png",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "brief": {"id": "90000000-0000-4000-8000-000000000001", "version": 1},
+      "origin": "generated",
+      "generation": {
+        "prompt": {"positive": "rainy bus stop, two people", "negative": null},
+        "renderer": "fixture-renderer",
+        "renderer_version": "1",
+        "width_px": 1024,
+        "height_px": 1536,
+        "seed": 42,
+        "parameters": {"steps": 20},
+        "references": [{"id": "a0000000-0000-4000-8000-000000000001", "version": 1}],
+        "visual_bible": [{"id": "90000000-0000-4000-8000-000000000004", "version": 1}]
+      }
+    }
+  ],
+  "renders": [
+    {
+      "id": "a0000000-0000-4000-8000-000000000003",
+      "version": 1,
+      "source": {"kind": "authored"},
+      "panel_id": "50000000-0000-4000-8000-000000000001",
+      "artifact": {
+        "artifact_id": "a0000000-0000-4000-8000-000000000003",
+        "kind": "render",
+        "path": "renders/a0000000-0000-4000-8000-000000000003.png",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "generation": {
+        "prompt": {"positive": "rainy bus stop, two people", "negative": null},
+        "renderer": "fixture-renderer",
+        "renderer_version": "1",
+        "width_px": 1024,
+        "height_px": 1536,
+        "seed": null,
+        "parameters": {},
+        "references": [],
+        "visual_bible": []
+      }
+    }
+  ],
+  "pages": [
+    {
+      "id": "a0000000-0000-4000-8000-000000000004",
+      "version": 1,
+      "source": {"kind": "authored"},
+      "page_id": "40000000-0000-4000-8000-000000000001",
+      "artifact": {
+        "artifact_id": "a0000000-0000-4000-8000-000000000004",
+        "kind": "layered",
+        "path": "pages/layered/a0000000-0000-4000-8000-000000000004.ora",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "input_renders": [{"id": "a0000000-0000-4000-8000-000000000003", "version": 1}],
+      "composer": "fixture-composer",
+      "composer_version": "1"
+    },
+    {
+      "id": "a0000000-0000-4000-8000-000000000005",
+      "version": 1,
+      "source": {"kind": "authored"},
+      "page_id": "40000000-0000-4000-8000-000000000002",
+      "artifact": {
+        "artifact_id": "a0000000-0000-4000-8000-000000000005",
+        "kind": "layered",
+        "path": "pages/layered/a0000000-0000-4000-8000-000000000005.ora",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "input_renders": [],
+      "composer": "fixture-composer",
+      "composer_version": "1"
+    }
+  ],
+  "visual_bible": {
+    "characters": [
+      {
+        "id": "80000000-0000-4000-8000-000000000001",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "name": "Aoi",
+        "description": "Placeholder replaced by visual-bible/character.md."
+      }
+    ],
+    "appearances": [
+      {
+        "id": "80000000-0000-4000-8000-000000000002",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "character": {"id": "80000000-0000-4000-8000-000000000001", "version": 1},
+        "label": "School uniform",
+        "description": "Navy blazer, wet hair."
+      }
+    ],
+    "locations": [
+      {
+        "id": "80000000-0000-4000-8000-000000000003",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "name": "雨のバス停",
+        "description": "Placeholder replaced by visual-bible/location.md."
+      }
+    ],
+    "briefs": [
+      {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "kind": "concept",
+        "subject": {
+          "kind": "character",
+          "ref": {"id": "80000000-0000-4000-8000-000000000001", "version": 1}
+        },
+        "title": "雨の日の再会",
+        "description": "Structured-only concept brief for the reunion.",
+        "constraints": ["cold light"]
+      },
+      {
+        "id": "90000000-0000-4000-8000-000000000005",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "kind": "style",
+        "subject": null,
+        "title": "雨の日のインク",
+        "description": "Placeholder replaced by visual-bible/style.md.",
+        "constraints": ["no gore", "cold palette"]
+      }
+    ],
+    "variants": [
+      {
+        "id": "90000000-0000-4000-8000-000000000002",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "brief": {"id": "90000000-0000-4000-8000-000000000001", "version": 1},
+        "label": "Variant A",
+        "concept_assets": [{"id": "a0000000-0000-4000-8000-000000000002", "version": 1}]
+      }
+    ],
+    "approvals": [
+      {
+        "id": "90000000-0000-4000-8000-000000000003",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "variant": {"id": "90000000-0000-4000-8000-000000000002", "version": 1},
+        "decision": "approved",
+        "reviewer_id": "c0000000-0000-4000-8000-000000000001",
+        "note": "Approved for the fixture."
+      }
+    ],
+    "entries": [
+      {
+        "id": "90000000-0000-4000-8000-000000000004",
+        "version": 1,
+        "source": {"kind": "authored"},
+        "subject": {
+          "kind": "character",
+          "ref": {"id": "80000000-0000-4000-8000-000000000001", "version": 1}
+        },
+        "status": "approved",
+        "approval": {"id": "90000000-0000-4000-8000-000000000003", "version": 1}
+      }
+    ]
+  }
+}

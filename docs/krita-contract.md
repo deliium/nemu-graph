@@ -1,3 +1,5 @@
+[← Project Format](project-format.md) · [Back to README](../README.md)
+
 # Future Krita and localhost API Contract (v1)
 
 ## Status
@@ -28,7 +30,7 @@ JSON over HTTP on `127.0.0.1` only. The API is read-only for project data in v1.
 {
   "api_version": 1,
   "core_version": "0.1.0",
-  "storyboard_schema_versions": [1],
+  "storyboard_schema_versions": [1, 2],
   "artifact_kinds": ["layered"],
   "layered_media_types": ["image/openraster", "image/svg+xml"]
 }
@@ -65,6 +67,29 @@ additive fields. A mismatched API major prevents import.
 - Only IDs in that revision's manifest can be fetched.
 - The client verifies the SHA-256 digest before an explicit artist import.
 - No absolute workspace paths or file-write parameters are exposed.
+
+### Editor mapping sidecar
+
+A published v2 revision may include `editor-map.json`. It is data, not a naming
+convention:
+
+- A page ID maps to an exact layered page artifact ID/version with an `.ora`
+  path under `pages/layered/`, and optionally to an artist working `.kra` path
+  under `krita/` with an artist-issued revision ID.
+- A panel ID maps to one or more explicit tagged layer or group bindings. Each
+  binding carries an opaque tag UUID, a target kind, and an owner
+  (`generated` or `artist`). Layer names and indexes are display details only.
+- Parent bindings must be groups of the same panel and document, must be
+  acyclic, and cannot mix generated and artist ownership.
+- A generated refresh may replace the ORA artifact and its generated bindings,
+  but it preserves the whole working mapping byte-for-byte. It cannot add,
+  detach, or modify a working document.
+- An artist transition may introduce a working document, add bindings, claim a
+  generated tag, change the path or bindings with a new artist revision ID, or
+  advance that ID alone to attest an external save. A protected artist binding
+  keeps its tag, panel, owner, target kind, and parent.
+- Core never reads, parses, writes, or deletes `.kra` bytes. A newly registered
+  or changed working document must already be a safe regular file.
 
 ### Errors
 
@@ -119,3 +144,10 @@ stay in Krita.
   any `.kra`.
 - Future work must add the server, plugin, authentication tests, and recorded
   compatibility matrix before this contract is claimed as implemented.
+
+## See Also
+
+- [Architecture](architecture.md) — process and storage boundaries.
+- [Project Format](project-format.md) — editor-map schema, ownership transitions,
+  and portable paths.
+- [README](../README.md) — configuration and offline defaults.
