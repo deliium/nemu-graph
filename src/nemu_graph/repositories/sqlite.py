@@ -119,6 +119,20 @@ def _parse_uuid(value: object) -> UUID | None:
         raise InvalidDataError("stored identifier is invalid") from None
 
 
+def _fetch_one(
+    connection: sqlite3.Connection,
+    statement: str,
+    parameters: tuple[object, ...] = (),
+) -> sqlite3.Row | None:
+    """Run one read query, mapping raw SQLite failures to storage errors."""
+
+    try:
+        row: sqlite3.Row | None = connection.execute(statement, parameters).fetchone()
+    except sqlite3.Error:
+        raise StorageError("database read failed") from None
+    return row
+
+
 def _is_regular(path: Path) -> bool:
     try:
         return stat.S_ISREG(path.stat().st_mode)
@@ -185,9 +199,10 @@ class SQLiteProjectStore:
 
     def head_revision_id(self) -> UUID | None:
         with closing(self._connect_read()) as connection:
-            row = connection.execute(
-                "SELECT head_revision_id FROM project WHERE singleton = 1"
-            ).fetchone()
+            row = _fetch_one(
+                connection,
+                "SELECT head_revision_id FROM project WHERE singleton = 1",
+            )
         if row is None:
             raise StorageError("publication state is missing")
         return _parse_uuid(row[0])
@@ -197,10 +212,11 @@ class SQLiteProjectStore:
         revision_id: UUID,
     ) -> tuple[RevisionManifest, Storyboard] | tuple[Revision, Project]:
         with closing(self._connect_read()) as connection:
-            row = connection.execute(
+            row = _fetch_one(
+                connection,
                 "SELECT parent_revision_id FROM revision WHERE revision_id = ?",
                 (str(revision_id),),
-            ).fetchone()
+            )
         if row is None:
             raise NotFoundError("revision not found")
         bundle = self._read_bundle(revision_id, _parse_uuid(row[0]))
@@ -212,10 +228,11 @@ class SQLiteProjectStore:
 
     def load_project_revision(self, revision_id: UUID) -> ProjectRevision:
         with closing(self._connect_read()) as connection:
-            row = connection.execute(
+            row = _fetch_one(
+                connection,
                 "SELECT parent_revision_id FROM revision WHERE revision_id = ?",
                 (str(revision_id),),
-            ).fetchone()
+            )
         if row is None:
             raise NotFoundError("revision not found")
         parent_revision_id = _parse_uuid(row[0])
@@ -231,7 +248,7 @@ class SQLiteProjectStore:
                 editor_map=bundle.editor_map,
             )
 
-        project = decode_project(bundle.storyboard_bytes, self._descriptor)
+        project = self._decode_committed_project(bundle.storyboard_bytes)
         assets = AssetManifest(
             schema_version=1,
             project_id=self._descriptor.project_id,
@@ -308,12 +325,16 @@ class SQLiteProjectStore:
 
     def _check_readable(self) -> None:
         with closing(self._connect_read()) as connection:
-            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            version_row = _fetch_one(connection, "PRAGMA user_version")
+            if version_row is None:
+                raise StorageError("database schema version is unsupported")
+            version = int(version_row[0])
             if version != _SCHEMA_VERSION:
                 raise StorageError("database schema version is unsupported")
-            row = connection.execute(
-                "SELECT project_id FROM project WHERE singleton = 1"
-            ).fetchone()
+            row = _fetch_one(
+                connection,
+                "SELECT project_id FROM project WHERE singleton = 1",
+            )
         if row is None:
             raise StorageError("publication state is missing")
         if str(row[0]) != str(self._descriptor.project_id):
@@ -396,9 +417,18 @@ class SQLiteProjectStore:
         except OSError:
             raise StorageError("committed revision files could not be read") from None
 
+    def _decode_committed_project(self, data: bytes) -> Project:
+        try:
+            return decode_project(data, self._descriptor)
+        except ValueError:
+            raise InvalidDataError("committed revision data is invalid") from None
+
     def _read_manifest(self, revision_id: UUID) -> tuple[bytes, RevisionManifest | Revision]:
         raw = self._read_committed_bytes(revision_id, "manifest.json")
-        payload = decode_json_object(raw)
+        try:
+            payload = decode_json_object(raw)
+        except ValueError:
+            raise InvalidDataError("committed manifest is invalid") from None
         version = payload.get("schema_version")
         if type(version) is not int:
             raise InvalidDataError("committed manifest version is invalid")
@@ -470,7 +500,7 @@ class SQLiteProjectStore:
             raise InvalidDataError("committed revision identity does not match")
 
         storyboard_bytes = self._read_committed_bytes(revision_id, "storyboard.json")
-        project = decode_project(storyboard_bytes, self._descriptor)
+        project = self._decode_committed_project(storyboard_bytes)
         if encode_project(project) != storyboard_bytes:
             raise InvalidDataError("committed storyboard is not canonical")
         if revision.storyboard_sha256 != hashlib.sha256(storyboard_bytes).hexdigest():

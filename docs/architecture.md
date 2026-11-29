@@ -93,9 +93,6 @@ from the location of `.env`.
 Canonical JSON is UTF-8, sorted-key, compact, and newline-terminated. Manifest
 artifact refs and semantic arrays are ordered; list order is meaningful.
 
-Canonical JSON is UTF-8, sorted-key, compact, and newline-terminated. Manifest
-artifact refs are ordered; list order is meaningful.
-
 ## Publication protocol
 
 A revision transaction is a scoped compare-and-swap, not a generic unit of work:
@@ -193,7 +190,7 @@ Future layout/composition/export code must obey these rules:
 - Krita imports generated layers into a separately saved `.kra`. Rerender/export
   creates a new artifact ID and never mutates a working file.
 - A future golden-bytes test will cover both formats. No renderer or composer is
-  implemented in `v1-01`.
+  implemented in this milestone.
 
 ## Error mapping
 

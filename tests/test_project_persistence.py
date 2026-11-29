@@ -17,6 +17,7 @@ from support import (
     REVISION_2,
     REVISION_ID,
     asset_manifest,
+    concept_asset,
     descriptor,
     render_artifact,
     two_page_project,
@@ -671,6 +672,40 @@ def test_working_document_ownership_and_missing_files(tmp_path: Path) -> None:
     assert store.head_revision_id() == REVISION_2
 
 
+def test_symlinked_working_document_fails_closed(tmp_path: Path) -> None:
+    workspace, _, store = _open(tmp_path)
+    project = two_page_project()
+    working_file = workspace.root / "krita" / "page-001.kra"
+    working_file.write_bytes(b"artist-owned")
+    _commit(
+        store,
+        project,
+        asset_manifest(project),
+        _editor(project, REVISION_ID, working=_working()),
+        REVISION_ID,
+        None,
+    )
+
+    outside = tmp_path / "outside.kra"
+    outside.write_bytes(b"outside")
+    working_file.unlink()
+    working_file.symlink_to(outside)
+
+    child = project.model_copy(update={"title": "Child"})
+    token_only = _editor(child, REVISION_2, working=_working(token=ARTIST_TOKEN_2))
+    with pytest.raises(InvalidDataError):
+        _commit(
+            store,
+            child,
+            asset_manifest(child, revision_id=REVISION_2),
+            token_only,
+            REVISION_2,
+            REVISION_ID,
+        )
+    assert outside.read_bytes() == b"outside"
+    assert store.head_revision_id() == REVISION_ID
+
+
 def test_generated_transition_cannot_introduce_working_mapping(tmp_path: Path) -> None:
     workspace, _, store = _open(tmp_path)
     project = two_page_project()
@@ -808,6 +843,62 @@ def test_corrupt_committed_sidecars_fail_closed(tmp_path: Path) -> None:
     assets_path.write_bytes(original_assets)
 
     assert store.head_revision_id() == REVISION_ID
+
+
+@pytest.mark.parametrize(
+    ("filename", "payload"),
+    [
+        ("manifest.json", b"{\n"),
+        ("storyboard.json", b"{\n"),
+        ("storyboard.json", b"{}\n"),
+    ],
+)
+def test_corrupt_committed_document_fails_closed_as_invalid_data(
+    tmp_path: Path, filename: str, payload: bytes
+) -> None:
+    workspace, _, store = _open(tmp_path)
+    project = two_page_project()
+    _commit(
+        store, project, asset_manifest(project), _editor(project, REVISION_ID), REVISION_ID, None
+    )
+    directory = workspace.root / "storyboard" / "revisions" / str(REVISION_ID)
+    (directory / filename).write_bytes(payload)
+
+    with pytest.raises(InvalidDataError):
+        store.load_revision(REVISION_ID)
+    with pytest.raises(InvalidDataError):
+        store.load_project_revision(REVISION_ID)
+
+
+def test_corrupt_database_fails_closed_with_storage_error(tmp_path: Path) -> None:
+    workspace, artifacts, store = _open(tmp_path)
+    project = two_page_project()
+    _commit(
+        store, project, asset_manifest(project), _editor(project, REVISION_ID), REVISION_ID, None
+    )
+    database = workspace.root / ".nemu" / "state.sqlite3"
+    database.write_bytes(b"not a database")
+
+    with pytest.raises(StorageError):
+        store.head_revision_id()
+    with pytest.raises(StorageError):
+        SQLiteProjectStore.open_existing(workspace, artifacts)
+
+
+def test_dangling_concept_brief_cannot_advance_head(tmp_path: Path) -> None:
+    _, _, store = _open(tmp_path)
+    project = two_page_project()
+    extra = concept_asset().model_copy(
+        update={
+            "id": UUID("a0000000-0000-4000-8000-000000000077"),
+            "brief": VersionRef(id=concept_asset().brief.id, version=2),
+        }
+    )
+    assets = asset_manifest(project, concepts=(concept_asset(), extra))
+
+    with pytest.raises(InvalidDataError):
+        _commit(store, project, assets, _editor(project, REVISION_ID), REVISION_ID, None)
+    assert store.head_revision_id() is None
 
 
 def test_broken_sqlite_parent_link_fails_closed(tmp_path: Path) -> None:

@@ -329,6 +329,8 @@ def validate_asset_links(
             _require_ref(subject_index[brief.subject.kind], brief.subject.ref, "brief.subject")
     for variant in visual_bible.variants:
         _require_ref(briefs, variant.brief, "variant.brief")
+    for concept in manifest.concepts:
+        _require_ref(briefs, concept.brief, "concept.brief")
     for approval in visual_bible.approvals:
         _require_ref(variants, approval.variant, "approval.variant")
     for entry in visual_bible.entries:

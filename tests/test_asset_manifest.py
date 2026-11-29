@@ -179,6 +179,21 @@ def test_concept_asset_brief_pin_must_match_variant() -> None:
         validate_asset_links(project, manifest)
 
 
+def test_unreferenced_concept_asset_brief_must_resolve() -> None:
+    project = two_page_project()
+    extra_id = UUID("a0000000-0000-4000-8000-000000000077")
+    extra = concept_asset().model_copy(
+        update={
+            "id": extra_id,
+            "brief": VersionRef(id=BRIEF_ID, version=2),
+        }
+    )
+    manifest = asset_manifest(project, concepts=(concept_asset(), extra))
+
+    with pytest.raises(ValueError):
+        validate_asset_links(project, manifest)
+
+
 def test_concept_origin_and_generation_must_agree() -> None:
     with pytest.raises(ValidationError):
         ConceptAsset(
