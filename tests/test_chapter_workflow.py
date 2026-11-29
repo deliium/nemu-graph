@@ -1,0 +1,410 @@
+"""Guarded chapter graph routes, approval, retry, and replay coverage."""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from collections.abc import Mapping
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+import support
+from langgraph.types import Command
+
+from nemu_graph.errors import NemuError, WorkflowInterruptedError
+from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+from nemu_graph.repositories.sqlite import SQLiteProjectStore
+from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
+from nemu_graph.services.workflow_runs import Stage, StartWorkflow
+from nemu_graph.workflows.chapter_workflow import build_chapter_graph
+from nemu_graph.workflows.workflow_nodes import (
+    RetryableStageError,
+    StageContext,
+    StageDeps,
+    StubProducer,
+    default_stub_producers,
+)
+from nemu_graph.workflows.workflow_state import initialize_state
+
+RUN_ID = UUID("d0000000-0000-4000-8000-000000000001")
+
+
+class _Harness:
+    def __init__(self, tmp_path: Path) -> None:
+        self.workspace, self.revision_id = support.publish_example_project(tmp_path)
+        self.root = self.workspace.root
+        self.repository = WorkflowRuntimeRepository(self.root)
+
+    def request(self, **overrides: object) -> StartWorkflow:
+        values: dict[str, object] = {
+            "run_id": RUN_ID,
+            "project_id": support.PROJECT_ID,
+            "chapter_id": support.CHAPTER_ID,
+            "revision_id": self.revision_id,
+            "mode": "structural",
+            "develop_concept": False,
+            "require_concept_approval": False,
+            "retry_budget": 1,
+        }
+        values.update(overrides)
+        return StartWorkflow(**values)  # type: ignore[arg-type]
+
+    def _graph(
+        self,
+        session: object,
+        request: StartWorkflow,
+        producers: Mapping[Stage, StubProducer],
+    ) -> object:
+        reader = SQLiteProjectStore.open_existing(
+            self.workspace, FilesystemArtifactStore(self.workspace)
+        )
+        deps = StageDeps(
+            request=request,
+            reader=reader,
+            effects=session.effect_store,  # type: ignore[attr-defined]
+            producers=producers,
+        )
+        return build_chapter_graph(deps, session.checkpointer)  # type: ignore[attr-defined]
+
+    def start(
+        self,
+        request: StartWorkflow,
+        producers: Mapping[Stage, StubProducer] | None = None,
+    ) -> dict[str, object]:
+        with self.repository.open(initialize=True) as session:
+            session.run_store.register(request)
+            graph = self._graph(session, request, producers or default_stub_producers())
+            graph.invoke(  # type: ignore[attr-defined]
+                initialize_state(request),
+                _config(request.run_id),
+                durability="sync",
+            )
+            return _snapshot(graph, request.run_id)
+
+    def resume(
+        self,
+        request: StartWorkflow,
+        interrupt_id: str,
+        decision: str,
+        producers: Mapping[Stage, StubProducer] | None = None,
+    ) -> dict[str, object]:
+        with self.repository.open(initialize=False) as session:
+            graph = self._graph(session, request, producers or default_stub_producers())
+            graph.invoke(  # type: ignore[attr-defined]
+                Command(resume={interrupt_id: {"decision": decision}}),
+                _config(request.run_id),
+                durability="sync",
+            )
+            return _snapshot(graph, request.run_id)
+
+    def counts(self, run_id: UUID = RUN_ID) -> dict[str, int]:
+        connection = sqlite3.connect(self.root / ".nemu" / "workflow-effects.sqlite3")
+        try:
+            rows = connection.execute(
+                "SELECT stage, COUNT(*) FROM workflow_effect WHERE run_id = ? GROUP BY stage",
+                (str(run_id),),
+            ).fetchall()
+        finally:
+            connection.close()
+        return {str(stage): int(count) for stage, count in rows}
+
+    def receipt(self, run_id: UUID, stage: str) -> tuple[str, str, bytes]:
+        connection = sqlite3.connect(self.root / ".nemu" / "workflow-effects.sqlite3")
+        try:
+            row = connection.execute(
+                "SELECT artifact_id, payload_sha256, payload FROM workflow_effect "
+                "WHERE run_id = ? AND stage = ?",
+                (str(run_id), stage),
+            ).fetchone()
+        finally:
+            connection.close()
+        assert row is not None
+        return str(row[0]), str(row[1]), bytes(row[2])
+
+
+def _config(run_id: UUID) -> dict[str, object]:
+    return {
+        "configurable": {"thread_id": str(run_id), "checkpoint_ns": ""},
+        "recursion_limit": 64,
+    }
+
+
+def _snapshot(graph: object, run_id: UUID) -> dict[str, object]:
+    snapshot = graph.get_state(_config(run_id))  # type: ignore[attr-defined]
+    return {
+        "values": dict(snapshot.values),
+        "next": tuple(snapshot.next),
+        "interrupts": tuple(snapshot.interrupts),
+    }
+
+
+def _interrupt_id(snapshot: dict[str, object]) -> str:
+    interrupts = snapshot["interrupts"]
+    assert isinstance(interrupts, tuple) and interrupts
+    return str(interrupts[0].id)
+
+
+class _Counted:
+    def __init__(self, producer: StubProducer, counter: list[int]) -> None:
+        self._producer = producer
+        self._counter = counter
+
+    def __call__(
+        self,
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        self._counter[0] += 1
+        return self._producer(context, inputs)
+
+
+def _instrumented(
+    base: Mapping[Stage, StubProducer],
+) -> tuple[dict[Stage, StubProducer], dict[str, list[int]]]:
+    counters = {stage: [0] for stage in base}
+    producers: dict[Stage, StubProducer] = {
+        stage: _Counted(producer, counters[stage]) for stage, producer in base.items()
+    }
+    return producers, counters
+
+
+@pytest.mark.parametrize(
+    ("mode", "concept", "approval"),
+    [
+        ("structural", False, False),
+        ("structural", True, False),
+        ("structural", True, True),
+        ("comfyui", False, False),
+        ("comfyui", True, False),
+        ("comfyui", True, True),
+    ],
+)
+def test_route_matrix(
+    tmp_path: Path,
+    mode: str,
+    concept: bool,
+    approval: bool,
+) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(
+        mode=mode,
+        develop_concept=concept,
+        require_concept_approval=approval,
+    )
+    producers, counters = _instrumented(default_stub_producers())
+
+    snapshot = harness.start(request, producers)
+    if approval:
+        assert snapshot["next"] == ("concept_approval",)
+        assert snapshot["values"]["outcome"] == "running"
+        snapshot = harness.resume(request, _interrupt_id(snapshot), "approve", producers)
+
+    values = snapshot["values"]
+    assert values["outcome"] == "completed"
+    statuses = values["stage_statuses"]
+    assert statuses["export"] == "done"
+    assert statuses["concept"] == ("done" if concept else "skipped")
+    assert statuses["concept_approval"] == ("done" if approval else "skipped")
+    assert statuses["render"] == ("done" if mode == "comfyui" else "skipped")
+
+    counts = harness.counts(request.run_id)
+    assert counts.get("concept", 0) == (1 if concept else 0)
+    assert counts.get("render", 0) == (1 if mode == "comfyui" else 0)
+    assert counts.get("export", 0) == 1
+    assert counters["concept"][0] == (1 if concept else 0)
+    assert counters["render"][0] == (1 if mode == "comfyui" else 0)
+
+
+def test_rejection_is_terminal_without_downstream_effects(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(
+        mode="comfyui",
+        develop_concept=True,
+        require_concept_approval=True,
+    )
+    snapshot = harness.start(request)
+    snapshot = harness.resume(request, _interrupt_id(snapshot), "reject")
+
+    values = snapshot["values"]
+    assert values["outcome"] == "rejected"
+    assert values["stage_statuses"]["concept_approval"] == "rejected"
+    assert values["stage_statuses"]["direction"] == "pending"
+    counts = harness.counts(request.run_id)
+    assert counts["concept"] == 1
+    assert counts.get("direction", 0) == 0
+    assert counts.get("render", 0) == 0
+    assert counts.get("export", 0) == 0
+
+
+def test_wrong_approval_and_unknown_states_fail_closed(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(develop_concept=True, require_concept_approval=True)
+    snapshot = harness.start(request)
+    interrupt_id = _interrupt_id(snapshot)
+    assert interrupt_id
+
+    snapshot = harness.resume(request, "not-the-interrupt", "approve")
+    values = snapshot["values"]
+    assert values["outcome"] == "failed"
+    assert values["error_code"] == "invalid_data"
+    assert harness.counts(request.run_id).get("direction", 0) == 0
+
+
+@pytest.mark.parametrize(("budget", "attempts"), [(0, 1), (1, 2)])
+def test_retry_budget_is_bounded_and_never_negative(
+    tmp_path: Path, budget: int, attempts: int
+) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(retry_budget=budget)
+    calls = [0]
+
+    def failing(
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        del context, inputs
+        calls[0] += 1
+        raise RetryableStageError()
+
+    producers = dict(default_stub_producers())
+    producers["narrative_plan"] = failing
+
+    snapshot = harness.start(request, producers)
+    values = snapshot["values"]
+    assert values["outcome"] == "failed"
+    assert values["error_code"] == "retry_exhausted"
+    assert values["retries_remaining"] == 0
+    assert values["stage_statuses"]["narrative_plan"] == "failed"
+    assert calls[0] == attempts
+    assert harness.counts(request.run_id) == {"script_parse": 1}
+
+
+def test_known_failure_is_sanitized_and_prevents_export(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request()
+
+    def fatal(
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        del context, inputs
+        raise NemuError("safe domain failure")
+
+    producers = dict(default_stub_producers())
+    producers["direction"] = fatal
+    snapshot = harness.start(request, producers)
+    values = snapshot["values"]
+    assert values["outcome"] == "failed"
+    assert values["error_code"] == "nemu_error"
+    assert harness.counts(request.run_id).get("export", 0) == 0
+
+
+def test_unexpected_producer_failure_persists_only_sanitized_text(
+    tmp_path: Path,
+) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request()
+    sentinel = "DO-NOT-PERSIST-7f3a"
+
+    def broken(
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        del context, inputs
+        raise RuntimeError(sentinel)
+
+    producers = dict(default_stub_producers())
+    producers["continuity"] = broken
+
+    with pytest.raises(WorkflowInterruptedError):
+        harness.start(request, producers)
+
+    for name in ("workflow-checkpoints.sqlite3", "workflow-effects.sqlite3"):
+        data = (harness.root / ".nemu" / name).read_bytes()
+        assert sentinel.encode() not in data
+    effects = harness.counts(request.run_id)
+    assert effects.get("direction", 0) == 0
+
+
+def test_committed_effect_is_reused_without_recomputing(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(mode="comfyui")
+    producers, counters = _instrumented(default_stub_producers())
+
+    harness.start(request, producers)
+    first_render = harness.receipt(request.run_id, "render")
+    assert counters["render"][0] == 1
+
+    # Replaying the same registered run must reuse committed effects.
+    harness.start(request, producers)
+    assert counters["render"][0] == 1
+    assert harness.receipt(request.run_id, "render") == first_render
+
+
+def test_checkpoint_values_contain_only_bounded_fields(tmp_path: Path) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(mode="comfyui", develop_concept=True)
+    snapshot = harness.start(request)
+    values = snapshot["values"]
+
+    assert set(values) == {
+        "schema_version",
+        "project_id",
+        "chapter_id",
+        "revision_id",
+        "mode",
+        "develop_concept",
+        "require_concept_approval",
+        "stage_statuses",
+        "artifact_refs",
+        "warning_codes",
+        "retries_remaining",
+        "outcome",
+        "error_code",
+    }
+    for pointer in values["artifact_refs"].values():
+        assert set(pointer) == {"artifact_id", "revision_id"}
+    assert "chapter_title" not in values
+    assert all(len(code) <= 32 for code in values["warning_codes"])
+
+
+def test_historical_v1_revision_loads_and_bytes_survive(tmp_path: Path) -> None:
+    from test_project_fixture import _historical_v1_state
+
+    workspace = support.fixture_workspace(tmp_path)
+    manifest_bytes, storyboard_bytes, revision_id = _historical_v1_state(workspace)
+    artifacts = FilesystemArtifactStore(workspace)
+    store = SQLiteProjectStore.open(workspace, artifacts)
+    revision = store.load_project_revision(revision_id)
+    chapter_id = revision.project.chapters[0].id
+
+    repository = WorkflowRuntimeRepository(workspace.root)
+    request = StartWorkflow(
+        run_id=RUN_ID,
+        project_id=support.PROJECT_ID,
+        chapter_id=chapter_id,
+        revision_id=revision_id,
+    )
+    with repository.open(initialize=True) as session:
+        session.run_store.register(request)
+        reader = SQLiteProjectStore.open_existing(workspace, artifacts)
+        deps = StageDeps(
+            request=request,
+            reader=reader,
+            effects=session.effect_store,
+            producers=default_stub_producers(),
+        )
+        graph = build_chapter_graph(deps, session.checkpointer)
+        graph.invoke(
+            initialize_state(request),
+            _config(request.run_id),
+            durability="sync",
+        )
+        values = graph.get_state(_config(request.run_id)).values
+        assert values["outcome"] == "completed"
+
+    directory = workspace.root / "storyboard" / "revisions" / str(revision_id)
+    assert (directory / "manifest.json").read_bytes() == manifest_bytes
+    assert (directory / "storyboard.json").read_bytes() == storyboard_bytes
+    assert hashlib.sha256(storyboard_bytes).hexdigest() == revision.manifest.storyboard_sha256

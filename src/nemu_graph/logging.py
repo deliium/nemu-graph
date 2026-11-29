@@ -26,6 +26,11 @@ _ALLOWED_CONTEXT = (
     "entity_id",
     "document_kind",
     "version",
+    "run_id",
+    "stage",
+    "status",
+    "retries_remaining",
+    "mode",
 )
 _LEVELS = {
     "DEBUG": logging.DEBUG,

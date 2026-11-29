@@ -145,3 +145,166 @@ def test_in_process_config_check_never_builds_a_provider(
 
     assert main(["config-check"]) == 0
     assert capsys.readouterr().out == "configuration valid\n"
+
+
+RUN_ID = "d0000000-0000-4000-8000-000000000001"
+
+
+def _workflow_start_args(workspace: Path, revision_id: object, *extra: str) -> list[str]:
+    return [
+        "workflow",
+        "start",
+        "--project-root",
+        str(workspace),
+        "--run-id",
+        RUN_ID,
+        "--project-id",
+        "11111111-1111-4111-8111-111111111111",
+        "--chapter-id",
+        "10000000-0000-4000-8000-000000000001",
+        "--revision-id",
+        str(revision_id),
+        *extra,
+    ]
+
+
+def test_workflow_start_and_status_round_trip(tmp_path: Path) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+
+    started = _run(_workflow_start_args(workspace.root, revision_id), tmp_path)
+    assert started.returncode == 0
+    payload = json.loads(started.stdout)
+    assert payload["status"] == "completed"
+    assert payload["mode"] == "structural"
+    assert payload["stage_statuses"]["render"] == "skipped"
+    assert payload["stage_statuses"]["export"] == "done"
+
+    status = _run(
+        [
+            "workflow",
+            "status",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+            "--history",
+            "2",
+        ],
+        tmp_path,
+    )
+    assert status.returncode == 0
+    status_payload = json.loads(status.stdout)
+    assert status_payload["status"] == "completed"
+    assert 0 < len(status_payload["history"]) <= 2
+
+
+def test_workflow_approval_round_trip_and_default_offline_mode(tmp_path: Path) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    started = _run(
+        _workflow_start_args(
+            workspace.root,
+            revision_id,
+            "--mode",
+            "comfyui",
+            "--concept",
+            "--require-concept-approval",
+        ),
+        tmp_path,
+    )
+    assert started.returncode == 0
+    payload = json.loads(started.stdout)
+    assert payload["status"] == "interrupted"
+    approval = payload["approval"]
+    assert approval["kind"] == "concept_approval"
+
+    approved = _run(
+        [
+            "workflow",
+            "resume",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+            "--interrupt-id",
+            approval["interrupt_id"],
+            "--decision",
+            "approve",
+        ],
+        tmp_path,
+    )
+    assert approved.returncode == 0
+    resumed = json.loads(approved.stdout)
+    assert resumed["status"] == "completed"
+    assert resumed["stage_statuses"]["render"] == "done"
+
+
+def test_workflow_exit_codes_and_request_validation(tmp_path: Path) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+
+    unknown = _run(
+        [
+            "workflow",
+            "status",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            "d0000000-0000-4000-8000-000000000099",
+        ],
+        tmp_path,
+    )
+    assert unknown.returncode == 2
+    assert unknown.stdout == ""
+    assert "not_found" in unknown.stderr
+
+    bad_history = _run(
+        [
+            "workflow",
+            "status",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+            "--history",
+            "21",
+        ],
+        tmp_path,
+    )
+    assert bad_history.returncode == 2
+
+    bad_uuid = _run(_workflow_start_args(workspace.root, revision_id)[:-1] + ["nope"], tmp_path)
+    assert bad_uuid.returncode == 2
+
+    approval_without_concept = _run(
+        _workflow_start_args(workspace.root, revision_id, "--require-concept-approval"),
+        tmp_path,
+    )
+    assert approval_without_concept.returncode == 2
+    assert approval_without_concept.stdout == ""
+
+    first = _run(_workflow_start_args(workspace.root, revision_id), tmp_path)
+    assert first.returncode == 0
+    conflict = _run(
+        _workflow_start_args(workspace.root, revision_id, "--retry-budget", "2"),
+        tmp_path,
+    )
+    assert conflict.returncode == 2
+    assert "workflow_conflict" in conflict.stderr
+
+
+def test_workflow_log_level_is_accepted(tmp_path: Path) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    args = _workflow_start_args(workspace.root, revision_id)
+    args.insert(1, "--log-level")
+    args.insert(2, "DEBUG")
+    result = _run(args, tmp_path)
+    assert result.returncode == 0
+    events = [json.loads(line)["event"] for line in result.stderr.splitlines()]
+    assert "workflow_started" in events

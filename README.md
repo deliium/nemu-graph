@@ -5,11 +5,13 @@ Core is a standalone Python process that owns creative structure, revisions,
 generation boundaries, and future composition. Krita remains the editor; the
 Core does not embed a canvas or GUI.
 
-This repository contains the foundation and domain/persistence milestones: an
-installable offline Core, typed configuration, versioned v2 creative and sidecar
-schemas, JSON/SQLite local storage with v1 read-through migration, a read-only
-LangGraph status workflow, and a replaceable DeepSeek adapter. There is no
-renderer, localhost server, Krita plugin, export pipeline, or custom UI yet.
+This repository contains the foundation, domain/persistence, and workflow-runtime
+milestones: an installable offline Core, typed configuration, versioned v2
+creative and sidecar schemas, JSON/SQLite local storage with v1 read-through
+migration, a read-only project-status graph, a durable checkpointed chapter
+workflow runtime with offline stubs, and a replaceable DeepSeek adapter. There is
+no live renderer, localhost server, Krita plugin, export pipeline, or custom UI
+yet.
 
 ## Requirements
 
@@ -31,11 +33,15 @@ python -m pip install -e '.[dev]'
 nemu --help
 nemu --version
 nemu config-check --env-file .env.example
+nemu workflow status --project-root ./project --run-id <uuid> --history 5
 python -m nemu_graph --help
 ```
 
 `config-check` validates configuration shape and precedence only. It does not
 create a project, touch SQLite, bind a port, or contact a provider.
+
+`nemu workflow start|status|resume` drives durable chapter runs through offline
+stub stages. See [Durable Workflow Runtime](docs/workflow-runtime.md).
 
 Exit codes: `0` success, `2` usage or configuration failure.
 
@@ -112,6 +118,7 @@ credentials, model downloads, services, or live AI requests are required.
 | Guide | Description |
 |-------|-------------|
 | [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
+| [Workflow Runtime](docs/workflow-runtime.md) | Durable chapter runs, resume, effects, recovery |
 | [Project Format](docs/project-format.md) | Schemas, sidecars, migration, paths, artist ownership |
 | [Krita Contract](docs/krita-contract.md) | Future loopback API and editor mapping contract |
 

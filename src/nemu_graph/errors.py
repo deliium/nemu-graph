@@ -47,6 +47,27 @@ class StorageError(NemuError):
     code = "storage_error"
 
 
+class WorkflowBusyError(NemuError):
+    """Another writer currently holds the project workflow gate."""
+
+    code = "workflow_busy"
+
+
+class WorkflowConflictError(NemuError):
+    """A workflow request conflicts with durable run state."""
+
+    code = "workflow_conflict"
+
+
+class WorkflowInterruptedError(NemuError):
+    """A workflow stage failed unexpectedly and needs explicit inspection."""
+
+    code = "workflow_interrupted"
+
+    def __init__(self) -> None:
+        super().__init__("workflow interrupted; inspect status and resume explicitly")
+
+
 class ProviderUnavailableError(NemuError):
     """An external provider could not be reached or was temporarily unavailable."""
 

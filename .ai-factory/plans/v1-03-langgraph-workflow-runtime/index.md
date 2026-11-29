@@ -101,8 +101,8 @@ Authority: the Original Request defines v1-03 behavior and Git policy. The compl
 
 ### Phase 3: Service, CLI and restart verification
 
-- [ ] Task 5: Expose start, status and explicit resume ([details](phase-03-service-and-restart.md#task-5-expose-start-status-and-explicit-resume)) (depends on 3, 4)
-- [ ] Task 6: Prove process restart and document the runtime ([details](phase-03-service-and-restart.md#task-6-prove-process-restart-and-document-the-runtime)) (depends on 3, 5)
+- [x] Task 5: Expose start, status and explicit resume ([details](phase-03-service-and-restart.md#task-5-expose-start-status-and-explicit-resume)) (depends on 3, 4)
+- [x] Task 6: Prove process restart and document the runtime ([details](phase-03-service-and-restart.md#task-6-prove-process-restart-and-document-the-runtime)) (depends on 3, 5)
 
 ## Commit Plan
 

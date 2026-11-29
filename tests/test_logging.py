@@ -110,3 +110,36 @@ def test_other_library_loggers_are_left_alone() -> None:
     foreign = logging.getLogger("httpx")
     assert foreign.handlers == []
     assert foreign.propagate is True
+
+
+def test_workflow_context_keys_are_allowlisted_and_secrets_are_not() -> None:
+    stream = io.StringIO()
+    configure_logging("DEBUG", stream)
+    logger = logging.getLogger("nemu_graph")
+
+    logger.info(
+        "workflow advanced",
+        extra={
+            "event": "workflow_resumed",
+            "command": "workflow",
+            "run_id": "run-1",
+            "stage": "concept_approval",
+            "status": "interrupted",
+            "retries_remaining": 1,
+            "mode": "structural",
+            "decision": "approve",
+            "payload": {"private": "do-not-log"},
+            "traceback": "do-not-log",
+        },
+    )
+
+    payload = _records(stream)[0]
+    assert payload["run_id"] == "run-1"
+    assert payload["stage"] == "concept_approval"
+    assert payload["status"] == "interrupted"
+    assert payload["retries_remaining"] == 1
+    assert payload["mode"] == "structural"
+    assert "decision" not in payload
+    assert "payload" not in payload
+    assert "traceback" not in payload
+    assert "do-not-log" not in stream.getvalue()

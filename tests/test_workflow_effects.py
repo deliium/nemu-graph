@@ -92,28 +92,19 @@ def test_effect_key_is_stable_across_attempts_and_reopen(tmp_path: Path) -> None
         assert stored == first
     with repository.open(initialize=False) as session:
         assert session.effect_store.get_by_key(first.effect_key) == first
-        assert (
-            session.effect_store.get_by_artifact(
-                RUN_ID, REVISION_ID, first.artifact_id
-            )
-            == first
-        )
+        assert session.effect_store.get_by_artifact(RUN_ID, REVISION_ID, first.artifact_id) == first
 
 
 def test_effect_key_changes_with_run_and_inputs() -> None:
     base = _request()
     other_run = _request(run_id=UUID("d0000000-0000-4000-8000-000000000002"))
-    other_revision = _request(
-        revision_id=UUID("b0000000-0000-4000-8000-000000000002")
-    )
+    other_revision = _request(revision_id=UUID("b0000000-0000-4000-8000-000000000002"))
     visual = _request(mode="comfyui")
 
     keys = {
         compute_effect_key(base, "concept", storyboard_sha256=DIGEST, upstream=()),
         compute_effect_key(other_run, "concept", storyboard_sha256=DIGEST, upstream=()),
-        compute_effect_key(
-            other_revision, "concept", storyboard_sha256=DIGEST, upstream=()
-        ),
+        compute_effect_key(other_revision, "concept", storyboard_sha256=DIGEST, upstream=()),
         compute_effect_key(visual, "concept", storyboard_sha256=DIGEST, upstream=()),
         compute_effect_key(base, "layout", storyboard_sha256=DIGEST, upstream=()),
         compute_effect_key(base, "concept", storyboard_sha256="c" * 64, upstream=()),
@@ -130,9 +121,7 @@ def test_duplicate_and_conflicting_receipts_are_rejected(tmp_path: Path) -> None
         session.effect_store.put(receipt)
         assert session.effect_store.put(receipt) == receipt
 
-        conflicting_payload = canonical_json_bytes(
-            {"stage": "concept", "schema_version": 2}
-        )
+        conflicting_payload = canonical_json_bytes({"stage": "concept", "schema_version": 2})
         conflicting = EffectReceipt(
             effect_key=receipt.effect_key,
             artifact_id=receipt.artifact_id,

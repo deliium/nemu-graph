@@ -1,0 +1,237 @@
+"""Workflow service admission, projection, and offline assembly coverage."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+import support
+
+from nemu_graph.errors import (
+    InvalidDataError,
+    NotFoundError,
+    StorageError,
+    WorkflowBusyError,
+    WorkflowConflictError,
+)
+from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
+from nemu_graph.services.workflow_runs import (
+    ApprovalResume,
+    ContinueRun,
+    StartWorkflow,
+)
+from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+RUN_ID = UUID("d0000000-0000-4000-8000-000000000001")
+OTHER_RUN = UUID("d0000000-0000-4000-8000-000000000002")
+
+
+def _request(revision_id: UUID, **overrides: object) -> StartWorkflow:
+    values: dict[str, object] = {
+        "run_id": RUN_ID,
+        "project_id": support.PROJECT_ID,
+        "chapter_id": support.CHAPTER_ID,
+        "revision_id": revision_id,
+        "mode": "structural",
+        "develop_concept": False,
+        "require_concept_approval": False,
+        "retry_budget": 1,
+    }
+    values.update(overrides)
+    return StartWorkflow(**values)  # type: ignore[arg-type]
+
+
+def _published(tmp_path: Path) -> tuple[Path, UUID]:
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    return workspace.root, revision_id
+
+
+def test_start_is_idempotent_and_conflicts_on_changed_inputs(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    request = _request(revision_id)
+
+    first = service.start(request)
+    second = service.start(request)
+    assert first.status == second.status == "completed"
+    assert first.artifact_refs == second.artifact_refs
+
+    changed = _request(revision_id, retry_budget=2)
+    with pytest.raises(WorkflowConflictError):
+        service.start(changed)
+
+
+def test_unknown_and_foreign_runs_are_not_found(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    with pytest.raises(NotFoundError):
+        service.status(OTHER_RUN)
+    with pytest.raises(NotFoundError):
+        service.resume(OTHER_RUN, ContinueRun())
+
+    other_root, other_revision = _published(tmp_path / "other")
+    other = open_workflow_service(other_root)
+    other.start(_request(other_revision))
+    with pytest.raises(NotFoundError):
+        service.status(RUN_ID)
+
+
+def test_registered_without_checkpoint_is_ready_and_continues(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    request = _request(revision_id)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(request)
+
+    service = open_workflow_service(root)
+    ready = service.status(RUN_ID)
+    assert ready.status == "ready"
+    assert ready.next_stages == ()
+    assert ready.stage_statuses["load"] == "pending"
+
+    completed = service.resume(RUN_ID, ContinueRun())
+    assert completed.status == "completed"
+
+
+def test_receipts_without_checkpoint_fail_closed(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    request = _request(revision_id)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(request)
+        import hashlib
+
+        from nemu_graph.services.workflow_effects import (
+            EffectReceipt,
+            canonical_json_bytes,
+            compute_effect_key,
+            derive_artifact_id,
+        )
+
+        key = compute_effect_key(
+            request,
+            "script_parse",
+            storyboard_sha256="a" * 64,
+            upstream=(),
+        )
+        payload = canonical_json_bytes({"stage": "script_parse", "schema_version": 1})
+        session.effect_store.put(
+            EffectReceipt(
+                effect_key=key,
+                artifact_id=derive_artifact_id(key),
+                run_id=RUN_ID,
+                revision_id=revision_id,
+                stage="script_parse",
+                payload_sha256=hashlib.sha256(payload).hexdigest(),
+                payload=payload,
+            )
+        )
+
+    service = open_workflow_service(root)
+    with pytest.raises(StorageError):
+        service.status(RUN_ID)
+    with pytest.raises(StorageError):
+        service.resume(RUN_ID, ContinueRun())
+
+
+def test_approval_admission_is_exact_and_single_use(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    request = _request(
+        revision_id,
+        mode="comfyui",
+        develop_concept=True,
+        require_concept_approval=True,
+    )
+    paused = service.start(request)
+    assert paused.status == "interrupted"
+    assert paused.approval is not None
+    interrupt_id = paused.approval.interrupt_id
+
+    with pytest.raises(WorkflowConflictError):
+        service.resume(RUN_ID, ContinueRun())
+    with pytest.raises(WorkflowConflictError):
+        service.resume(RUN_ID, ApprovalResume("wrong-id", "approve"))
+    with pytest.raises(InvalidDataError):
+        ApprovalResume(interrupt_id, "maybe")  # type: ignore[arg-type]
+
+    completed = service.resume(RUN_ID, ApprovalResume(interrupt_id, "approve"))
+    assert completed.status == "completed"
+    with pytest.raises(WorkflowConflictError):
+        service.resume(RUN_ID, ApprovalResume(interrupt_id, "approve"))
+    with pytest.raises(WorkflowConflictError):
+        service.resume(RUN_ID, ContinueRun())
+
+
+def test_status_history_is_bounded_and_latest_first(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    request = _request(revision_id)
+    service.start(request)
+
+    status = service.status(RUN_ID, history_limit=3)
+    assert 0 < len(status.history) <= 3
+    assert status.history[0].checkpoint_id
+    assert all(entry.next_stages or entry.status for entry in status.history)
+
+    with pytest.raises(InvalidDataError):
+        service.status(RUN_ID, history_limit=21)
+    with pytest.raises(InvalidDataError):
+        service.status(RUN_ID, history_limit=True)  # type: ignore[arg-type]
+
+
+def test_gate_contention_surfaces_as_busy(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    service.start(_request(revision_id))
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=False):
+        with pytest.raises(WorkflowBusyError):
+            service.status(RUN_ID)
+
+
+def test_project_binding_is_validated_before_storage(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    wrong = _request(revision_id, project_id=UUID("99999999-9999-4999-8999-999999999999"))
+    with pytest.raises(InvalidDataError):
+        service.start(wrong)
+    assert not (root / ".nemu" / "workflow-gate.sqlite3").exists()
+
+
+def test_inherited_tracing_is_suppressed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root, revision_id = _published(tmp_path)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "sk-synthetic-test")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+
+    import langchain_core.tracers.langchain as tracer_module
+
+    def tripwire(*args: object, **kwargs: object) -> None:
+        raise AssertionError("workflow runs must not attach a remote tracer")
+
+    monkeypatch.setattr(tracer_module.LangChainTracer, "__init__", tripwire)
+    service = open_workflow_service(root)
+    status = service.start(_request(revision_id, mode="comfyui"))
+    assert status.status == "completed"
+    assert service.status(RUN_ID).status == "completed"
+
+
+def test_checkpoint_database_carries_no_effect_payloads(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    service.start(_request(revision_id, mode="comfyui"))
+
+    effects = sqlite3.connect(root / ".nemu" / "workflow-effects.sqlite3")
+    try:
+        payload = bytes(
+            effects.execute("SELECT payload FROM workflow_effect LIMIT 1").fetchone()[0]
+        )
+    finally:
+        effects.close()
+    checkpoint_bytes = (root / ".nemu" / "workflow-checkpoints.sqlite3").read_bytes()
+    assert b'"marker"' not in checkpoint_bytes
+    assert b"chapter_title" not in checkpoint_bytes
+    assert payload

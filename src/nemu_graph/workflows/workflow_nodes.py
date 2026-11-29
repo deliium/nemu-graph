@@ -1,0 +1,545 @@
+"""Node registry and deterministic offline producers for the chapter graph.
+
+Graph definitions depend only on injected ports and callables. Concrete storage,
+rendering, and provider modules are never imported here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Protocol
+from uuid import UUID
+
+from langgraph.types import interrupt
+
+from nemu_graph.domain.project import Chapter
+from nemu_graph.domain.revision_bundle import ProjectRevision
+from nemu_graph.errors import InvalidDataError, NemuError, WorkflowInterruptedError
+from nemu_graph.services.workflow_effects import (
+    MAX_EFFECT_PAYLOAD_BYTES,
+    EffectReceipt,
+    UpstreamRef,
+    WorkflowEffectStore,
+    WorkflowProjectReader,
+    canonical_json_bytes,
+    compute_effect_key,
+    derive_artifact_id,
+)
+from nemu_graph.services.workflow_runs import (
+    STAGES,
+    ApprovalDecision,
+    ArtifactPointer,
+    Stage,
+    StartWorkflow,
+)
+from nemu_graph.workflows.workflow_state import (
+    WorkflowState,
+    pointer_from_payload,
+    pointer_payload,
+    validate_state_shape,
+    with_warning,
+)
+
+_LOGGER = logging.getLogger("nemu_graph.workflows.workflow_nodes")
+
+_STAGE_PREREQUISITES: dict[Stage, tuple[Stage, ...]] = {
+    "load": (),
+    "script_parse": ("load",),
+    "narrative_plan": ("script_parse",),
+    "continuity": ("narrative_plan",),
+    "concept": ("continuity",),
+    "concept_approval": ("concept",),
+    "direction": ("continuity",),
+    "layout": ("direction",),
+    "render": ("layout",),
+    "compose": ("layout",),
+    "review": ("compose",),
+    "export": ("review",),
+}
+
+_PRODUCER_STAGES: tuple[Stage, ...] = tuple(
+    stage for stage in STAGES if stage not in ("load", "concept_approval")
+)
+
+
+class RetryableStageError(Exception):
+    """A known, side-effect-safe failure that may consume one retry credit."""
+
+    code = "stage_retryable"
+
+
+class StubProducer(Protocol):
+    def __call__(
+        self,
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class StageContext:
+    """Declared, read-only inputs handed to one producer."""
+
+    stage: Stage
+    request: StartWorkflow
+    storyboard_sha256: str
+    chapter_id: UUID
+    chapter_title: str
+    page_count: int
+    upstream: tuple[ArtifactPointer, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StageDeps:
+    request: StartWorkflow
+    reader: WorkflowProjectReader
+    effects: WorkflowEffectStore
+    producers: Mapping[Stage, StubProducer]
+
+
+def _marker(
+    context: StageContext,
+    *,
+    kind: str,
+    extra: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "stage": context.stage,
+        "run_id": str(context.request.run_id),
+        "project_id": str(context.request.project_id),
+        "chapter_id": str(context.chapter_id),
+        "revision_id": str(context.request.revision_id),
+        "storyboard_sha256": context.storyboard_sha256,
+        "upstream": [str(pointer.artifact_id) for pointer in context.upstream],
+        "kind": kind,
+        "chapter_title": context.chapter_title,
+        "page_count": context.page_count,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _script_parse(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="script_parse_stub")
+
+
+def _narrative_plan(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="narrative_plan_stub")
+
+
+def _continuity(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="continuity_stub")
+
+
+def _concept(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="concept_metadata_stub", extra={"text_only": True})
+
+
+def _direction(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="direction_stub")
+
+
+def _layout(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="layout_stub")
+
+
+def _render(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="render_stub", extra={"offline": True})
+
+
+def _compose(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="compose_plan_stub", extra={"plan_status": "planned"})
+
+
+def _review(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="review_plan_stub", extra={"plan_status": "planned"})
+
+
+def _export(
+    context: StageContext, inputs: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    del inputs
+    return _marker(context, kind="export_plan_stub", extra={"plan_status": "planned"})
+
+
+def default_stub_producers() -> dict[Stage, StubProducer]:
+    """Return the deterministic offline producer registry."""
+
+    return {
+        "script_parse": _script_parse,
+        "narrative_plan": _narrative_plan,
+        "continuity": _continuity,
+        "concept": _concept,
+        "direction": _direction,
+        "layout": _layout,
+        "render": _render,
+        "compose": _compose,
+        "review": _review,
+        "export": _export,
+    }
+
+
+def _validate_marker(
+    payload: Mapping[str, object],
+    *,
+    stage: Stage,
+    request: StartWorkflow,
+    storyboard_sha256: str,
+    upstream: tuple[ArtifactPointer, ...],
+) -> dict[str, object]:
+    marker = dict(payload)
+    expected = {
+        "schema_version": 1,
+        "stage": stage,
+        "run_id": str(request.run_id),
+        "project_id": str(request.project_id),
+        "chapter_id": str(request.chapter_id),
+        "revision_id": str(request.revision_id),
+        "storyboard_sha256": storyboard_sha256,
+        "upstream": [str(pointer.artifact_id) for pointer in upstream],
+    }
+    for key, value in expected.items():
+        if marker.get(key) != value:
+            raise InvalidDataError("producer marker does not match its stage contract")
+    encoded = canonical_json_bytes(marker)
+    if len(encoded) > MAX_EFFECT_PAYLOAD_BYTES:
+        raise InvalidDataError("producer marker is too large")
+    return marker
+
+
+class StageNodes:
+    """Builds one bound node callable per stage."""
+
+    def __init__(self, deps: StageDeps) -> None:
+        self._deps = deps
+
+    def node(self, stage: Stage) -> Callable[[WorkflowState], WorkflowState]:
+        if stage == "load":
+            return self._load
+        if stage == "concept_approval":
+            return self._concept_approval
+        return lambda state: self._run_stage(stage, state)
+
+    def _chapter(self, revision: ProjectRevision) -> Chapter:
+        for chapter in revision.project.chapters:
+            if chapter.id == self._deps.request.chapter_id:
+                return chapter
+        raise InvalidDataError("chapter is not part of the pinned revision")
+
+    def _revision(self) -> ProjectRevision:
+        revision = self._deps.reader.load_project_revision(self._deps.request.revision_id)
+        descriptor = self._deps.reader.descriptor()
+        if descriptor.project_id != self._deps.request.project_id:
+            raise InvalidDataError("pinned revision belongs to another project")
+        if revision.project.id != self._deps.request.project_id:
+            raise InvalidDataError("pinned revision project does not match")
+        return revision
+
+    def _load(self, state: WorkflowState) -> WorkflowState:
+        validate_state_shape(state)
+        self._revision()
+        statuses = dict(state["stage_statuses"])
+        statuses["load"] = "done"
+        _LOGGER.debug(
+            "workflow stage entered",
+            extra={
+                "event": "workflow_stage_enter",
+                "run_id": str(self._deps.request.run_id),
+                "stage": "load",
+                "mode": state.get("mode"),
+            },
+        )
+        return {"stage_statuses": statuses}
+
+    def _require_prerequisites(self, stage: Stage, state: WorkflowState) -> None:
+        statuses = state.get("stage_statuses", {})
+        for prerequisite in _STAGE_PREREQUISITES[stage]:
+            status = statuses.get(prerequisite)
+            if status not in ("done", "skipped"):
+                raise InvalidDataError("workflow prerequisite is not complete")
+
+    def _upstream_receipts(
+        self,
+        stage: Stage,
+        state: WorkflowState,
+    ) -> tuple[EffectReceipt, ...]:
+        statuses = state.get("stage_statuses", {})
+        pointers = state.get("artifact_refs", {})
+        receipts: list[EffectReceipt] = []
+        for prerequisite in _STAGE_PREREQUISITES[stage]:
+            if prerequisite == "load" or statuses.get(prerequisite) == "skipped":
+                continue
+            pointer_payload_value = pointers.get(prerequisite)
+            if pointer_payload_value is None:
+                raise InvalidDataError("workflow prerequisite artifact is missing")
+            pointer = pointer_from_payload(pointer_payload_value)
+            receipts.append(
+                self._deps.effects.get_by_artifact(
+                    self._deps.request.run_id,
+                    pointer.revision_id,
+                    pointer.artifact_id,
+                )
+            )
+        return tuple(receipts)
+
+    def _run_stage(self, stage: Stage, state: WorkflowState) -> WorkflowState:
+        validate_state_shape(state)
+        if state.get("outcome") != "running":
+            return {}
+        self._require_prerequisites(stage, state)
+        revision = self._revision()
+        chapter = self._chapter(revision)
+        storyboard_sha256 = revision.manifest.storyboard_sha256
+        receipts = self._upstream_receipts(stage, state)
+        upstream = tuple(receipt.pointer() for receipt in receipts)
+        effect_key = compute_effect_key(
+            self._deps.request,
+            stage,
+            storyboard_sha256=storyboard_sha256,
+            upstream=tuple(
+                UpstreamRef(
+                    artifact_id=str(receipt.artifact_id),
+                    revision_id=str(receipt.revision_id),
+                    payload_sha256=receipt.payload_sha256,
+                )
+                for receipt in receipts
+            ),
+        )
+
+        _LOGGER.debug(
+            "workflow stage entered",
+            extra={
+                "event": "workflow_stage_enter",
+                "run_id": str(self._deps.request.run_id),
+                "stage": stage,
+                "mode": state.get("mode"),
+            },
+        )
+
+        existing = self._deps.effects.get_by_key(effect_key)
+        if existing is not None:
+            _LOGGER.debug(
+                "workflow effect reused",
+                extra={
+                    "event": "workflow_effect_reused",
+                    "run_id": str(self._deps.request.run_id),
+                    "stage": stage,
+                    "artifact_id": str(existing.artifact_id),
+                },
+            )
+            return self._mark_done(state, stage, existing.pointer())
+
+        producer = self._deps.producers.get(stage)
+        if producer is None:
+            return self._fail(state, stage, "producer_registry_incomplete")
+
+        context = StageContext(
+            stage=stage,
+            request=self._deps.request,
+            storyboard_sha256=storyboard_sha256,
+            chapter_id=chapter.id,
+            chapter_title=chapter.title,
+            page_count=len(chapter.pages),
+            upstream=upstream,
+        )
+        try:
+            payload = producer(context, tuple(receipt.decoded() for receipt in receipts))
+            marker = _validate_marker(
+                payload,
+                stage=stage,
+                request=self._deps.request,
+                storyboard_sha256=storyboard_sha256,
+                upstream=upstream,
+            )
+        except RetryableStageError:
+            return self._retry_or_fail(state, stage)
+        except NemuError as error:
+            return self._fail(state, stage, error.code)
+        except Exception:
+            _LOGGER.error(
+                "workflow stage interrupted",
+                extra={
+                    "event": "workflow_stage_interrupted",
+                    "run_id": str(self._deps.request.run_id),
+                    "stage": stage,
+                    "error_code": "workflow_interrupted",
+                },
+            )
+            raise WorkflowInterruptedError() from None
+
+        encoded = canonical_json_bytes(marker)
+        receipt = EffectReceipt(
+            effect_key=effect_key,
+            artifact_id=derive_artifact_id(effect_key),
+            run_id=self._deps.request.run_id,
+            revision_id=self._deps.request.revision_id,
+            stage=stage,
+            payload_sha256=hashlib.sha256(encoded).hexdigest(),
+            payload=encoded,
+        )
+        try:
+            stored = self._deps.effects.put(receipt)
+        except NemuError as error:
+            return self._fail(state, stage, error.code)
+
+        _LOGGER.debug(
+            "workflow effect committed",
+            extra={
+                "event": "workflow_effect_committed",
+                "run_id": str(self._deps.request.run_id),
+                "stage": stage,
+                "artifact_id": str(stored.artifact_id),
+            },
+        )
+        return self._mark_done(state, stage, stored.pointer())
+
+    def _mark_done(
+        self,
+        state: WorkflowState,
+        stage: Stage,
+        pointer: ArtifactPointer,
+    ) -> WorkflowState:
+        statuses = dict(state["stage_statuses"])
+        statuses[stage] = "done"
+        pointers = dict(state.get("artifact_refs", {}))
+        pointers[stage] = pointer_payload(pointer)
+        update: WorkflowState = {
+            "stage_statuses": statuses,
+            "artifact_refs": pointers,
+        }
+        if stage == "export":
+            update["outcome"] = "completed"
+        return update
+
+    def _fail(self, state: WorkflowState, stage: Stage, code: str) -> WorkflowState:
+        statuses = dict(state["stage_statuses"])
+        statuses[stage] = "failed"
+        _LOGGER.warning(
+            "workflow stage failed",
+            extra={
+                "event": "workflow_stage_failed",
+                "run_id": str(self._deps.request.run_id),
+                "stage": stage,
+                "status": "failed",
+                "error_code": code,
+            },
+        )
+        return {
+            "stage_statuses": statuses,
+            "outcome": "failed",
+            "error_code": code,
+        }
+
+    def _retry_or_fail(self, state: WorkflowState, stage: Stage) -> WorkflowState:
+        budget = state.get("retries_remaining", 0)
+        statuses = dict(state["stage_statuses"])
+        if budget <= 0:
+            return self._fail(state, stage, "retry_exhausted")
+        statuses[stage] = "retry_pending"
+        _LOGGER.warning(
+            "workflow stage retry",
+            extra={
+                "event": "workflow_stage_retry",
+                "run_id": str(self._deps.request.run_id),
+                "stage": stage,
+                "status": "retry_pending",
+                "retries_remaining": budget - 1,
+            },
+        )
+        return {
+            "stage_statuses": statuses,
+            "retries_remaining": budget - 1,
+            "warning_codes": with_warning(list(state.get("warning_codes", [])), "retry_scheduled"),
+            "outcome": "running",
+        }
+
+    def _concept_approval(self, state: WorkflowState) -> WorkflowState:
+        validate_state_shape(state)
+        if state.get("outcome") != "running":
+            return {}
+        self._require_prerequisites("concept_approval", state)
+        pointer_value = state.get("artifact_refs", {}).get("concept")
+        if pointer_value is None:
+            return self._fail(state, "concept_approval", "missing_concept_artifact")
+        pointer = pointer_from_payload(pointer_value)
+
+        # Side-effect-free preamble: no writes, receipts, or notifications occur
+        # before the single human interrupt.
+        decision = interrupt(
+            {
+                "kind": "concept_approval",
+                "concept": pointer_payload(pointer),
+            }
+        )
+        statuses = dict(state["stage_statuses"])
+        try:
+            validated = _parse_decision(decision)
+        except InvalidDataError:
+            statuses["concept_approval"] = "failed"
+            return {
+                "stage_statuses": statuses,
+                "outcome": "failed",
+                "error_code": "invalid_data",
+            }
+        if validated == "approve":
+            statuses["concept_approval"] = "done"
+            return {"stage_statuses": statuses}
+        statuses["concept_approval"] = "rejected"
+        return {
+            "stage_statuses": statuses,
+            "outcome": "rejected",
+            "error_code": None,
+        }
+
+
+def _parse_decision(decision: object) -> ApprovalDecision:
+    if not isinstance(decision, Mapping):
+        raise InvalidDataError("approval decision is invalid")
+    value = decision.get("decision")
+    if value == "approve":
+        return "approve"
+    if value == "reject":
+        return "reject"
+    raise InvalidDataError("approval decision is invalid")
+
+
+__all__ = [
+    "RetryableStageError",
+    "StageContext",
+    "StageDeps",
+    "StageNodes",
+    "StubProducer",
+    "default_stub_producers",
+]

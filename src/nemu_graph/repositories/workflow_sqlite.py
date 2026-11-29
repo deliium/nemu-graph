@@ -358,7 +358,10 @@ class _EffectStore:
         parameters: tuple[object, ...],
     ) -> sqlite3.Row | None:
         try:
-            return self._connection.execute(statement, parameters).fetchone()
+            return cast(
+                sqlite3.Row | None,
+                self._connection.execute(statement, parameters).fetchone(),
+            )
         except sqlite3.Error:
             raise StorageError("workflow effect could not be read") from None
 
@@ -484,14 +487,10 @@ class WorkflowRuntimeRepository:
                 checkpoints = _connect(self._paths.checkpoints)
             else:
                 if not registry_empty and _has_any_receipt(effects):
-                    raise StorageError(
-                        "workflow receipts exist without checkpoint progress"
-                    )
+                    raise StorageError("workflow receipts exist without checkpoint progress")
                 if initialize:
                     checkpoints = _connect(self._paths.checkpoints)
-                    checkpoints.execute(
-                        f"PRAGMA application_id = {_CHECKPOINT_APPLICATION_ID}"
-                    )
+                    checkpoints.execute(f"PRAGMA application_id = {_CHECKPOINT_APPLICATION_ID}")
                 elif registry_empty:
                     raise NotFoundError("workflow run not found")
 
@@ -523,6 +522,7 @@ class WorkflowRuntimeRepository:
                 except sqlite3.Error:
                     pass
             _release_gate(gate)
+
 
 def _default_checkpointer(connection: sqlite3.Connection) -> Any:
     from langgraph.checkpoint.sqlite import SqliteSaver

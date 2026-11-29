@@ -91,3 +91,28 @@ implemented in `v1-01`.
   hides the explicit publication boundary that local file assets require.
 - **Automatic crash recovery.** Deferred: recovery policy needs explicit tooling
   and user-visible semantics; silent repair could resurrect unpublished data.
+
+## Extension 2026-11-30: durable chapter threads (`v1-03`)
+
+Decision 2 above remains accurate for the read-only project-status graph: it is
+still ephemeral and checkpoint-free. It is extended, not reversed, for chapter
+runs.
+
+Chapter orchestration now uses the official LangGraph SQLite saver for durable
+threads, interrupt state, and crash recovery. Execution stays synchronous and
+in-process; no autonomous agent loop, background worker, server, or custom
+checkpoint engine is introduced. `StateGraph` remains the only scheduler.
+
+Business artifacts remain outside graph checkpoints. Checkpoint values carry
+pinned IDs, selectors, stage status, stable artifact pointers, bounded warnings,
+a retry budget, and a safe terminal outcome. Immutable run inputs and effect
+receipts live in `.nemu/workflow-effects.sqlite3`; the saver owns
+`.nemu/workflow-checkpoints.sqlite3`; a separate gate database serializes runtime
+operations. Publication state in `.nemu/state.sqlite3` remains independently
+authoritative and is not opened by the runtime.
+
+Backups for projects with chapter runs must include all three workflow databases
+(plus WAL/SHM state) in addition to `storyboard/` and `.nemu/state.sqlite3`.
+Provider work remains later scope: external dispatch requires a persisted intent
+and an explicit backend reconciliation contract before any real image node is
+registered.

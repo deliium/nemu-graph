@@ -4,9 +4,10 @@
 
 ## Status
 
-Domain and persistence milestone (`v1-02`). The Core installs, runs offline, and
-publishes versioned v2 creative snapshots with visual-bible/asset and editor-map
-sidecars. Composition, export, the localhost API, and the Krita plugin remain
+Workflow-runtime milestone (`v1-03`). The Core installs, runs offline, publishes
+versioned v2 creative snapshots with visual-bible/asset and editor-map sidecars,
+and executes durable checkpointed chapter runs against offline stub stages.
+Composition, media export, the localhost API, and the Krita plugin remain
 reserved boundaries only.
 
 ## Process model
@@ -14,9 +15,11 @@ reserved boundaries only.
 - **Core** is a standalone Python 3.12+ process. It owns configuration, domain
   schemas, local storage, orchestration, generation ports, and future
   composition/export.
-- **LangGraph** runs in-process inside Core for explicit, synchronous,
-  process-local workflows. There is no autonomous loop, background service,
-  graph checkpointer, or server dependency.
+- **LangGraph** runs in-process inside Core for explicit, synchronous workflows.
+  A read-only project-status graph stays ephemeral and checkpoint-free. Chapter
+  runs use the official SQLite saver for durable threads, interrupts, and crash
+  recovery. There is no autonomous loop, background service, or server
+  dependency.
 - **Krita** is the editor and a separate future client process. It communicates
   over a future authenticated localhost API. Core never imports the Krita SDK or
   Qt bindings, and no canvas UI is built here.
@@ -35,14 +38,14 @@ are forbidden, are checked with `ast`, and include imports under `TYPE_CHECKING`
 | `domain` | none | Creative and revision schemas, no IO |
 | `generation` | `domain` | Provider-neutral request/results |
 | `services` | `domain`, `generation` | Ports and reusable project use cases |
-| `repositories` | `domain`, `services.ports` | Filesystem, SQLite, revision implementation |
+| `repositories` | `domain`, `services.ports`, `services.workflow_effects` | Filesystem, SQLite, revision, and workflow-runtime implementation |
 | `workflows` | `domain`, `services` | Core-owned orchestration |
 | `layout` | `domain` | Future pure page geometry |
 | `composition` | `domain`, `layout` | Future deterministic assembly |
 | `export` | `domain`, `composition` | Future output conversion |
 | `integrations` | `domain`, `generation`, `services.ports`, `settings` | Replaceable external provider adapters |
-| `transport` | `settings`, `domain`, `services`, `workflows`, `repositories`, `integrations` | Future local API and dependency assembly |
-| `cli.py`, `__main__.py` | `settings`; `__main__` may import `cli` | Installed entry points |
+| `transport` | `settings`, `domain`, `services`, `workflows`, `repositories`, `integrations` | In-process dependency assembly; future local API |
+| `cli.py`, `__main__.py` | `settings`; `cli.py` may import `transport.workflow_runtime`; `__main__` may import `cli` | Installed entry points |
 
 Consequences:
 
@@ -50,6 +53,11 @@ Consequences:
 - LangGraph belongs in `workflows`; HTTPX belongs in provider `integrations`;
   SQLite belongs in `repositories`; Pydantic schemas and settings stay at typed
   data boundaries.
+- `repositories` may import only the transport-neutral `services.workflow_effects`
+  contract in addition to `services.ports`; graph definitions never import
+  repositories, renderers, or providers.
+- `cli.py` may import `transport.workflow_runtime` for assembly and DTO
+  re-exports. Provider settings are not resolved by workflow subcommands.
 - No dynamic cross-boundary imports are used.
 
 ## Workspace ownership
@@ -73,6 +81,9 @@ from the location of `.env`.
 | `krita/` | Artist-owned `.kra` working files. Core only creates the directory and never reads or writes file bytes. |
 | `.nemu/assets/` | Immutable generated reference/concept blobs addressed by blob ID plus digest. |
 | `.nemu/state.sqlite3` | SQLite publication and head state, local to the project. |
+| `.nemu/workflow-gate.sqlite3` | Per-project workflow write gate; stores no progress. |
+| `.nemu/workflow-effects.sqlite3` | Immutable run inputs and committed effect receipts/artifacts. |
+| `.nemu/workflow-checkpoints.sqlite3` | LangGraph saver threads, pending tasks, and interrupts. |
 
 ### Data ownership
 
@@ -149,10 +160,41 @@ directories such as `scripts/` and `krita/` may be symlinked by the artist.
 
 ### Backup procedure
 
-Back up both `storyboard/` and `.nemu/state.sqlite3`. Close all writers while
-copying, or snapshot the whole project directory atomically. A directory scan of
-`storyboard/revisions/` alone is not a publication listing; readers must use the
-store.
+Back up both `storyboard/` and `.nemu/state.sqlite3`. For durable chapter runs,
+also include `.nemu/workflow-gate.sqlite3`, `.nemu/workflow-effects.sqlite3`, and
+`.nemu/workflow-checkpoints.sqlite3` with any WAL/SHM state. Close all writers
+while copying, or snapshot the whole project directory atomically. A directory
+scan of `storyboard/revisions/` alone is not a publication listing; readers must
+use the store.
+
+## Durable chapter workflow runtime
+
+`StateGraph` exclusively decides chapter-run scheduling. The compiled graph
+receives injected ports and offline producers; it never imports SQLite,
+renderers, or providers. One project-scoped run UUID is the saver `thread_id`.
+
+- Checkpoint state pins project/chapter/revision IDs and carries only selectors,
+  stage status, stable artifact pointers, bounded warnings, a retry budget, and
+  a safe terminal outcome. Business payloads stay in
+  `.nemu/workflow-effects.sqlite3`.
+- Effects use deterministic task keys derived from pinned identity, selectors,
+  the storyboard digest, and ordered upstream artifact digests. A committed
+  receipt is returned on replay; a producer is not invoked again.
+- Optional concept approval is a single `interrupt()`. The node performs no
+  side-effecting work before it. An active interrupt requires an
+  interrupt-ID-targeted decision; pending non-interrupt work requires an explicit
+  continuation. Terminal, stale, and duplicate attempts are refused.
+- `structural` mode skips concept/approval when unselected and always skips
+  render. `comfyui` mode runs an offline visual stub. Neither mode dispatches an
+  external backend.
+- Chapter-run invocation and inspection run inside
+  `langsmith.tracing_context(enabled=False)`; inherited remote tracing is ignored
+  while local stderr events remain.
+- Missing checkpoints with surviving receipts fail closed. Unsupported saver or
+  effect schemas and invalid database identities also fail closed.
+
+See [Durable Workflow Runtime](workflow-runtime.md) for commands, diagrams, the
+mode matrix, and recovery procedures.
 
 ## Version compatibility
 
@@ -170,6 +212,9 @@ independent.
   explicit version, a pure sequential migration with validated inputs, and a
   reader-first rollout. V1 bytes are never rewritten on read.
 - SQLite: `user_version = 1`; unknown versions are rejected.
+- Workflow runtime: effect storage `user_version = 1` and checkpoint storage
+  `application_id = 0x4E475743`; unknown identities or versions fail closed.
+  LangGraph and its official SQLite saver are direct pinned dependencies.
 - Future HTTP API: major 1; additive fields tolerated; breaking changes require
   `/v2`. Clients check the major before use.
 
@@ -196,7 +241,8 @@ Future layout/composition/export code must obey these rules:
 
 Stable Core error codes: `invalid_config`, `invalid_data`, `not_found`,
 `revision_conflict`, `storage_error`, `provider_unavailable`,
-`provider_response`. Messages are sanitized; user-controlled values, secrets,
+`provider_response`, `workflow_busy`, `workflow_conflict`, and
+`workflow_interrupted`. Messages are sanitized; user-controlled values, secrets,
 document content, URLs, and raw exception text are not forwarded.
 
 Future localhost logging is limited to route template, status, elapsed time, and
@@ -209,6 +255,8 @@ See [ADR 0001](adr/0001-standalone-core.md) and the
 
 - [Project Format and Compatibility](project-format.md) — exact on-disk schemas,
   migration, paths, and ownership.
+- [Durable Workflow Runtime](workflow-runtime.md) — chapter runs, effects,
+  approval, and crash recovery.
 - [Future Krita and Localhost Contract](krita-contract.md) — editor boundary and
   mapping sidecar.
 - [ADR 0001: standalone Core](adr/0001-standalone-core.md) — rationale for the

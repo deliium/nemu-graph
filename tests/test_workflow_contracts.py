@@ -11,10 +11,10 @@ import pytest
 from nemu_graph.errors import InvalidDataError
 from nemu_graph.services import workflow_runs
 from nemu_graph.services.workflow_runs import (
-    ApprovalResume,
-    ArtifactPointer,
     MAX_HISTORY_LIMIT,
     STAGES,
+    ApprovalResume,
+    ArtifactPointer,
     StartWorkflow,
     WorkflowStatus,
     canonical_uuid,

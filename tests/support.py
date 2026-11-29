@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import shutil
+from pathlib import Path
 from uuid import UUID
 
 from nemu_graph.domain.assets import (
@@ -15,6 +18,7 @@ from nemu_graph.domain.assets import (
     RenderArtifact,
     VisualPrompt,
 )
+from nemu_graph.domain.editor_map import EditorMap
 from nemu_graph.domain.project import (
     SFX,
     CameraDirection,
@@ -29,6 +33,8 @@ from nemu_graph.domain.project import (
     Scene,
     SpatialState,
 )
+from nemu_graph.domain.project_codec import decode_project
+from nemu_graph.domain.revision_bundle import Revision
 from nemu_graph.domain.revisions import ArtifactRef, ProjectDescriptor
 from nemu_graph.domain.values import SourceProvenance, VersionRef
 from nemu_graph.domain.visual_bible import (
@@ -44,6 +50,10 @@ from nemu_graph.domain.visual_bible import (
     VisualBible,
     VisualBibleEntry,
 )
+from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+from nemu_graph.repositories.sqlite import SQLiteProjectStore
+from nemu_graph.repositories.visual_sources import load_visual_source
+from nemu_graph.repositories.workspace import Workspace
 
 PROJECT_ID = UUID("11111111-1111-4111-8111-111111111111")
 CHAPTER_ID = UUID("10000000-0000-4000-8000-000000000001")
@@ -398,3 +408,387 @@ def asset_manifest(
         pages=(page_artifact(),) if pages is None else pages,
         visual_bible=visual_bible_catalog() if visual_bible is None else visual_bible,
     )
+
+
+FIXTURES_V2 = Path(__file__).resolve().parent / "fixtures" / "example-project-v2"
+FIXTURES_V1 = Path(__file__).resolve().parent / "fixtures" / "example-project"
+
+
+def fixture_descriptor() -> ProjectDescriptor:
+    return ProjectDescriptor.model_validate_json((FIXTURES_V2 / "project.json").read_text())
+
+
+def fixture_workspace(tmp_path: Path) -> Workspace:
+    workspace = Workspace(tmp_path / "project")
+    workspace.initialize(fixture_descriptor())
+    for source in (FIXTURES_V2 / "visual-bible").glob("*.md"):
+        shutil.copyfile(source, workspace.root / "visual-bible" / source.name)
+    return workspace
+
+
+def fixture_storyboard_bytes() -> bytes:
+    return (FIXTURES_V2 / "storyboard.json").read_bytes()
+
+
+def bind_fixture_assets(
+    workspace: Workspace,
+    artifacts: FilesystemArtifactStore,
+    *,
+    revision_id: UUID = REVISION_ID,
+) -> AssetManifest:
+    template = json.loads((FIXTURES_V2 / "assets.json").read_text(encoding="utf-8"))
+    reference_blob = artifacts.put_catalog_blob(b"reference-sentinel", ".png")
+    concept_blob = artifacts.put_catalog_blob(b"concept-sentinel", ".png")
+    render_ref = artifacts.put("render", ".png", b"render-sentinel")
+    ora_one = artifacts.put("layered", ".ora", b"ora-one-sentinel")
+    ora_two = artifacts.put("layered", ".ora", b"ora-two-sentinel")
+
+    character = load_visual_source(workspace, "visual-bible/character.md")
+    location = load_visual_source(workspace, "visual-bible/location.md")
+    style = load_visual_source(workspace, "visual-bible/style.md")
+
+    template["revision_id"] = str(revision_id)
+    template["sources"] = [
+        character.source_record.model_dump(mode="json"),
+        location.source_record.model_dump(mode="json"),
+        style.source_record.model_dump(mode="json"),
+    ]
+    template["references"][0]["blob"] = reference_blob.model_dump(mode="json")
+    template["concepts"][0]["blob"] = concept_blob.model_dump(mode="json")
+    template["renders"][0]["artifact"] = render_ref.model_dump(mode="json")
+    template["pages"][0]["artifact"] = ora_one.model_dump(mode="json")
+    template["pages"][1]["artifact"] = ora_two.model_dump(mode="json")
+    template["visual_bible"]["characters"][0] = character.record.model_dump(mode="json")
+    template["visual_bible"]["locations"][0] = location.record.model_dump(mode="json")
+    template["visual_bible"]["briefs"][1] = style.record.model_dump(mode="json")
+    return AssetManifest.model_validate(template)
+
+
+def bind_fixture_editor(*, revision_id: UUID = REVISION_ID) -> EditorMap:
+    template = json.loads((FIXTURES_V2 / "editor-map.json").read_text(encoding="utf-8"))
+    template["revision_id"] = str(revision_id)
+    return EditorMap.model_validate(template)
+
+
+def write_krita_sentinel(workspace: Workspace, data: bytes = b"artist-owned") -> Path:
+    path = workspace.root / "krita" / "page-001.kra"
+    path.write_bytes(data)
+    return path
+
+
+def publish_fixture_revision(
+    store: SQLiteProjectStore,
+    artifacts: FilesystemArtifactStore,
+    project: Project,
+    assets: AssetManifest,
+    editor: EditorMap,
+    revision_id: UUID,
+    expected_head: UUID | None,
+    *,
+    origin: str = "artist",
+) -> Revision:
+    return store.project_revision_transaction(expected_head, artifacts).commit(
+        revision_id,
+        project,
+        assets,
+        editor,
+        origin=origin,  # type: ignore[arg-type]
+    )
+
+
+def publish_example_project(tmp_path: Path) -> tuple[Workspace, UUID]:
+    """Materialize, bind, and publish the checked-in two-page v2 fixture."""
+
+    workspace = fixture_workspace(tmp_path)
+    artifacts = FilesystemArtifactStore(workspace)
+    store = SQLiteProjectStore.open(workspace, artifacts)
+    project = decode_project(fixture_storyboard_bytes(), fixture_descriptor())
+    assets = bind_fixture_assets(workspace, artifacts)
+    editor = bind_fixture_editor()
+    write_krita_sentinel(workspace)
+    publish_fixture_revision(
+        store,
+        artifacts,
+        project,
+        assets,
+        editor,
+        REVISION_ID,
+        None,
+    )
+    return workspace, REVISION_ID
+
+
+def _child_request(
+    run_id: str,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    mode: str,
+    develop_concept: str,
+    require_concept_approval: str,
+    retry_budget: str,
+):
+    from nemu_graph.services.workflow_runs import StartWorkflow
+
+    return StartWorkflow(
+        run_id=UUID(run_id),
+        project_id=UUID(project_id),
+        chapter_id=UUID(chapter_id),
+        revision_id=UUID(revision_id),
+        mode=mode,  # type: ignore[arg-type]
+        develop_concept=develop_concept == "1",
+        require_concept_approval=require_concept_approval == "1",
+        retry_budget=int(retry_budget),
+    )
+
+
+def _child_config(run_id: UUID) -> dict[str, object]:
+    return {
+        "configurable": {"thread_id": str(run_id), "checkpoint_ns": ""},
+        "recursion_limit": 64,
+    }
+
+
+def _child_graph(root: Path, request, effect_store, producers):
+    from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+    from nemu_graph.repositories.sqlite import SQLiteProjectStore
+    from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
+    from nemu_graph.repositories.workspace import Workspace
+    from nemu_graph.workflows.chapter_workflow import build_chapter_graph
+    from nemu_graph.workflows.workflow_nodes import StageDeps
+
+    workspace = Workspace(root)
+    repository = WorkflowRuntimeRepository(workspace.root)
+    session_cm = repository.open(initialize=True)
+    session = session_cm.__enter__()
+    session.run_store.register(request)
+    reader = SQLiteProjectStore.open_existing(workspace, FilesystemArtifactStore(workspace))
+    deps = StageDeps(
+        request=request,
+        reader=reader,
+        effects=effect_store(session.effect_store),
+        producers=producers,
+    )
+    graph = build_chapter_graph(deps, session.checkpointer)
+    return session_cm, session, graph
+
+
+def _counting_producers(counter: Path, stages: tuple[str, ...]):
+    from nemu_graph.workflows.workflow_nodes import default_stub_producers
+
+    producers = default_stub_producers()
+    for stage in stages:
+        original = producers[stage]  # type: ignore[index]
+
+        def counted(context, inputs, _original=original):
+            with counter.open("a", encoding="utf-8") as handle:
+                handle.write(f"produce:{context.stage}\n")
+            return _original(context, inputs)
+
+        producers[stage] = counted  # type: ignore[index]
+    return producers
+
+
+def restart_kill_after_render_commit(
+    root: str,
+    run_id: str,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    counter: str,
+) -> None:
+    import os
+
+    from nemu_graph.workflows.workflow_state import initialize_state
+
+    counter_path = Path(counter)
+    request = _child_request(run_id, project_id, chapter_id, revision_id, "comfyui", "0", "0", "1")
+
+    class Effects:
+        def __init__(self, real) -> None:
+            self._real = real
+
+        def get_by_key(self, key):
+            return self._real.get_by_key(key)
+
+        def get_by_artifact(self, run, revision, artifact):
+            return self._real.get_by_artifact(run, revision, artifact)
+
+        def has_receipts(self, run):
+            return self._real.has_receipts(run)
+
+        def put(self, receipt):
+            stored = self._real.put(receipt)
+            if receipt.stage == "render":
+                with counter_path.open("a", encoding="utf-8") as handle:
+                    handle.write("commit:render\n")
+                os._exit(73)
+            return stored
+
+    cm, session, graph = _child_graph(
+        Path(root),
+        request,
+        Effects,
+        _counting_producers(counter_path, ("render",)),
+    )
+    try:
+        graph.invoke(
+            initialize_state(request),
+            _child_config(request.run_id),
+            durability="sync",
+        )
+    finally:
+        session_cm_exit = getattr(cm, "__exit__", None)
+        if session_cm_exit is not None:
+            session_cm_exit(None, None, None)
+
+
+def restart_kill_before_render_commit(
+    root: str,
+    run_id: str,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    counter: str,
+) -> None:
+    import os
+    import sqlite3
+
+    from nemu_graph.workflows.workflow_state import initialize_state
+
+    counter_path = Path(counter)
+    request = _child_request(run_id, project_id, chapter_id, revision_id, "comfyui", "0", "0", "1")
+    killing = [False]
+    real_connect = sqlite3.connect
+
+    class KillingConnection(sqlite3.Connection):
+        def commit(self) -> None:
+            if killing[0]:
+                os._exit(74)
+            super().commit()
+
+    def connect(*args: object, **kwargs: object) -> object:
+        kwargs["factory"] = KillingConnection
+        return real_connect(*args, **kwargs)
+
+    sqlite3.connect = connect  # type: ignore[assignment]
+
+    class Effects:
+        def __init__(self, real) -> None:
+            self._real = real
+
+        def get_by_key(self, key):
+            return self._real.get_by_key(key)
+
+        def get_by_artifact(self, run, revision, artifact):
+            return self._real.get_by_artifact(run, revision, artifact)
+
+        def has_receipts(self, run):
+            return self._real.has_receipts(run)
+
+        def put(self, receipt):
+            if receipt.stage == "render":
+                killing[0] = True
+                try:
+                    return self._real.put(receipt)
+                finally:
+                    killing[0] = False
+            return self._real.put(receipt)
+
+    cm, session, graph = _child_graph(
+        Path(root),
+        request,
+        Effects,
+        _counting_producers(counter_path, ("render",)),
+    )
+    try:
+        graph.invoke(
+            initialize_state(request),
+            _child_config(request.run_id),
+            durability="sync",
+        )
+    finally:
+        session_cm_exit = getattr(cm, "__exit__", None)
+        if session_cm_exit is not None:
+            session_cm_exit(None, None, None)
+
+
+def restart_kill_after_approval_decision(
+    root: str,
+    run_id: str,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    counter: str,
+) -> None:
+    import os
+
+    from nemu_graph.workflows import workflow_nodes
+
+    counter_path = Path(counter)
+    request = _child_request(run_id, project_id, chapter_id, revision_id, "comfyui", "1", "1", "1")
+    real_interrupt = workflow_nodes.interrupt
+
+    def killing_interrupt(value):
+        decision = real_interrupt(value)
+        if isinstance(decision, dict) and "decision" in decision:
+            os._exit(75)
+        return decision
+
+    workflow_nodes.interrupt = killing_interrupt
+    cm, session, graph = _child_graph(
+        Path(root),
+        request,
+        lambda real: real,
+        _counting_producers(counter_path, ("concept",)),
+    )
+    try:
+        config = _child_config(request.run_id)
+        snapshot = graph.get_state(config)
+        interrupts = tuple(snapshot.interrupts)
+        if not interrupts:
+            raise SystemExit(76)
+        from langgraph.types import Command
+
+        graph.invoke(
+            Command(resume={str(interrupts[0].id): {"decision": "approve"}}),
+            config,
+            durability="sync",
+        )
+    finally:
+        session_cm_exit = getattr(cm, "__exit__", None)
+        if session_cm_exit is not None:
+            session_cm_exit(None, None, None)
+
+
+def restart_continue_with_counter(
+    root: str,
+    run_id: str,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    counter: str,
+) -> None:
+    from nemu_graph.workflows.workflow_state import initialize_state
+
+    counter_path = Path(counter)
+    request = _child_request(run_id, project_id, chapter_id, revision_id, "comfyui", "0", "0", "1")
+    cm, session, graph = _child_graph(
+        Path(root),
+        request,
+        lambda real: real,
+        _counting_producers(counter_path, ("render",)),
+    )
+    try:
+        config = _child_config(request.run_id)
+        snapshot = graph.get_state(config)
+        values = dict(snapshot.values or {})
+        graph.invoke(
+            None if values else initialize_state(request),
+            config,
+            durability="sync",
+        )
+    finally:
+        session_cm_exit = getattr(cm, "__exit__", None)
+        if session_cm_exit is not None:
+            session_cm_exit(None, None, None)
