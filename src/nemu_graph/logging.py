@@ -20,6 +20,12 @@ _ALLOWED_CONTEXT = (
     "revision_id",
     "operation",
     "duration_ms",
+    "artifact_id",
+    "blob_id",
+    "kind",
+    "entity_id",
+    "document_kind",
+    "version",
 )
 _LEVELS = {
     "DEBUG": logging.DEBUG,
