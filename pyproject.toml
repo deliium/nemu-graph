@@ -13,7 +13,9 @@ authors = [{ name = "NemuGraph contributors" }]
 dependencies = [
     "pydantic>=2,<3",
     "pydantic-settings>=2,<3",
-    "langgraph>=1,<2",
+    "langgraph==1.2.24",
+    "langgraph-checkpoint-sqlite==3.1.3",
+    "langsmith>=0.16.3,<1",
     "httpx>=0.28,<1",
 ]
 
