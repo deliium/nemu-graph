@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nemu-graph"
+version = "0.1.0"
+description = "Local-first AI-assisted manga nemu harness"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "CC0-1.0" }
+authors = [{ name = "NemuGraph contributors" }]
+dependencies = [
+    "pydantic>=2,<3",
+    "pydantic-settings>=2,<3",
+    "langgraph>=1,<2",
+    "httpx>=0.28,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8,<10",
+    "pytest-socket>=0.7,<1",
+    "ruff>=0.11,<1",
+    "mypy>=1.15,<2",
+]
+
+[project.scripts]
+nemu = "nemu_graph.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["nemu_graph*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--disable-socket"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+exclude = [
+    ".ai-factory",
+    ".codex",
+    ".cursor",
+    ".git",
+    ".idea",
+    ".opencode",
+    ".venv*",
+    "build",
+    "dist",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/nemu_graph"]
+warn_unused_ignores = true
