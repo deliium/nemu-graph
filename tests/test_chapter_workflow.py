@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,6 +23,7 @@ from nemu_graph.workflows.workflow_nodes import (
     RetryableStageError,
     StageContext,
     StageDeps,
+    StageNodes,
     StubProducer,
     default_stub_producers,
 )
@@ -121,6 +123,9 @@ class _Harness:
             connection.close()
         assert row is not None
         return str(row[0]), str(row[1]), bytes(row[2])
+
+    def payload(self, run_id: UUID, stage: str) -> dict[str, object]:
+        return json.loads(self.receipt(run_id, stage)[2])
 
 
 def _config(run_id: UUID) -> dict[str, object]:
@@ -251,6 +256,73 @@ def test_wrong_approval_and_unknown_states_fail_closed(tmp_path: Path) -> None:
     assert harness.counts(request.run_id).get("direction", 0) == 0
 
 
+def test_approval_route_requires_a_committed_decision() -> None:
+    from langgraph.graph import END
+
+    from nemu_graph.workflows.chapter_workflow import _approval_route
+
+    request = StartWorkflow(
+        run_id=UUID("d0000000-0000-4000-8000-0000000000bb"),
+        project_id=support.PROJECT_ID,
+        chapter_id=support.CHAPTER_ID,
+        revision_id=UUID("b0000000-0000-4000-8000-000000000001"),
+        develop_concept=True,
+        require_concept_approval=True,
+    )
+    state = initialize_state(request)
+
+    # Pending, skipped, and unknown approval states must not reach direction.
+    assert _approval_route(state) == END
+    for status in ("skipped", "retry_pending"):
+        statuses = dict(state["stage_statuses"])
+        statuses["concept_approval"] = status
+        assert _approval_route({**state, "stage_statuses": statuses}) == (
+            "concept_approval" if status == "retry_pending" else END
+        )
+
+    approved = dict(state["stage_statuses"])
+    approved["concept_approval"] = "done"
+    assert _approval_route({**state, "stage_statuses": approved}) == "direction"
+
+    rejected = dict(state["stage_statuses"])
+    rejected["concept_approval"] = "rejected"
+    assert _approval_route({**state, "stage_statuses": rejected, "outcome": "rejected"}) == END
+
+
+def test_missing_prerequisite_artifact_halts_without_downstream_effects(
+    tmp_path: Path,
+) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request()
+    reader = SQLiteProjectStore.open_existing(
+        harness.workspace, FilesystemArtifactStore(harness.workspace)
+    )
+
+    with harness.repository.open(initialize=True) as session:
+        session.run_store.register(request)
+        deps = StageDeps(
+            request=request,
+            reader=reader,
+            effects=session.effect_store,
+            producers=default_stub_producers(),
+        )
+        nodes = StageNodes(deps)
+        state = initialize_state(request)
+        statuses = dict(state["stage_statuses"])
+        for stage in ("load", "script_parse", "narrative_plan", "continuity"):
+            statuses[stage] = "done"
+
+        # `continuity` is marked done but its artifact pointer is absent.
+        update = nodes.node("direction")({**state, "stage_statuses": statuses})
+
+        assert update["outcome"] == "failed"
+        assert update["error_code"] == "invalid_data"
+        assert update["stage_statuses"]["direction"] == "failed"
+        assert not session.effect_store.has_receipts(request.run_id)
+
+    assert harness.counts(request.run_id) == {}
+
+
 @pytest.mark.parametrize(("budget", "attempts"), [(0, 1), (1, 2)])
 def test_retry_budget_is_bounded_and_never_negative(
     tmp_path: Path, budget: int, attempts: int
@@ -327,6 +399,44 @@ def test_unexpected_producer_failure_persists_only_sanitized_text(
     assert effects.get("direction", 0) == 0
 
 
+def test_unexpected_failure_sanitizes_pending_error_and_recovers(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request()
+    sentinel = "DO-NOT-PERSIST-9c1b"
+
+    def broken(
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        del context, inputs
+        raise RuntimeError(sentinel)
+
+    producers = dict(default_stub_producers())
+    producers["continuity"] = broken
+
+    with pytest.raises(WorkflowInterruptedError):
+        harness.start(request, producers)
+    assert sentinel not in caplog.text
+
+    with harness.repository.open(initialize=False) as session:
+        graph = harness._graph(session, request, default_stub_producers())
+        snapshot = graph.get_state(_config(request.run_id))
+        errors = [str(task.error) for task in snapshot.tasks if task.error is not None]
+        assert errors
+        assert all(sentinel not in error for error in errors)
+        assert any("workflow interrupted" in error for error in errors)
+
+        graph.invoke(None, _config(request.run_id), durability="sync")
+        final = _snapshot(graph, request.run_id)
+
+    assert final["values"]["outcome"] == "completed"
+    counts = harness.counts(request.run_id)
+    assert counts.get("continuity") == 1
+    assert counts.get("export") == 1
+
+
 def test_committed_effect_is_reused_without_recomputing(tmp_path: Path) -> None:
     harness = _Harness(tmp_path)
     request = harness.request(mode="comfyui")
@@ -367,6 +477,40 @@ def test_checkpoint_values_contain_only_bounded_fields(tmp_path: Path) -> None:
         assert set(pointer) == {"artifact_id", "revision_id"}
     assert "chapter_title" not in values
     assert all(len(code) <= 32 for code in values["warning_codes"])
+
+
+@pytest.mark.parametrize(
+    ("mode", "concept"),
+    [
+        ("structural", False),
+        ("structural", True),
+        ("comfyui", False),
+        ("comfyui", True),
+    ],
+)
+def test_downstream_effects_bind_selected_upstream_receipts(
+    tmp_path: Path, mode: str, concept: bool
+) -> None:
+    harness = _Harness(tmp_path)
+    request = harness.request(mode=mode, develop_concept=concept)
+    harness.start(request)
+
+    counts = harness.counts(request.run_id)
+    artifacts = {
+        stage: harness.receipt(request.run_id, stage)[0]
+        for stage in ("continuity", "concept", "layout", "render")
+        if stage in counts
+    }
+
+    expected_direction = [artifacts["continuity"]]
+    if concept:
+        expected_direction.append(artifacts["concept"])
+    assert harness.payload(request.run_id, "direction")["upstream"] == expected_direction
+
+    expected_compose = [artifacts["layout"]]
+    if mode == "comfyui":
+        expected_compose.append(artifacts["render"])
+    assert harness.payload(request.run_id, "compose")["upstream"] == expected_compose
 
 
 def test_historical_v1_revision_loads_and_bytes_survive(tmp_path: Path) -> None:

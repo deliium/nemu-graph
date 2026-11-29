@@ -214,8 +214,21 @@ def test_inherited_tracing_is_suppressed(tmp_path: Path, monkeypatch: pytest.Mon
 
     monkeypatch.setattr(tracer_module.LangChainTracer, "__init__", tripwire)
     service = open_workflow_service(root)
-    status = service.start(_request(revision_id, mode="comfyui"))
-    assert status.status == "completed"
+    paused = service.start(
+        _request(
+            revision_id,
+            mode="comfyui",
+            develop_concept=True,
+            require_concept_approval=True,
+        )
+    )
+    assert paused.status == "interrupted"
+    assert paused.approval is not None
+    resumed = service.resume(
+        RUN_ID,
+        ApprovalResume(interrupt_id=paused.approval.interrupt_id, decision="approve"),
+    )
+    assert resumed.status == "completed"
     assert service.status(RUN_ID).status == "completed"
 
 

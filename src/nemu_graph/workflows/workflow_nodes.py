@@ -10,7 +10,7 @@ import hashlib
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import NoReturn, Protocol
 from uuid import UUID
 
 from langgraph.types import interrupt
@@ -59,6 +59,31 @@ _STAGE_PREREQUISITES: dict[Stage, tuple[Stage, ...]] = {
     "review": ("compose",),
     "export": ("review",),
 }
+
+# ``load`` validates and ``concept_approval`` only gates; neither produces bytes.
+_NON_ARTIFACT_STAGES: frozenset[Stage] = frozenset({"load", "concept_approval"})
+
+
+def _prerequisites(stage: Stage, state: WorkflowState) -> tuple[Stage, ...]:
+    """Return the declared upstream stages, including selected branches.
+
+    ``direction`` consumes the optional concept (and requires a completed
+    approval when one is requested); ``compose`` consumes the visual receipt in
+    ``comfyui`` mode. Keeping these selectors in the declaration makes the
+    effect key bind every artifact the stage actually reads.
+    """
+
+    if stage == "direction":
+        required: list[Stage] = ["continuity"]
+        if state.get("develop_concept"):
+            required.append("concept")
+        if state.get("require_concept_approval"):
+            required.append("concept_approval")
+        return tuple(required)
+    if stage == "compose" and state.get("mode") == "comfyui":
+        return ("layout", "render")
+    return _STAGE_PREREQUISITES[stage]
+
 
 _PRODUCER_STAGES: tuple[Stage, ...] = tuple(
     stage for stage in STAGES if stage not in ("load", "concept_approval")
@@ -285,7 +310,7 @@ class StageNodes:
 
     def _require_prerequisites(self, stage: Stage, state: WorkflowState) -> None:
         statuses = state.get("stage_statuses", {})
-        for prerequisite in _STAGE_PREREQUISITES[stage]:
+        for prerequisite in _prerequisites(stage, state):
             status = statuses.get(prerequisite)
             if status not in ("done", "skipped"):
                 raise InvalidDataError("workflow prerequisite is not complete")
@@ -298,8 +323,8 @@ class StageNodes:
         statuses = state.get("stage_statuses", {})
         pointers = state.get("artifact_refs", {})
         receipts: list[EffectReceipt] = []
-        for prerequisite in _STAGE_PREREQUISITES[stage]:
-            if prerequisite == "load" or statuses.get(prerequisite) == "skipped":
+        for prerequisite in _prerequisites(stage, state):
+            if prerequisite in _NON_ARTIFACT_STAGES or statuses.get(prerequisite) == "skipped":
                 continue
             pointer_payload_value = pointers.get(prerequisite)
             if pointer_payload_value is None:
@@ -314,29 +339,46 @@ class StageNodes:
             )
         return tuple(receipts)
 
-    def _run_stage(self, stage: Stage, state: WorkflowState) -> WorkflowState:
-        validate_state_shape(state)
-        if state.get("outcome") != "running":
-            return {}
-        self._require_prerequisites(stage, state)
-        revision = self._revision()
-        chapter = self._chapter(revision)
-        storyboard_sha256 = revision.manifest.storyboard_sha256
-        receipts = self._upstream_receipts(stage, state)
-        upstream = tuple(receipt.pointer() for receipt in receipts)
-        effect_key = compute_effect_key(
-            self._deps.request,
-            stage,
-            storyboard_sha256=storyboard_sha256,
-            upstream=tuple(
-                UpstreamRef(
-                    artifact_id=str(receipt.artifact_id),
-                    revision_id=str(receipt.revision_id),
-                    payload_sha256=receipt.payload_sha256,
-                )
-                for receipt in receipts
-            ),
+    def _raise_interrupted(self, stage: Stage) -> NoReturn:
+        _LOGGER.error(
+            "workflow stage interrupted",
+            extra={
+                "event": "workflow_stage_interrupted",
+                "run_id": str(self._deps.request.run_id),
+                "stage": stage,
+                "error_code": "workflow_interrupted",
+            },
         )
+        raise WorkflowInterruptedError() from None
+
+    def _run_stage(self, stage: Stage, state: WorkflowState) -> WorkflowState:
+        try:
+            validate_state_shape(state)
+            if state.get("outcome") != "running":
+                return {}
+            self._require_prerequisites(stage, state)
+            revision = self._revision()
+            chapter = self._chapter(revision)
+            storyboard_sha256 = revision.manifest.storyboard_sha256
+            receipts = self._upstream_receipts(stage, state)
+            upstream = tuple(receipt.pointer() for receipt in receipts)
+            effect_key = compute_effect_key(
+                self._deps.request,
+                stage,
+                storyboard_sha256=storyboard_sha256,
+                upstream=tuple(
+                    UpstreamRef(
+                        artifact_id=str(receipt.artifact_id),
+                        revision_id=str(receipt.revision_id),
+                        payload_sha256=receipt.payload_sha256,
+                    )
+                    for receipt in receipts
+                ),
+            )
+        except NemuError as error:
+            return self._fail(state, stage, error.code)
+        except Exception:
+            self._raise_interrupted(stage)
 
         _LOGGER.debug(
             "workflow stage entered",
@@ -388,16 +430,7 @@ class StageNodes:
         except NemuError as error:
             return self._fail(state, stage, error.code)
         except Exception:
-            _LOGGER.error(
-                "workflow stage interrupted",
-                extra={
-                    "event": "workflow_stage_interrupted",
-                    "run_id": str(self._deps.request.run_id),
-                    "stage": stage,
-                    "error_code": "workflow_interrupted",
-                },
-            )
-            raise WorkflowInterruptedError() from None
+            self._raise_interrupted(stage)
 
         encoded = canonical_json_bytes(marker)
         receipt = EffectReceipt(
@@ -486,14 +519,19 @@ class StageNodes:
         }
 
     def _concept_approval(self, state: WorkflowState) -> WorkflowState:
-        validate_state_shape(state)
-        if state.get("outcome") != "running":
-            return {}
-        self._require_prerequisites("concept_approval", state)
-        pointer_value = state.get("artifact_refs", {}).get("concept")
-        if pointer_value is None:
-            return self._fail(state, "concept_approval", "missing_concept_artifact")
-        pointer = pointer_from_payload(pointer_value)
+        try:
+            validate_state_shape(state)
+            if state.get("outcome") != "running":
+                return {}
+            self._require_prerequisites("concept_approval", state)
+            pointer_value = state.get("artifact_refs", {}).get("concept")
+            if pointer_value is None:
+                return self._fail(state, "concept_approval", "missing_concept_artifact")
+            pointer = pointer_from_payload(pointer_value)
+        except NemuError as error:
+            return self._fail(state, "concept_approval", error.code)
+        except Exception:
+            self._raise_interrupted("concept_approval")
 
         # Side-effect-free preamble: no writes, receipts, or notifications occur
         # before the single human interrupt.

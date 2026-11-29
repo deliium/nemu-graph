@@ -80,7 +80,8 @@ def _approval_route(state: WorkflowState) -> str:
         return "concept_approval"
     if status in ("failed", "rejected") or state.get("outcome") == "rejected":
         return END
-    return "direction"
+    # Only a committed approval may advance; pending/skipped fail closed.
+    return "direction" if status == "done" else END
 
 
 def _layout_route(state: WorkflowState) -> str:

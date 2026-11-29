@@ -86,6 +86,13 @@ fixed safe codes; unexpected failures persist only the sanitized
 `--mode comfyui` selects the offline visual stub branch. It does not change
 `NEMU_RENDER_BACKEND` handling, instantiate ComfyUI, or dispatch a backend job.
 
+Declared upstreams are selector-aware and feed the deterministic effect key:
+`direction` depends on `continuity` plus the `concept` receipt when concept
+development is selected, and requires a completed `concept_approval` when
+approval is requested; `compose` depends on `layout` plus the `render` receipt in
+`comfyui` mode. A changed concept or visual artifact therefore cannot reuse a
+stale downstream receipt.
+
 ## CLI
 
 ```sh
@@ -122,6 +129,27 @@ terminal `rejected` or `failed` runs; callers inspect `status`. Validation error
 (`invalid_data`, `not_found`, `workflow_conflict`) exit `2`.
 `workflow_busy`, `storage_error`, and unexpected invocation failures exit `1`
 with a fixed error code on stderr and no JSON on stdout.
+
+### Start request
+
+`StartWorkflow` is the in-process request; the CLI passes the same fields as
+flags. This milestone exposes no HTTP endpoint.
+
+```json
+{
+  "run_id": "d0000000-0000-4000-8000-000000000001",
+  "project_id": "11111111-1111-4111-8111-111111111111",
+  "chapter_id": "10000000-0000-4000-8000-000000000001",
+  "revision_id": "b0000000-0000-4000-8000-000000000001",
+  "mode": "comfyui",
+  "develop_concept": true,
+  "require_concept_approval": true,
+  "retry_budget": 1
+}
+```
+
+`retry_budget` accepts `0`–`3`; `require_concept_approval` is rejected unless
+`develop_concept` is also true.
 
 ### Status example
 
@@ -217,6 +245,7 @@ Verified locally with the repository's two test environments:
 | Component | Version |
 |---|---|
 | Python | 3.12.14 and 3.13.15 |
+| Platform | Linux 6.18.65-1-lts x86_64 (glibc 2.44), local filesystem |
 | SQLite | 3.53.1 (3.12) and 3.54.1 (3.13) |
 | `langgraph` | 1.2.24 |
 | `langgraph-checkpoint` | 4.3.2 |
