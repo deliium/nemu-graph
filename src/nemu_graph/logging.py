@@ -31,6 +31,11 @@ _ALLOWED_CONTEXT = (
     "status",
     "retries_remaining",
     "mode",
+    "attempt",
+    "attempts",
+    "variant",
+    "disposition",
+    "completeness",
 )
 _LEVELS = {
     "DEBUG": logging.DEBUG,

@@ -23,6 +23,7 @@ ALLOWED: dict[str, set[str]] = {
     "transport": {
         "settings",
         "domain",
+        "generation",
         "services",
         "workflows",
         "repositories",

@@ -518,6 +518,67 @@ def publish_example_project(tmp_path: Path) -> tuple[Workspace, UUID]:
     return workspace, REVISION_ID
 
 
+def structured_reply_factory(request, execution):
+    """Deterministically derive a valid stage reply from the rendered input.
+
+    The double never reads the network, follows no provider template, and only
+    uses span/candidate identifiers that appear in the supplied context.
+    """
+
+    import json as _json
+
+    from nemu_graph.generation.models import StructuredLLMResult, TokenUsage
+
+    del execution
+    message = request.messages[-1].content
+    start = message.index("<stage_input>") + len("<stage_input>")
+    end = message.index("</stage_input>")
+    context = _json.loads(message[start:end].strip())
+
+    if "Stage: script_parse" in message:
+        spans = context["spans"]
+        scenes = []
+        for span in spans:
+            scenes.append(
+                {
+                    "intent": str(span["text"])[:80],
+                    "source_span_ids": [span["span_id"]],
+                    "beat_candidates": [
+                        {
+                            "intent": str(span["text"])[:80],
+                            "source_span_ids": [span["span_id"]],
+                        }
+                    ],
+                }
+            )
+        body = {"schema_version": 1, "scenes": scenes}
+    elif "Stage: narrative_plan" in message:
+        candidates = context["candidates"]
+        beats = [
+            {
+                "candidate_key": candidate["candidate_key"],
+                "objective": str(candidate["intent"])[:80],
+                "character_ids": [item["id"] for item in context["characters"]],
+                "location_id": (
+                    None if not context["locations"] else context["locations"][0]["id"]
+                ),
+                "state_before": [],
+                "state_after": [],
+            }
+            for candidate in candidates
+        ]
+        body = {"schema_version": 1, "beats": beats}
+    else:
+        body = {"schema_version": 1, "issues": []}
+
+    return StructuredLLMResult(
+        text=_json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        finish_reason="stop",
+        usage=TokenUsage(input_tokens=120, output_tokens=30, total_tokens=150),
+        latency_ms=5,
+    )
+
+
 def _child_request(
     run_id: str,
     project_id: str,
@@ -792,3 +853,159 @@ def restart_continue_with_counter(
         session_cm_exit = getattr(cm, "__exit__", None)
         if session_cm_exit is not None:
             session_cm_exit(None, None, None)
+
+
+def _structured_policy():
+    from nemu_graph.services.generation_gateway import GenerationPolicy
+
+    return GenerationPolicy(
+        backend="fixture",
+        model="fixture-model",
+        input_token_ceiling=4096,
+        output_token_ceiling=256,
+        stage_timeout_seconds=30.0,
+        request_limit_per_minute=100,
+        token_limit_per_minute=1_000_000,
+        repair_credits=1,
+        throttle_credits=1,
+    )
+
+
+def _structured_binding(request, source_digest):
+    from nemu_graph.services.workflow_effects import GenerationBinding
+
+    policy = _structured_policy()
+    return GenerationBinding(
+        run_id=request.run_id,
+        generation_mode="structured",
+        source_kind="revision",
+        source_sha256=source_digest,
+        policy_fingerprint=policy.fingerprint(),
+        policy_json=policy.to_json(),
+    )
+
+
+def restart_structured_kill_after_result(
+    root: str,
+    run_id: str,
+    project_id: str,
+    chapter_id: str,
+    revision_id: str,
+    counter: str,
+) -> None:
+    """Dispatch one structured stage, commit its result, then die pre-receipt."""
+
+    import os
+
+    from nemu_graph.domain.execution import ExecutionControl
+    from nemu_graph.generation.stages import spec_for
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+    from nemu_graph.repositories.sqlite import SQLiteProjectStore
+    from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
+    from nemu_graph.repositories.workspace import Workspace
+    from nemu_graph.services.generation_context import build_script_parse_input
+    from nemu_graph.services.generation_gateway import (
+        GenerationContext,
+        StructuredGenerationGateway,
+    )
+    from nemu_graph.services.workflow_runs import StartWorkflow
+    from nemu_graph.workflows.chapter_workflow import build_chapter_graph
+    from nemu_graph.workflows.workflow_nodes import (
+        StageContext,
+        StageDeps,
+        default_stub_producers,
+    )
+    from nemu_graph.workflows.workflow_state import initialize_state
+
+    request = StartWorkflow(
+        run_id=UUID(run_id),
+        project_id=UUID(project_id),
+        chapter_id=UUID(chapter_id),
+        revision_id=UUID(revision_id),
+        generation_mode="structured",
+    )
+    counter_path = Path(counter)
+    workspace = Workspace(root)
+    reader = SQLiteProjectStore.open_existing(workspace, FilesystemArtifactStore(workspace))
+    revision = reader.load_project_revision(request.revision_id)
+    repository = WorkflowRuntimeRepository(workspace.root)
+    session_cm = repository.open(initialize=True, migrate=True)
+    session = session_cm.__enter__()
+    session.run_store.register(request)
+    binding = _structured_binding(request, revision.manifest.storyboard_sha256)
+    session.generation_store.bind(binding)
+    policy = _structured_policy()
+    provider = FixtureLLMProvider(factory=structured_reply_factory)
+    gateway = StructuredGenerationGateway(session.generation_store, provider, policy)
+
+    def crashing(context: StageContext, inputs: tuple[dict[str, object], ...]):
+        del inputs
+        stage_input = build_script_parse_input(
+            revision, context.chapter_id, None, input_ceiling=policy.input_token_ceiling
+        )
+        generation = GenerationContext(
+            request=request,
+            stage="script_parse",
+            spec=spec_for("script_parse"),
+            effect_key=context.effect_key,
+            storyboard_sha256=context.storyboard_sha256,
+            upstream=(),
+            binding=binding,
+            policy=policy,
+            stage_input=stage_input,
+        )
+        gateway.generate(generation, ExecutionControl())
+        with counter_path.open("a", encoding="utf-8") as handle:
+            handle.write("generate:script_parse\n")
+        os._exit(80)
+
+    producers = dict(default_stub_producers())
+    producers["script_parse"] = crashing
+    deps = StageDeps(
+        request=request,
+        reader=reader,
+        effects=session.effect_store,
+        producers=producers,
+    )
+    graph = build_chapter_graph(deps, session.checkpointer)
+    try:
+        graph.invoke(
+            initialize_state(request),
+            _child_config(request.run_id),
+            durability="sync",
+        )
+    finally:
+        session_cm_exit = getattr(session_cm, "__exit__", None)
+        if session_cm_exit is not None:
+            session_cm_exit(None, None, None)
+
+
+def restart_structured_continue(
+    root: str,
+    run_id: str,
+    counter: str,
+) -> None:
+    """Resume through the normal service with a stage-recording fixture provider."""
+
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.services.workflow_runs import ContinueRun
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    counter_path = Path(counter)
+
+    def factory(request, execution):
+        text = request.messages[-1].content if request.messages else ""
+        stage = "unknown"
+        for candidate in ("script_parse", "narrative_plan", "continuity"):
+            if f"Stage: {candidate}" in text:
+                stage = candidate
+        with counter_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"dispatch:{stage}\n")
+        return structured_reply_factory(request, execution)
+
+    provider = FixtureLLMProvider(factory=factory)
+    service = open_workflow_service(
+        Path(root), provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    service.resume(UUID(run_id), ContinueRun(), script_path=None)

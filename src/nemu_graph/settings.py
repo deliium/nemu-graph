@@ -7,8 +7,9 @@ side effects beyond reading that file.
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import (
     Field,
@@ -46,6 +47,50 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = Field(default="deepseek-chat", min_length=1)
     render_backend: RenderBackendName = "disabled"
+    generation_input_token_ceiling: int = Field(default=4096, ge=512, le=32768)
+    generation_output_token_ceiling: int = Field(default=1024, ge=64, le=8192)
+    generation_stage_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    generation_request_limit_per_minute: int = Field(default=6, ge=1, le=600)
+    generation_token_limit_per_minute: int = Field(default=30720, ge=1024, le=10_000_000)
+    generation_repair_credits: int = Field(default=1, ge=0, le=1)
+    generation_throttle_credits: int = Field(default=1, ge=0, le=1)
+    generation_input_price_usd_per_million: Decimal | None = None
+    generation_output_price_usd_per_million: Decimal | None = None
+
+    @field_validator(
+        "generation_input_token_ceiling",
+        "generation_output_token_ceiling",
+        "generation_request_limit_per_minute",
+        "generation_token_limit_per_minute",
+        "generation_repair_credits",
+        "generation_throttle_credits",
+        mode="before",
+    )
+    @classmethod
+    def _counts_are_not_booleans(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("count: bool")
+        return value
+
+    @field_validator(
+        "generation_input_price_usd_per_million",
+        "generation_output_price_usd_per_million",
+        mode="before",
+    )
+    @classmethod
+    def _prices_are_finite_and_bounded(cls, value: Any) -> Any:
+        if value is None or isinstance(value, Decimal):
+            parsed = value
+        else:
+            try:
+                parsed = Decimal(str(value))
+            except (InvalidOperation, ValueError):
+                raise ValueError("price: invalid") from None
+        if parsed is None:
+            return None
+        if not parsed.is_finite() or parsed < 0 or parsed > Decimal("1000000"):
+            raise ValueError("price: out_of_range")
+        return parsed
 
     @field_validator("workspace_root")
     @classmethod

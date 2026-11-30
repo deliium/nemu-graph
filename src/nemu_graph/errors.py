@@ -78,3 +78,75 @@ class ProviderResponseError(NemuError):
     """An external provider returned a non-success or malformed response."""
 
     code = "provider_response"
+
+
+class ProviderAuthError(NemuError):
+    """The provider rejected the configured credentials."""
+
+    code = "provider_auth"
+
+
+class ProviderRateLimitedError(NemuError):
+    """The provider explicitly rejected a request as rate limited."""
+
+    code = "provider_rate_limited"
+
+    def __init__(self, retry_after_seconds: float | None = None) -> None:
+        super().__init__("provider rate limited the request")
+        self.retry_after_seconds = retry_after_seconds
+
+
+class ProviderRejectedError(NemuError):
+    """The provider definitively rejected the request as invalid."""
+
+    code = "provider_rejected"
+
+
+class ProviderDeadlineError(NemuError):
+    """The bounded generation deadline elapsed before a durable result."""
+
+    code = "provider_deadline"
+
+
+class ProviderCancelledError(NemuError):
+    """Generation was cancelled by the caller."""
+
+    code = "provider_cancelled"
+
+    def __init__(self, *, possibly_sent: bool) -> None:
+        super().__init__("generation was cancelled")
+        self.possibly_sent = possibly_sent
+
+
+class ProviderAmbiguousError(NemuError):
+    """A possible external send has no durable result and must be reconciled."""
+
+    code = "provider_ambiguous"
+
+
+class StructuredOutputError(NemuError):
+    """A completed provider reply did not satisfy the stage contract."""
+
+    code = "structured_output_invalid"
+
+    def __init__(self, validation_class: str) -> None:
+        super().__init__("structured output did not satisfy the stage contract")
+        self.validation_class = validation_class
+
+
+class StructuredOutputExhaustedError(NemuError):
+    """No structured attempt remains inside the bounded retry policy."""
+
+    code = "structured_output_exhausted"
+
+
+class GenerationInputError(NemuError):
+    """The selected stage input does not fit the configured admission budget."""
+
+    code = "generation_input_too_large"
+
+
+class GenerationConfigError(NemuError):
+    """Structured generation is selected but its configuration is unusable."""
+
+    code = "generation_not_configured"

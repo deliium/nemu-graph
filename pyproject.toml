@@ -36,7 +36,9 @@ include = ["nemu_graph*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--disable-socket"
+# Network sockets stay blocked. AF_UNIX is allowed because the asyncio event
+# loop uses a local self-pipe and cannot reach a provider.
+addopts = "--disable-socket --allow-unix-socket"
 
 [tool.ruff]
 target-version = "py312"

@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+import time
 from collections.abc import Callable
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
-from nemu_graph.errors import ProviderResponseError, ProviderUnavailableError
+from nemu_graph.errors import (
+    ProviderAmbiguousError,
+    ProviderAuthError,
+    ProviderCancelledError,
+    ProviderRateLimitedError,
+    ProviderRejectedError,
+    ProviderResponseError,
+    ProviderUnavailableError,
+)
 from nemu_graph.generation.models import LLMRequest, LLMResult, RenderRequest, RenderResult
 from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.logging import configure_logging
@@ -288,3 +298,272 @@ def test_generation_requests_validate_at_construction(
 ) -> None:
     with pytest.raises(ValueError):
         factory()
+
+
+def _structured_request() -> object:
+    from nemu_graph.generation.models import ChatMessage, StructuredLLMRequest
+
+    return StructuredLLMRequest(
+        messages=(ChatMessage(role="user", content="stage input"),),
+        model="deepseek-chat",
+        max_output_tokens=64,
+    )
+
+
+def _structured_success(
+    content: str = '{"ok":true}',
+    usage: dict[str, object] | None = None,
+    finish_reason: str = "stop",
+) -> httpx.Response:
+    body: dict[str, object] = {
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}]
+    }
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(200, json=body)
+
+
+def _structured_provider(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> tuple[object, httpx.Client]:
+    from nemu_graph.integrations.deepseek import DeepSeekProvider
+
+    client = _client(handler)
+    provider = DeepSeekProvider(
+        client=client,
+        base_url=BASE_URL,
+        model="deepseek-chat",
+        api_key=SecretStr("sk-synthetic-test"),
+        async_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            trust_env=False,
+        ),
+    )
+    return provider, client
+
+
+def test_structured_wire_contract_is_single_attempt_json_object() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        captured["encoding"] = request.headers.get("accept-encoding")
+        return _structured_success(usage={"prompt_tokens": 7, "completion_tokens": 3})
+
+    provider, client = _structured_provider(handler)
+    result = provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["stream"] is False
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["max_tokens"] == 64
+    assert captured["encoding"] == "identity"
+    assert result.text == '{"ok":true}'
+    assert result.finish_reason == "stop"
+    assert result.usage.input_tokens == 7
+    assert result.usage.output_tokens == 3
+    assert result.usage.total_tokens is None
+
+
+def test_structured_missing_usage_fields_stay_unknown() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    provider, client = _structured_provider(
+        lambda request: _structured_success(usage={"prompt_tokens": "7"})
+    )
+    result = provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+    assert result.usage.input_tokens is None
+    assert result.usage.output_tokens is None
+    assert result.usage.total_tokens is None
+
+
+@pytest.mark.parametrize(
+    ("response", "error_type"),
+    [
+        (httpx.Response(401), ProviderAuthError),
+        (httpx.Response(400), ProviderRejectedError),
+        (httpx.Response(500), ProviderAmbiguousError),
+        (httpx.Response(429, headers={"retry-after": "2"}), ProviderRateLimitedError),
+        (
+            httpx.Response(200, json={"choices": [{"message": {"content": 3}}]}),
+            ProviderResponseError,
+        ),
+        (httpx.Response(200, content=b"not-json"), ProviderResponseError),
+    ],
+)
+def test_structured_failures_are_classified(
+    response: httpx.Response,
+    error_type: type[Exception],
+) -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    provider, client = _structured_provider(lambda request: response)
+    with pytest.raises(error_type) as excinfo:
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+    if isinstance(excinfo.value, ProviderRateLimitedError):
+        assert excinfo.value.retry_after_seconds == 2.0
+
+
+def test_structured_transport_errors_are_not_blind_retries() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    provider, client = _structured_provider(
+        lambda request: (_ for _ in ()).throw(httpx.ReadTimeout("slow"))
+    )
+    with pytest.raises(ProviderAmbiguousError):
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+    calls: list[httpx.Request] = []
+
+    def refusing(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise httpx.ConnectError("refused")
+
+    provider, client = _structured_provider(refusing)
+    with pytest.raises(ProviderUnavailableError):
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    assert len(calls) == 1
+    client.close()
+
+
+def test_structured_cancellation_before_send_makes_no_request() -> None:
+    from nemu_graph.domain.execution import CancellationToken, ExecutionControl
+
+    calls: list[httpx.Request] = []
+    provider, client = _structured_provider(
+        lambda request: calls.append(request) or _structured_success()
+    )
+    token = CancellationToken()
+    token.cancel()
+
+    with pytest.raises(ProviderCancelledError) as excinfo:
+        provider.generate_structured(  # type: ignore[attr-defined]
+            _structured_request(),
+            ExecutionControl(cancellation=token),
+        )
+    client.close()
+    assert excinfo.value.possibly_sent is False
+    assert calls == []
+
+
+def test_structured_cancellation_while_reading_is_ambiguous() -> None:
+    from nemu_graph.domain.execution import CancellationToken, ExecutionControl
+
+    token = CancellationToken()
+
+    class _Chunks(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[override]
+            yield b'{"choices": ['
+            token.cancel()
+            yield b'{"message": {"content": "late"}}]}'
+
+    provider, client = _structured_provider(lambda request: httpx.Response(200, stream=_Chunks()))
+    with pytest.raises(ProviderCancelledError) as excinfo:
+        provider.generate_structured(  # type: ignore[attr-defined]
+            _structured_request(),
+            ExecutionControl(cancellation=token),
+        )
+    client.close()
+    assert excinfo.value.possibly_sent is True
+
+
+def test_structured_response_overflow_and_encoding_are_refused() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    closed: list[bool] = []
+
+    class _Chunked(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):  # type: ignore[override]
+            for chunk in self._chunks:
+                yield chunk
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    def chunked(request: httpx.Request) -> httpx.Response:
+        # No Content-Length; the cap is enforced on bytes as they arrive.
+        return httpx.Response(200, stream=_Chunked([b"x" * 40_000, b"y" * 30_000]))
+
+    provider, client = _structured_provider(chunked)
+    with pytest.raises(ProviderResponseError):
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+    assert closed == [True]
+
+    import gzip
+
+    provider, client = _structured_provider(
+        lambda request: httpx.Response(
+            200,
+            content=gzip.compress(b'{"choices":[{"message":{"content":"{}"}}]}'),
+            headers={"content-encoding": "gzip"},
+        )
+    )
+    with pytest.raises(ProviderResponseError):
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+
+def test_structured_cancellation_interrupts_a_blocked_read() -> None:
+    from nemu_graph.domain.execution import CancellationToken, ExecutionControl
+
+    token = CancellationToken()
+    closed: list[bool] = []
+
+    class _Blocked(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[override]
+            import asyncio
+
+            await asyncio.Event().wait()
+            yield b""  # pragma: no cover - cancelled before this point
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    provider, client = _structured_provider(lambda request: httpx.Response(200, stream=_Blocked()))
+
+    def cancel_later() -> None:
+        time.sleep(0.2)
+        token.cancel()
+
+    timer = threading.Timer(0.0, cancel_later)
+    timer.start()
+    try:
+        with pytest.raises(ProviderCancelledError) as excinfo:
+            provider.generate_structured(  # type: ignore[attr-defined]
+                _structured_request(),
+                ExecutionControl(cancellation=token),
+            )
+    finally:
+        timer.join()
+        client.close()
+    assert excinfo.value.possibly_sent is True
+    assert closed == [True]
+
+
+def test_structured_logging_is_safe() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    stream = io.StringIO()
+    configure_logging("DEBUG", stream)
+    provider, client = _structured_provider(
+        lambda request: _structured_success(content='{"secret":"model-secret-output"}')
+    )
+    provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+    output = stream.getvalue()
+    assert "model-secret-output" not in output
+    assert "api.example.invalid" not in output
+    assert "sk-synthetic-test" not in output

@@ -7,11 +7,13 @@ Protocols are structural and synchronous; concrete adapters live in
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
 from nemu_graph.domain.assets import AssetManifest, CatalogBlobRef
 from nemu_graph.domain.editor_map import EditorMap
+from nemu_graph.domain.execution import ExecutionControl
 from nemu_graph.domain.project import Project
 from nemu_graph.domain.revision_bundle import ProjectRevision, ReviewDecision, Revision
 from nemu_graph.domain.revisions import (
@@ -22,7 +24,14 @@ from nemu_graph.domain.revisions import (
 )
 from nemu_graph.domain.storyboard import Storyboard
 from nemu_graph.domain.values import RevisionOrigin
-from nemu_graph.generation.models import LLMRequest, LLMResult, RenderRequest, RenderResult
+from nemu_graph.generation.models import (
+    LLMRequest,
+    LLMResult,
+    RenderRequest,
+    RenderResult,
+    StructuredLLMRequest,
+    StructuredLLMResult,
+)
 
 
 class ArtifactStore(Protocol):
@@ -88,6 +97,33 @@ class ProjectStore(Protocol):
 
 class LLMProvider(Protocol):
     def generate(self, request: LLMRequest) -> LLMResult: ...
+
+
+class StructuredLLMProvider(Protocol):
+    """A single-attempt structured call; retries live in the gateway."""
+
+    def generate_structured(
+        self,
+        request: StructuredLLMRequest,
+        execution: ExecutionControl,
+    ) -> StructuredLLMResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptSpan:
+    """One deterministic, ordered span of an explicit script source."""
+
+    span_id: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptSource:
+    """A bounded explicit script file and its exact content fingerprint."""
+
+    relative_path: str
+    sha256: str
+    spans: tuple[ScriptSpan, ...]
 
 
 class RenderBackend(Protocol):

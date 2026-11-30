@@ -7,10 +7,11 @@ libraries so that a CLI or a future editor adapter can share them.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import UUID
 
+from nemu_graph.domain.execution import CancellationToken
 from nemu_graph.errors import InvalidDataError
 
 WORKFLOW_SCHEMA_VERSION = 1
@@ -36,7 +37,19 @@ Stage = Literal[
 StageStatus = Literal["pending", "done", "skipped", "retry_pending", "failed", "rejected"]
 RunStatus = Literal["ready", "interrupted", "recoverable", "completed", "rejected", "failed"]
 WorkflowMode = Literal["structural", "comfyui"]
+GenerationMode = Literal["offline", "structured"]
 ApprovalDecision = Literal["approve", "reject"]
+UsageDisposition = Literal[
+    "unavailable",
+    "not_started",
+    "cache_hit",
+    "completed",
+    "failed",
+    "unresolved",
+    "in_progress",
+]
+UsageCompleteness = Literal["complete", "partial", "unavailable"]
+USAGE_SCHEMA_VERSION = 1
 
 STAGES: tuple[Stage, ...] = (
     "load",
@@ -102,12 +115,15 @@ class StartWorkflow:
     develop_concept: bool = False
     require_concept_approval: bool = False
     retry_budget: int = 1
+    generation_mode: GenerationMode = "offline"
 
     def __post_init__(self) -> None:
         for name in ("run_id", "project_id", "chapter_id", "revision_id"):
             canonical_uuid(getattr(self, name))
         if self.mode not in ("structural", "comfyui"):
             raise InvalidDataError("workflow mode is invalid")
+        if self.generation_mode not in ("offline", "structured"):
+            raise InvalidDataError("generation mode is invalid")
         if type(self.develop_concept) is not bool:
             raise InvalidDataError("concept selector is invalid")
         if type(self.require_concept_approval) is not bool:
@@ -151,6 +167,97 @@ class CheckpointSummary:
     checkpoint_id: str
     next_stages: tuple[str, ...]
     status: RunStatus
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptUsage:
+    """One durable attempt as a diagnostic row; never repaired on read."""
+
+    ordinal: int
+    outcome: str
+    latency_ms: int | None
+    estimated_input_tokens: int
+    input_token_ceiling: int
+    output_token_ceiling: int
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+    estimated_cost_usd: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ordinal": self.ordinal,
+            "outcome": self.outcome,
+            "latency_ms": self.latency_ms,
+            "estimated_input_tokens": self.estimated_input_tokens,
+            "input_token_ceiling": self.input_token_ceiling,
+            "output_token_ceiling": self.output_token_ceiling,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "estimated_cost_usd": self.estimated_cost_usd,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StageUsage:
+    stage: Stage
+    disposition: UsageDisposition
+    cache_hit: bool
+    cache_lookup_ms: int | None
+    attempts: tuple[AttemptUsage, ...] = ()
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    estimated_cost_usd: str | None = None
+    completeness: UsageCompleteness = "unavailable"
+    attempts_count: int = 0
+    elapsed_ms: int | None = None
+    known_input_tokens: int | None = None
+    known_output_tokens: int | None = None
+    known_total_tokens: int | None = None
+    known_estimated_cost_usd: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "stage": self.stage,
+            "disposition": self.disposition,
+            "cache_hit": self.cache_hit,
+            "cache_lookup_ms": self.cache_lookup_ms,
+            "attempts": [attempt.to_dict() for attempt in self.attempts],
+            "attempts_count": self.attempts_count,
+            "elapsed_ms": self.elapsed_ms,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "estimated_cost_usd": self.estimated_cost_usd,
+            "known_input_tokens": self.known_input_tokens,
+            "known_output_tokens": self.known_output_tokens,
+            "known_total_tokens": self.known_total_tokens,
+            "known_estimated_cost_usd": self.known_estimated_cost_usd,
+            "completeness": self.completeness,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowUsage:
+    """Per-stage usage and cost report for one durable run."""
+
+    run_id: UUID
+    generation_mode: GenerationMode | None
+    stages: tuple[StageUsage, ...]
+    schema_version: int = USAGE_SCHEMA_VERSION
+    stage_order: tuple[Stage, ...] = field(default=("script_parse", "narrative_plan", "continuity"))
+
+    def to_dict(self) -> dict[str, object]:
+        order = {stage: index for index, stage in enumerate(self.stage_order)}
+        rows = sorted(self.stages, key=lambda row: order.get(row.stage, len(order)))
+        return {
+            "schema_version": self.schema_version,
+            "run_id": str(self.run_id),
+            "generation_mode": self.generation_mode,
+            "stages": [row.to_dict() for row in rows],
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,7 +346,13 @@ def validate_history_limit(history_limit: int) -> int:
 class WorkflowRunService(Protocol):
     """Reusable in-process service surface for callers such as the CLI."""
 
-    def start(self, request: StartWorkflow) -> WorkflowStatus: ...
+    def start(
+        self,
+        request: StartWorkflow,
+        *,
+        script_path: str | None = None,
+        cancellation: CancellationToken | None = None,
+    ) -> WorkflowStatus: ...
 
     def status(self, run_id: UUID, *, history_limit: int = 0) -> WorkflowStatus: ...
 
@@ -247,7 +360,12 @@ class WorkflowRunService(Protocol):
         self,
         run_id: UUID,
         request: ApprovalResume | ContinueRun,
+        *,
+        script_path: str | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus: ...
+
+    def usage(self, run_id: UUID) -> WorkflowUsage: ...
 
 
 __all__ = [
@@ -255,9 +373,11 @@ __all__ = [
     "ApprovalPrompt",
     "ApprovalResume",
     "ArtifactPointer",
+    "AttemptUsage",
     "CheckpointSummary",
     "ContinueRun",
     "ARTIFACT_STAGES",
+    "GenerationMode",
     "MAX_HISTORY_LIMIT",
     "MAX_RETRY_BUDGET",
     "MAX_WARNING_CODES",
@@ -266,11 +386,16 @@ __all__ = [
     "STAGE_CONTRACT_VERSION",
     "Stage",
     "StageStatus",
+    "StageUsage",
     "StartWorkflow",
+    "USAGE_SCHEMA_VERSION",
+    "UsageCompleteness",
+    "UsageDisposition",
     "WORKFLOW_SCHEMA_VERSION",
     "WorkflowMode",
     "WorkflowRunService",
     "WorkflowStatus",
+    "WorkflowUsage",
     "canonical_uuid",
     "validate_history_limit",
 ]

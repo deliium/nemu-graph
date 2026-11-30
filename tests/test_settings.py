@@ -161,3 +161,54 @@ def test_blank_model_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ConfigError):
         load_settings()
+
+
+def test_structured_generation_defaults_are_bounded_and_offline() -> None:
+    settings = load_settings()
+
+    assert settings.generation_input_token_ceiling == 4096
+    assert settings.generation_output_token_ceiling == 1024
+    assert settings.generation_stage_timeout_seconds == 30.0
+    assert settings.generation_request_limit_per_minute == 6
+    assert settings.generation_token_limit_per_minute == 30720
+    assert settings.generation_repair_credits == 1
+    assert settings.generation_throttle_credits == 1
+    assert settings.generation_input_price_usd_per_million is None
+    assert settings.generation_output_price_usd_per_million is None
+
+
+def test_structured_generation_prices_are_decimal_and_never_negative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NEMU_GENERATION_INPUT_PRICE_USD_PER_MILLION", "0.14")
+    monkeypatch.setenv("NEMU_GENERATION_OUTPUT_PRICE_USD_PER_MILLION", "0.28")
+
+    settings = load_settings()
+
+    assert str(settings.generation_input_price_usd_per_million) == "0.14"
+    assert str(settings.generation_output_price_usd_per_million) == "0.28"
+
+    monkeypatch.setenv("NEMU_GENERATION_INPUT_PRICE_USD_PER_MILLION", "-1")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "NEMU_GENERATION_INPUT_TOKEN_CEILING=0",
+        "NEMU_GENERATION_OUTPUT_TOKEN_CEILING=999999",
+        "NEMU_GENERATION_REQUEST_LIMIT_PER_MINUTE=0",
+        "NEMU_GENERATION_REPAIR_CREDITS=2",
+        "NEMU_GENERATION_THROTTLE_CREDITS=2",
+        "NEMU_GENERATION_STAGE_TIMEOUT_SECONDS=0",
+    ],
+)
+def test_structured_generation_limits_are_bounded(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    name, value = key.split("=", 1)
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ConfigError):
+        load_settings()

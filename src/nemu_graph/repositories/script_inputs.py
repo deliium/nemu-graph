@@ -1,0 +1,88 @@
+"""Explicit, bounded UTF-8 script input owned by the artist."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from pathlib import PurePosixPath
+
+from pydantic import TypeAdapter, ValidationError
+
+from nemu_graph.domain.values import WorkspacePath
+from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
+from nemu_graph.repositories.workspace import Workspace, owned_path
+from nemu_graph.services.ports import ScriptSource, ScriptSpan
+
+_LOGGER = logging.getLogger("nemu_graph.repositories.script_inputs")
+
+MAX_SCRIPT_BYTES = 64 * 1024
+MAX_SCRIPT_SPANS = 512
+_ALLOWED_SUFFIXES = frozenset({".txt", ".md"})
+
+
+def load_script_source(workspace: Workspace, relative_path: str) -> ScriptSource:
+    """Read one caller-selected script file without writing or auto-discovery.
+
+    The path must be canonical, live under ``scripts/``, and contain no symlink
+    component. Only the exact bounded bytes are hashed.
+    """
+
+    try:
+        relative = TypeAdapter(WorkspacePath).validate_python(relative_path)
+    except ValidationError:
+        raise InvalidDataError("script path is invalid") from None
+
+    pure = PurePosixPath(relative)
+    if pure.suffix not in _ALLOWED_SUFFIXES or len(pure.parts) < 2 or pure.parts[0] != "scripts":
+        raise InvalidDataError("script path is not an allowed text file")
+    relative = pure.as_posix()
+
+    path = owned_path(workspace.root, relative)
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        raise NotFoundError("script file not found") from None
+    except OSError:
+        raise StorageError("script file could not be read") from None
+    if not path.is_file():
+        raise InvalidDataError("script file is not a regular file")
+    if status.st_size > MAX_SCRIPT_BYTES:
+        raise InvalidDataError("script file is too large")
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise StorageError("script file could not be read") from None
+    if len(raw) > MAX_SCRIPT_BYTES:
+        raise InvalidDataError("script file is too large")
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidDataError("script file is not UTF-8") from None
+
+    spans: list[ScriptSpan] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if len(spans) >= MAX_SCRIPT_SPANS:
+            raise InvalidDataError("script file has too many spans")
+        spans.append(ScriptSpan(span_id=f"sp{len(spans) + 1:04d}", text=stripped))
+    if not spans:
+        raise InvalidDataError("script file has no readable content")
+
+    _LOGGER.debug(
+        "script input loaded",
+        extra={
+            "event": "script_input_loaded",
+            "operation": "load_script",
+        },
+    )
+    return ScriptSource(
+        relative_path=relative,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        spans=tuple(spans),
+    )
+
+
+__all__ = ["MAX_SCRIPT_BYTES", "MAX_SCRIPT_SPANS", "load_script_source"]
