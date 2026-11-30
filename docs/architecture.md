@@ -1,4 +1,4 @@
-[Back to README](../README.md) · [Project Format →](project-format.md)
+[Back to README](../README.md) · [Workflow Runtime →](workflow-runtime.md)
 
 # NemuGraph Architecture
 

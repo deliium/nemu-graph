@@ -52,12 +52,15 @@ from nemu_graph.generation.stages import (
 from nemu_graph.services.ports import StructuredLLMProvider
 from nemu_graph.services.workflow_effects import (
     MAX_EFFECT_PAYLOAD_BYTES,
+    STORY_PLAN_CACHE_NAMESPACE,
     AttemptRecord,
     GenerationBinding,
     GenerationCache,
     GenerationResult,
     GenerationStageStart,
     GenerationStore,
+    GenerationUnit,
+    GenerationUnitRecord,
     Stage,
     StartWorkflow,
     UpstreamRef,
@@ -212,6 +215,7 @@ class GenerationContext:
     policy: GenerationPolicy
     stage_input: StageInput | None = None
     upstream_digests: tuple[str, ...] = ()
+    unit: GenerationUnit | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +237,32 @@ def compute_cache_key(context: GenerationContext) -> str:
     stage_input = context.stage_input
     if stage_input is None:
         raise ValueError("generation context has no stage input")
+    if context.unit is not None:
+        payload = {
+            "namespace": STORY_PLAN_CACHE_NAMESPACE,
+            "contract_version": CONTRACT_VERSION,
+            "stage": context.stage,
+            "unit_kind": context.unit.kind,
+            "project_id": str(context.request.project_id),
+            "chapter_id": str(context.request.chapter_id),
+            # Only the exact local bytes and projected facts affect reuse. Whole
+            # source digests, run/revision ids, positions, and page caps must not.
+            "unit_source_digest": context.unit.source_digest,
+            "context_digest": stage_input.digest,
+            "input_digests": list(context.unit.input_digests),
+            "prompt_sha256": _messages_digest(stage_input.messages),
+            "template_version": context.spec.template_version,
+            "spec_version": SPEC_VERSION,
+            "schema_digest": context.spec.schema_digest(),
+            "policy": {
+                "backend": context.policy.backend,
+                "model": context.policy.model,
+                "output_token_ceiling": context.policy.output_token_ceiling,
+                "max_response_bytes": context.policy.max_response_bytes,
+                "fingerprint": context.policy.fingerprint(),
+            },
+        }
+        return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
     payload = {
         "namespace": GENERATION_NAMESPACE,
         "contract_version": CONTRACT_VERSION,
@@ -329,6 +359,22 @@ class StructuredGenerationGateway:
         execution: ExecutionControl | None = None,
     ) -> StructuredOutcome:
         cache_key = compute_cache_key(context)
+        if context.unit is not None:
+            self._store.register_unit(
+                GenerationUnitRecord(
+                    run_id=context.request.run_id,
+                    graph_stage=context.stage,
+                    slot=context.unit.slot,
+                    kind=context.unit.kind,
+                    effect_key=context.effect_key,
+                    cache_key=cache_key,
+                    input_digest=context.unit.input_digest,
+                    source_digest=context.unit.source_digest,
+                    spec_digest=context.unit.spec_digest,
+                    input_digests=context.unit.input_digests,
+                    coordinates=context.unit.coordinates,
+                )
+            )
         existing = self._store.get_result(context.effect_key)
         if existing is not None:
             return self._recover(context, existing, cache_key)
@@ -357,7 +403,7 @@ class StructuredGenerationGateway:
 
         if last is not None and last.outcome == "invalid":
             if repair_used >= self._policy.repair_credits:
-                raise StructuredOutputExhaustedError("structured repair budget is exhausted")
+                raise self._exhausted(context, records, "structured repair budget is exhausted")
             variant = "repair"
             retry_reason = "repair"
         elif last is not None and last.outcome == "rate_limited":
@@ -367,7 +413,7 @@ class StructuredGenerationGateway:
             variant = "repair" if has_invalid else "primary"
         elif has_invalid:
             if repair_used >= self._policy.repair_credits:
-                raise StructuredOutputExhaustedError("structured repair budget is exhausted")
+                raise self._exhausted(context, records, "structured repair budget is exhausted")
             retry_reason = "repair"
 
         hint = self._last_hint(records) if variant == "repair" else None
@@ -553,6 +599,11 @@ class StructuredGenerationGateway:
                         result=result,
                     )
                 )
+                finding = self._finding_record(error)
+                if context.unit is not None:
+                    self._store.record_unit_findings(
+                        context.effect_key, attempt_number, (finding,)
+                    )
                 _LOGGER.warning(
                     "generation output invalid",
                     extra={
@@ -564,7 +615,8 @@ class StructuredGenerationGateway:
                 )
                 if repair_used >= self._policy.repair_credits:
                     raise StructuredOutputExhaustedError(
-                        "structured repair budget is exhausted"
+                        "structured repair budget is exhausted",
+                        findings=(finding,),
                     ) from None
                 repair_used += 1
                 variant = "repair"
@@ -627,7 +679,26 @@ class StructuredGenerationGateway:
         if existing is None:
             self._resumable_attempts(context.effect_key)
             return None
-        return self._recover(context, existing, existing.cache_key)
+        cache_key = existing.cache_key
+        if context.unit is not None:
+            if context.stage_input is None:
+                raise StorageError("story plan recovery has no projection")
+            cache_key = compute_cache_key(context)
+            record = self._store.get_unit_by_effect_key(context.effect_key)
+            if record is None:
+                raise StorageError("story plan unit is not registered")
+            if (
+                record.kind != context.unit.kind
+                or record.slot != context.unit.slot
+                or record.input_digest != context.unit.input_digest
+                or record.source_digest != context.unit.source_digest
+                or record.spec_digest != context.unit.spec_digest
+                or record.input_digests != context.unit.input_digests
+            ):
+                raise StorageError("story plan unit identity does not match")
+            if record.cache_key != cache_key:
+                raise StorageError("story plan unit cache identity does not match")
+        return self._recover(context, existing, cache_key)
 
     def _resumable_attempts(self, effect_key: str) -> tuple[AttemptRecord, ...]:
         records = self._store.attempts(effect_key)
@@ -649,6 +720,35 @@ class StructuredGenerationGateway:
         }.get(last.error_code or "", StorageError)
         raise error_type("generation attempt has a terminal outcome")
 
+    def _finding_record(self, error: StageValidationError) -> dict[str, object]:
+        return {
+            "code": error.validation_class,
+            "local_event_ids": list(error.event_ids),
+        }
+
+    def _exhausted(
+        self,
+        context: GenerationContext,
+        records: tuple[AttemptRecord, ...],
+        message: str,
+    ) -> StructuredOutputExhaustedError:
+        findings: tuple[dict[str, object], ...] = ()
+        if context.unit is not None and records:
+            last = records[-1]
+            if last.outcome == "invalid":
+                findings = self._store.unit_findings(context.effect_key, last.attempt_number)
+        return StructuredOutputExhaustedError(message, findings=findings)
+
+    def _validate_stored_output(self, context: GenerationContext, output: BaseModel) -> None:
+        """Re-check a cached or recovered decision against its live projection."""
+
+        if context.stage_input is None or context.spec.validate_normalized is None:
+            return
+        try:
+            context.spec.validate_normalized(output, context.stage_input)
+        except StageValidationError:
+            raise StorageError("generation output does not match its projection") from None
+
     def _recover(
         self,
         context: GenerationContext,
@@ -668,6 +768,7 @@ class StructuredGenerationGateway:
             output = context.spec.output_model.model_validate(cache.decoded())
         except Exception:
             raise StorageError("generation cache record is corrupt") from None
+        self._validate_stored_output(context, output)
         if (
             existing.cache_key != cache_key
             or existing.run_id != context.request.run_id
@@ -711,6 +812,7 @@ class StructuredGenerationGateway:
             output = context.spec.output_model.model_validate(cached.decoded())
         except Exception:
             raise StorageError("generation cache record is corrupt") from None
+        self._validate_stored_output(context, output)
         marker = self._marker(context, output, cache_key, disposition="cache_hit")
         self._store.put_result(
             GenerationResult(
@@ -975,6 +1077,7 @@ class StructuredGenerationGateway:
                     stage=context.stage,
                     started_at=_iso(wall_now),
                     deadline_at=_iso(wall_now + (deadline - now)),
+                    unit_slot=0 if context.unit is None else context.unit.slot,
                 )
             )
         return deadline

@@ -1009,3 +1009,139 @@ def restart_structured_continue(
         Path(root), provider_factory=lambda: provider, provider_backend="fixture"
     )
     service.resume(UUID(run_id), ContinueRun(), script_path=None)
+
+
+def story_plan_reply_factory(request, execution):
+    """Derive valid unit replies for the story-planning stages offline."""
+
+    import json as _json
+
+    from nemu_graph.generation.models import StructuredLLMResult, TokenUsage
+
+    del execution
+    message, context = story_plan_stage_context(request)
+
+    if "Stage: segment_unheaded_v1" in message:
+        events = context["events"]
+        ranges = []
+        index = 0
+        while index < len(events):
+            first = events[index]["event_id"]
+            last = events[min(index + 1, len(events) - 1)]["event_id"]
+            ranges.append({"start_event": first, "end_event": last})
+            index += 2
+        body = {"schema_version": 1, "ranges": ranges, "ambiguous": []}
+    else:
+        events = context["events"]
+        text = "\n".join(str(event["text"]) for event in events)
+        beats = []
+        for position, event in enumerate(events):
+            beats.append(
+                {
+                    "event_ids": [event["event_id"]],
+                    "emphasis": "high" if position == 0 else "normal",
+                    "pacing_weight": 1,
+                    "reveal_at_start": position == 1,
+                }
+            )
+        mentions = []
+        for fact in context.get("facts", []):
+            name = str(fact.get("name"))
+            if fact.get("kind") not in ("character", "location", "style"):
+                continue
+            if fact.get("kind") == "style" or name in text:
+                mentions.append(
+                    {
+                        "kind": fact["kind"],
+                        "event_ids": [events[0]["event_id"]],
+                        "label": name,
+                        "catalog_ref": f"{fact['id']}@{fact['version']}",
+                    }
+                )
+        body = {
+            "schema_version": 1,
+            "beats": beats,
+            "mentions": mentions,
+            "speech_event_ids": [],
+        }
+
+    return StructuredLLMResult(
+        text=_json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        finish_reason="stop",
+        usage=TokenUsage(input_tokens=60, output_tokens=20, total_tokens=80),
+        latency_ms=2,
+    )
+
+
+def story_plan_stage_context(request):
+    """Return the rendered stage message and decoded context across repairs."""
+
+    import json as _json
+
+    for message in reversed(request.messages):
+        if "<stage_input>" not in message.content:
+            continue
+        text = message.content
+        start = text.index("<stage_input>") + len("<stage_input>")
+        end = text.index("</stage_input>")
+        return text, _json.loads(text[start:end].strip())
+    raise AssertionError("request has no stage input")
+
+
+def story_plan_llm_result(body):
+    import json as _json
+
+    from nemu_graph.generation.models import StructuredLLMResult, TokenUsage
+
+    return StructuredLLMResult(
+        text=_json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+        finish_reason="stop",
+        usage=TokenUsage(input_tokens=60, output_tokens=20, total_tokens=80),
+        latency_ms=2,
+    )
+
+
+def restart_story_plan_kill_after_publish(
+    root: str,
+    run_id: str,
+    revision_id: str,
+    counter: str,
+) -> None:
+    """Dispatch a full plan, commit publication, then die before the receipt."""
+
+    import os
+
+    from nemu_graph.domain.story_plan import StoryPlanOptions
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.repositories.workflow_sqlite import _StoryPlanStore
+    from nemu_graph.services.workflow_runs import StartWorkflow
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    counter_path = Path(counter)
+
+    def factory(request, execution):
+        with counter_path.open("a", encoding="utf-8") as handle:
+            handle.write("dispatch\n")
+        return story_plan_reply_factory(request, execution)
+
+    provider = FixtureLLMProvider(factory=factory)
+    service = open_workflow_service(
+        Path(root), provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    real_publish = _StoryPlanStore.publish
+
+    def killing_publish(self, run_id_value, effect_key, plan):
+        reference = real_publish(self, run_id_value, effect_key, plan)
+        os._exit(81)
+        return reference
+
+    _StoryPlanStore.publish = killing_publish  # type: ignore[method-assign]
+    request = StartWorkflow(
+        run_id=UUID(run_id),
+        project_id=PROJECT_ID,
+        chapter_id=CHAPTER_ID,
+        revision_id=UUID(revision_id),
+        generation_mode="story-plan",
+        story_options=StoryPlanOptions(max_pages=4),
+    )
+    service.start(request, script_path="scripts/chapter.md")

@@ -199,7 +199,7 @@ def test_runtime_bootstrap_branches(tmp_path: Path) -> None:
 
     connection = sqlite3.connect(paths.effects)
     try:
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 4
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 5
     finally:
         connection.close()
     connection = sqlite3.connect(paths.checkpoints)
@@ -522,12 +522,12 @@ def test_v1_database_migrates_on_write_and_not_on_read(tmp_path: Path) -> None:
             session.generation_store.bind(_binding())
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 4
+        assert session.state.effects_schema_version == 5
         session.generation_store.bind(_binding())
 
     connection = sqlite3.connect(effects)
     try:
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 4
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 5
     finally:
         connection.close()
 
@@ -682,11 +682,148 @@ def test_v3_database_adds_metrics_without_losing_rows(tmp_path: Path) -> None:
         connection.close()
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 4
+        assert session.state.effects_schema_version == 5
         result = session.generation_store.get_result("c" * 64)
         assert result is not None
         assert result.cache_lookup_ms is None
         assert result.elapsed_ms is None
+
+
+def test_v2_database_upgrades_to_the_story_plan_layout(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        session.generation_store.bind(_binding())
+
+    effects = root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects)
+    try:
+        connection.execute("DROP TABLE workflow_generation_stage_start")
+        for table in (
+            "workflow_story_plan_unit",
+            "workflow_story_plan_attempt_finding",
+            "workflow_story_plan_parse",
+            "workflow_story_plan_run",
+            "workflow_story_plan_failure",
+            "workflow_story_plan",
+        ):
+            connection.execute(f"DROP TABLE {table}")
+        connection.execute("ALTER TABLE workflow_generation_binding DROP COLUMN story_options_json")
+        connection.execute("ALTER TABLE workflow_generation_binding DROP COLUMN recipe_revision")
+        connection.execute("PRAGMA user_version = 2")
+        connection.commit()
+    finally:
+        connection.close()
+
+    with repository.open(initialize=False, migrate=False) as session:
+        assert session.state.effects_schema_version == 2
+
+    with repository.open(initialize=False, migrate=True) as session:
+        assert session.state.effects_schema_version == 5
+        assert session.generation_store.get_binding(RUN_ID) is not None
+
+    connection = sqlite3.connect(effects)
+    try:
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(workflow_generation_stage_start)"
+            )
+        }
+        assert "unit_slot" in columns
+        binding_columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info(workflow_generation_binding)"
+            )
+        }
+        assert {"story_options_json", "recipe_revision"} <= binding_columns
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 5
+    finally:
+        connection.close()
+
+    fresh_root = tmp_path / "fresh"
+    fresh_root.mkdir()
+    with WorkflowRuntimeRepository(fresh_root).open(initialize=True):
+        pass
+    migrated = _table_layouts(effects)
+    fresh = _table_layouts(fresh_root / ".nemu" / "workflow-effects.sqlite3")
+    assert migrated == fresh
+
+
+def _table_layouts(path: Path) -> dict[str, tuple[tuple[object, ...], ...]]:
+    connection = sqlite3.connect(path)
+    try:
+        names = [
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        return {
+            name: tuple(
+                sorted(
+                    tuple(row)
+                    for row in connection.execute(f"PRAGMA table_info({name})")
+                )
+            )
+            for name in names
+        }
+    finally:
+        connection.close()
+
+
+def test_v4_migration_rolls_back_before_the_version_bump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nemu_graph.repositories import workflow_sqlite
+
+    root = _root(tmp_path)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+
+    effects = root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects)
+    try:
+        for table in (
+            "workflow_story_plan_unit",
+            "workflow_story_plan_attempt_finding",
+            "workflow_story_plan_parse",
+            "workflow_story_plan_run",
+            "workflow_story_plan_failure",
+            "workflow_story_plan",
+        ):
+            connection.execute(f"DROP TABLE {table}")
+        connection.execute("PRAGMA user_version = 4")
+        connection.commit()
+    finally:
+        connection.close()
+
+    monkeypatch.setattr(
+        workflow_sqlite,
+        "_STORY_PLAN_SCHEMA",
+        ("CREATE TABLE broken (",),
+    )
+    with pytest.raises(StorageError):
+        with repository.open(initialize=False, migrate=True):
+            pass
+
+    connection = sqlite3.connect(effects)
+    try:
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 4
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "workflow_story_plan" not in tables
+        assert "workflow_story_plan_unit" not in tables
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize("progress", ["intent", "result", "receipt"])

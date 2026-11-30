@@ -20,6 +20,8 @@ from nemu_graph.errors import (
     InvalidDataError,
     NemuError,
     ProviderCancelledError,
+    StoryPlanFailedError,
+    StoryPlanNotReadyError,
     WorkflowInterruptedError,
 )
 from nemu_graph.logging import configure_logging
@@ -29,15 +31,23 @@ from nemu_graph.transport.workflow_runtime import (
     CancellationToken,
     ContinueRun,
     StartWorkflow,
+    StoryPlanOptions,
     WorkflowStatus,
     WorkflowUsage,
     open_workflow_service,
+    read_story_plan,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.cli")
 
 _VALIDATION_CODES = frozenset(
-    {"invalid_data", "not_found", "workflow_conflict", "generation_input_too_large"}
+    {
+        "invalid_data",
+        "not_found",
+        "workflow_conflict",
+        "story_plan_not_ready",
+        "generation_input_too_large",
+    }
 )
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
@@ -93,15 +103,36 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     )
     start.add_argument(
         "--generation",
-        choices=("offline", "structured"),
+        choices=("offline", "structured", "story-plan"),
         default="offline",
-        help="offline deterministic stubs or bounded structured LLM stages",
+        help="offline stubs, bounded structured LLM stages, or a planning-only story plan",
     )
     start.add_argument(
         "--script-path",
         default=None,
         metavar="PATH",
-        help="explicit script under scripts/ for structured generation",
+        help="explicit script under scripts/ for structured or story-plan generation",
+    )
+    start.add_argument(
+        "--scene-boundaries",
+        choices=("hybrid", "explicit"),
+        default=None,
+        help="story-plan boundary policy (default: hybrid)",
+    )
+    start.add_argument(
+        "--scene-boundary-line",
+        type=int,
+        action="append",
+        default=None,
+        metavar="N",
+        help="story-plan hard scene boundary at a one-based source line (repeatable)",
+    )
+    start.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        metavar="N",
+        help="story-plan page budget 1-100 (default: 12)",
     )
     start.add_argument(
         "--env-file",
@@ -156,6 +187,15 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     usage = commands.add_parser("usage", help="report per-stage generation usage")
     usage.add_argument("--project-root", type=Path, required=True, metavar="PATH")
     usage.add_argument("--run-id", required=True, metavar="UUID")
+
+    story_plan = commands.add_parser(
+        "story-plan",
+        help="read one published story plan without a provider or saver",
+    )
+    story_plan.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    selection = story_plan.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--run-id", metavar="UUID")
+    selection.add_argument("--plan-id", metavar="SHA256")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -214,6 +254,53 @@ def _emit_status(status: WorkflowStatus) -> None:
 
 def _emit_usage(usage: WorkflowUsage) -> None:
     print(json.dumps(usage.to_dict(), ensure_ascii=False, sort_keys=True))
+
+
+def _story_plan_diagnostic(
+    code: str,
+    findings: tuple[dict[str, object], ...] | list[dict[str, object]],
+    truncated: bool,
+    log_level: str,
+) -> int:
+    configure_logging(log_level)
+    _LOGGER.warning(
+        "story plan command failed",
+        extra={
+            "event": "story_plan_failed",
+            "command": "story-plan",
+            "error_code": code,
+        },
+    )
+    payload = {
+        "error_code": code,
+        "findings": list(findings),
+        "findings_truncated": truncated,
+    }
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True), file=sys.stderr)
+    return 2 if code in _VALIDATION_CODES else 1
+
+
+def _story_plan_failure(
+    error: NemuError,
+    project_root: Path,
+    run_id: UUID | None,
+    log_level: str,
+) -> int:
+    code = error.code
+    findings: tuple[dict[str, object], ...] = ()
+    truncated = False
+    if isinstance(error, StoryPlanFailedError):
+        code = error.failure_code
+        findings = error.findings
+    elif run_id is not None:
+        try:
+            read_story_plan(project_root, run_id=run_id)
+        except StoryPlanFailedError as recorded:
+            code = recorded.failure_code
+            findings = recorded.findings
+        except NemuError:
+            pass
+    return _story_plan_diagnostic(code, findings, truncated, log_level)
 
 
 def _install_cancellation(token: CancellationToken) -> object | None:
@@ -290,6 +377,19 @@ def _workflow(args: argparse.Namespace) -> int:
         if args.workflow_command == "start":
             if args.generation == "offline" and args.script_path is not None:
                 raise InvalidDataError("--script-path requires --generation structured")
+            options: StoryPlanOptions | None = None
+            if args.generation == "story-plan":
+                options = StoryPlanOptions(
+                    boundary_mode=args.scene_boundaries or "hybrid",
+                    boundary_lines=tuple(args.scene_boundary_line or ()),
+                    max_pages=12 if args.max_pages is None else args.max_pages,
+                )
+            elif (
+                args.scene_boundaries is not None
+                or args.scene_boundary_line is not None
+                or args.max_pages is not None
+            ):
+                raise InvalidDataError("story plan options require --generation story-plan")
             service = open_workflow_service(
                 args.project_root,
                 env_file=args.env_file,
@@ -304,15 +404,47 @@ def _workflow(args: argparse.Namespace) -> int:
                 require_concept_approval=args.require_concept_approval,
                 retry_budget=args.retry_budget,
                 generation_mode=args.generation,
+                story_options=options,
             )
-            status = service.start(
-                start_request,
-                script_path=args.script_path,
-                cancellation=token,
-            )
+            try:
+                status = service.start(
+                    start_request,
+                    script_path=args.script_path,
+                    cancellation=token,
+                )
+            except NemuError as error:
+                if args.generation != "story-plan":
+                    raise
+                return _story_plan_failure(
+                    error,
+                    args.project_root,
+                    start_request.run_id,
+                    args.log_level,
+                )
             if token.is_cancelled():
                 return _cancelled(args.log_level)
             _emit_status(status)
+            return 0
+
+        if args.workflow_command == "story-plan":
+            run_id = None if args.run_id is None else _uuid(args.run_id)
+            try:
+                result = read_story_plan(
+                    args.project_root,
+                    run_id=run_id,
+                    plan_id=args.plan_id,
+                )
+            except StoryPlanFailedError as error:
+                return _story_plan_diagnostic(
+                    error.failure_code, error.findings, False, args.log_level
+                )
+            except StoryPlanNotReadyError as error:
+                return _story_plan_diagnostic(error.code, (), False, args.log_level)
+            except NemuError as error:
+                return _story_plan_diagnostic(error.code, (), False, args.log_level)
+            print(
+                json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True)
+            )
             return 0
 
         if args.workflow_command == "status":

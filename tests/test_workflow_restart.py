@@ -463,3 +463,76 @@ def test_structured_process_loss_after_result_commit_does_not_redispatch(
     assert "dispatch:script_parse" not in lines
     assert lines.count("dispatch:narrative_plan") == 1
     assert lines.count("dispatch:continuity") == 1
+
+
+def test_story_plan_process_loss_after_publication_finishes_the_receipt(
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    scripts = workspace.root / "scripts"
+    scripts.mkdir(exist_ok=True)
+    shutil.copyfile(
+        TESTS / "fixtures" / "chapter-story-plan.md", scripts / "chapter.md"
+    )
+    run_id = "d0000000-0000-4000-8000-0000000000c1"
+    counter = tmp_path / "dispatch.log"
+
+    child = _child(
+        "restart_story_plan_kill_after_publish",
+        workspace.root,
+        run_id,
+        revision_id,
+        counter,
+    )
+    assert child.returncode == 81
+    dispatched = len(counter.read_text(encoding="utf-8").splitlines())
+    assert dispatched > 0
+
+    before = _run(
+        [
+            "workflow",
+            "status",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            run_id,
+        ],
+        REPO_ROOT,
+    )
+    assert before.returncode == 0, before.stderr
+    assert json.loads(before.stdout)["status"] == "recoverable"
+
+    # The artifact and its run association are committed; only the receipt
+    # acknowledgment was lost. Replay must not need the source or a provider.
+    resumed = _run(
+        [
+            "workflow",
+            "resume",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            run_id,
+            "--continue",
+        ],
+        REPO_ROOT,
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    status = json.loads(resumed.stdout)
+    assert status["status"] == "completed"
+    assert len(counter.read_text(encoding="utf-8").splitlines()) == dispatched
+
+    read = _run(
+        [
+            "workflow",
+            "story-plan",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            run_id,
+        ],
+        REPO_ROOT,
+    )
+    assert read.returncode == 0, read.stderr
+    assert json.loads(read.stdout)["story_plan"]["pages"]

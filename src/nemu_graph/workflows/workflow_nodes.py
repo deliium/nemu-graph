@@ -17,11 +17,18 @@ from langgraph.types import interrupt
 
 from nemu_graph.domain.project import Chapter
 from nemu_graph.domain.revision_bundle import ProjectRevision
-from nemu_graph.errors import InvalidDataError, NemuError, StorageError, WorkflowInterruptedError
+from nemu_graph.errors import (
+    InvalidDataError,
+    NemuError,
+    StorageError,
+    WorkflowConflictError,
+    WorkflowInterruptedError,
+)
 from nemu_graph.services.workflow_effects import (
     MAX_EFFECT_PAYLOAD_BYTES,
     EffectReceipt,
     GenerationBinding,
+    StoryPlanStore,
     UpstreamRef,
     WorkflowEffectStore,
     WorkflowProjectReader,
@@ -127,6 +134,7 @@ class StageDeps:
     effects: WorkflowEffectStore
     producers: Mapping[Stage, StubProducer]
     generation_binding: GenerationBinding | None = None
+    story_plan: StoryPlanStore | None = None
 
 
 def _marker(
@@ -250,13 +258,29 @@ def _validate_marker(
 ) -> dict[str, object]:
     marker = dict(payload)
     schema_version = marker.get("schema_version")
+    kind = marker.get("kind")
     if schema_version == 2:
-        if marker.get("kind") != "structured_v1" or not isinstance(marker.get("output"), dict):
+        if kind != "structured_v1" or not isinstance(marker.get("output"), dict):
             raise InvalidDataError("producer marker does not match its stage contract")
         generation = marker.get("generation")
         if not isinstance(generation, dict) or generation.get("contract_version") != 1:
             raise InvalidDataError("producer marker does not match its stage contract")
-    elif schema_version != 1:
+    elif schema_version == 1:
+        if kind == "story_plan_parse_v1":
+            parse = marker.get("parse")
+            if not isinstance(parse, dict):
+                raise InvalidDataError("producer marker does not match its stage contract")
+            if not isinstance(parse.get("effect_key"), str) or not isinstance(
+                parse.get("digest"), str
+            ):
+                raise InvalidDataError("producer marker does not match its stage contract")
+        elif kind == "story_plan_v1":
+            plan = marker.get("plan")
+            if not isinstance(plan, dict):
+                raise InvalidDataError("producer marker does not match its stage contract")
+            if not isinstance(plan.get("plan_id"), str):
+                raise InvalidDataError("producer marker does not match its stage contract")
+    else:
         raise InvalidDataError("producer marker does not match its stage contract")
     expected = {
         "stage": stage,
@@ -414,6 +438,7 @@ class StageNodes:
                     storyboard_sha256=storyboard_sha256,
                     upstream=upstream,
                 )
+                self._validate_story_plan_backing(stage, existing)
         except NemuError as error:
             return self._fail(state, stage, error.code)
         if existing is not None:
@@ -461,6 +486,9 @@ class StageNodes:
             )
         except RetryableStageError:
             return self._retry_or_fail(state, stage)
+        except WorkflowConflictError:
+            # A story-plan resume without pinned source must stay resumable.
+            raise
         except NemuError as error:
             return self._fail(state, stage, error.code)
         except Exception:
@@ -479,6 +507,15 @@ class StageNodes:
         try:
             stored = self._deps.effects.put(receipt)
         except NemuError as error:
+            if (
+                stage == "narrative_plan"
+                and self._deps.request.generation_mode == "story-plan"
+                and self._deps.story_plan is not None
+                and self._deps.story_plan.has_plan(self._deps.request.run_id)
+            ):
+                # The artifact is committed; only its acknowledgment is missing.
+                # Surface recoverable uncertainty instead of a terminal failure.
+                self._raise_interrupted(stage)
             return self._fail(state, stage, error.code)
 
         _LOGGER.debug(
@@ -491,6 +528,37 @@ class StageNodes:
             },
         )
         return self._mark_done(state, stage, stored.pointer())
+
+    def _validate_story_plan_backing(self, stage: Stage, receipt: EffectReceipt) -> None:
+        if self._deps.request.generation_mode != "story-plan":
+            return
+        store = self._deps.story_plan
+        if store is None:
+            raise StorageError("story plan storage is unavailable")
+        marker = receipt.decoded()
+        if stage == "script_parse":
+            parse = marker.get("parse")
+            if not isinstance(parse, Mapping):
+                raise StorageError("story plan parse marker is invalid")
+            record = store.get_parse(self._deps.request.run_id)
+            if record is None:
+                raise StorageError("story plan parse metadata is missing")
+            if (
+                record.effect_key != parse.get("effect_key")
+                or record.digest != parse.get("digest")
+                or record.metadata_version != parse.get("metadata_version")
+            ):
+                raise StorageError("story plan parse metadata does not match its receipt")
+        elif stage == "narrative_plan":
+            plan = marker.get("plan")
+            if not isinstance(plan, Mapping):
+                raise StorageError("story plan marker is invalid")
+            reference = store.get_for_run(self._deps.request.run_id)
+            if reference is None:
+                raise StorageError("story plan association is missing")
+            if reference.plan_id != plan.get("plan_id"):
+                raise StorageError("story plan association does not match its receipt")
+            store.get_by_id(reference.plan_id)
 
     def _mark_done(
         self,
@@ -506,7 +574,23 @@ class StageNodes:
             "stage_statuses": statuses,
             "artifact_refs": pointers,
         }
-        if stage == "export":
+        if stage == "export" or (
+            stage == "narrative_plan" and self._deps.request.generation_mode == "story-plan"
+        ):
+            if self._deps.request.generation_mode == "story-plan":
+                for downstream in (
+                    "continuity",
+                    "concept",
+                    "concept_approval",
+                    "direction",
+                    "layout",
+                    "render",
+                    "compose",
+                    "review",
+                    "export",
+                ):
+                    statuses[downstream] = "skipped"
+                update["stage_statuses"] = statuses
             update["outcome"] = "completed"
         return update
 

@@ -18,6 +18,11 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from nemu_graph.domain.revision_bundle import ProjectRevision
 from nemu_graph.domain.revisions import ProjectDescriptor
+from nemu_graph.domain.story_plan import (
+    STORY_PLAN_SCHEMA_VERSION,
+    StoryPlan,
+    StoryPlanOptions,
+)
 from nemu_graph.errors import InvalidDataError
 from nemu_graph.services.workflow_runs import (
     STAGE_CONTRACT_VERSION,
@@ -31,16 +36,27 @@ EFFECT_SCHEMA_VERSION = 1
 GENERATION_LEDGER_STORAGE_VERSION = 2
 GENERATION_STAGE_STORAGE_VERSION = 3
 GENERATION_METRICS_STORAGE_VERSION = 4
-STORAGE_SCHEMA_VERSION = GENERATION_METRICS_STORAGE_VERSION
+GENERATION_STORY_PLAN_STORAGE_VERSION = 5
+STORAGE_SCHEMA_VERSION = GENERATION_STORY_PLAN_STORAGE_VERSION
 MAX_EFFECT_PAYLOAD_BYTES = 64 * 1024
+MAX_STORY_PLAN_ARTIFACT_BYTES = 512 * 1024
 STRUCTURED_EFFECT_BINDING_VERSION = 3
+STORY_PLAN_EFFECT_BINDING_VERSION = 4
 STRUCTURED_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan", "continuity"})
+STORY_PLAN_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan"})
+STORY_PLAN_RECIPE_REVISION = 1
+STORY_PLAN_EFFECT_NAMESPACE = "nemu-graph/story-plan-effect/v1"
+STORY_PLAN_CACHE_NAMESPACE = "nemu-graph/story-plan-unit/v1"
+MAX_UNIT_COORDINATES = 512
+MAX_UNIT_FINDINGS = 32
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
-GenerationMode = Literal["offline", "structured"]
-SourceKind = Literal["revision", "script"]
+GenerationMode = Literal["offline", "structured", "story-plan"]
+SourceKind = Literal["revision", "script", "markdown"]
+UnitKind = Literal["segmentation", "scene"]
 AttemptVariant = Literal["primary", "repair"]
 RetryReason = Literal["repair", "throttle"]
+
 
 
 def canonical_json_bytes(payload: Mapping[str, object]) -> bytes:
@@ -158,6 +174,57 @@ def compute_effect_key(
             "source_sha256": binding.source_sha256,
             "policy_fingerprint": binding.policy_fingerprint,
         }
+    if (
+        stage in STORY_PLAN_STAGES
+        and binding is not None
+        and binding.generation_mode == "story-plan"
+        and binding.schema_version == STORY_PLAN_EFFECT_BINDING_VERSION
+    ):
+        if binding.run_id != request.run_id or request.generation_mode != "story-plan":
+            raise InvalidDataError("story plan effect binding does not match the run")
+        identity["story_plan_generation"] = {
+            "version": 1,
+            "source_kind": binding.source_kind,
+            "source_sha256": binding.source_sha256,
+            "policy_fingerprint": binding.policy_fingerprint,
+            "options_digest": binding.options_digest(),
+            "recipe_revision": binding.recipe_revision,
+        }
+    return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
+
+
+def compute_story_plan_unit_effect_key(
+    request: StartWorkflow,
+    stage: Stage,
+    binding: GenerationBinding,
+    unit: GenerationUnit,
+) -> str:
+    """Derive a run-specific identity for one paid planning unit."""
+
+    if stage not in STORY_PLAN_STAGES:
+        raise InvalidDataError("story plan unit stage is unsupported")
+    if binding.run_id != request.run_id or request.generation_mode != "story-plan":
+        raise InvalidDataError("story plan unit binding does not match the run")
+    identity = {
+        "namespace": STORY_PLAN_EFFECT_NAMESPACE,
+        "version": 1,
+        "run_id": str(request.run_id),
+        "project_id": str(request.project_id),
+        "chapter_id": str(request.chapter_id),
+        "revision_id": str(request.revision_id),
+        "stage": stage,
+        "kind": unit.kind,
+        "ordinal": unit.ordinal,
+        "slot": unit.slot,
+        "source_sha256": binding.source_sha256,
+        "binding_fingerprint": binding.policy_fingerprint,
+        "options_digest": binding.options_digest(),
+        "recipe_revision": binding.recipe_revision,
+        "unit_source_digest": unit.source_digest,
+        "input_digest": unit.input_digest,
+        "spec_digest": unit.spec_digest,
+        "input_digests": list(unit.input_digests),
+    }
     return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
 
 
@@ -176,12 +243,14 @@ class GenerationBinding:
     policy_fingerprint: str
     policy_json: str = ""
     schema_version: int = 2
+    story_options_json: str = ""
+    recipe_revision: int = 0
 
     def __post_init__(self) -> None:
         canonical_uuid(self.run_id)
-        if self.generation_mode not in ("offline", "structured"):
+        if self.generation_mode not in ("offline", "structured", "story-plan"):
             raise InvalidDataError("generation mode is invalid")
-        if self.source_kind not in ("revision", "script"):
+        if self.source_kind not in ("revision", "script", "markdown"):
             raise InvalidDataError("generation source kind is invalid")
         if not _SHA256.fullmatch(self.source_sha256):
             raise InvalidDataError("generation source digest is invalid")
@@ -194,8 +263,167 @@ class GenerationBinding:
                 raise InvalidDataError("generation policy payload is invalid") from None
             if not isinstance(decoded, dict):
                 raise InvalidDataError("generation policy payload is invalid")
-        if self.schema_version not in (2, STRUCTURED_EFFECT_BINDING_VERSION):
+        if self.schema_version not in (
+            2,
+            STRUCTURED_EFFECT_BINDING_VERSION,
+            STORY_PLAN_EFFECT_BINDING_VERSION,
+        ):
             raise InvalidDataError("generation binding version is unsupported")
+        if self.generation_mode == "story-plan":
+            if self.schema_version != STORY_PLAN_EFFECT_BINDING_VERSION:
+                raise InvalidDataError("story plan binding version is unsupported")
+            if self.source_kind != "markdown":
+                raise InvalidDataError("story plan source kind is invalid")
+            if not self.story_options_json:
+                raise InvalidDataError("story plan options are missing")
+            try:
+                payload = json.loads(self.story_options_json)
+                StoryPlanOptions.model_validate(payload)
+            except (ValueError, TypeError):
+                raise InvalidDataError("story plan options are invalid") from None
+        elif self.schema_version == STORY_PLAN_EFFECT_BINDING_VERSION:
+            raise InvalidDataError("story plan binding requires the story-plan mode")
+
+    def options_digest(self) -> str:
+        if not self.story_options_json:
+            return hashlib.sha256(b"nemu-graph/no-story-options/v1").hexdigest()
+        return hashlib.sha256(canonical_json_bytes(json.loads(self.story_options_json))).hexdigest()
+
+    def story_options(self) -> StoryPlanOptions | None:
+        if not self.story_options_json:
+            return None
+        try:
+            return StoryPlanOptions.model_validate(json.loads(self.story_options_json))
+        except (ValueError, TypeError):
+            raise InvalidDataError("story plan options are invalid") from None
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationUnit:
+    """One scene-sized planning unit inside a graph stage."""
+
+    kind: UnitKind
+    ordinal: int
+    slot: int
+    input_digest: str
+    source_digest: str
+    spec_digest: str
+    effect_key: str
+    input_digests: tuple[str, ...] = ()
+    coordinates: tuple[tuple[int, int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("segmentation", "scene"):
+            raise InvalidDataError("story plan unit kind is invalid")
+        if self.ordinal < 1 or self.slot < 1:
+            raise InvalidDataError("story plan unit ordinal is invalid")
+        for value in (
+            self.input_digest,
+            self.source_digest,
+            self.spec_digest,
+            self.effect_key,
+            *self.input_digests,
+        ):
+            if not _SHA256.fullmatch(value):
+                raise InvalidDataError("story plan unit digest is invalid")
+        if len(self.coordinates) > MAX_UNIT_COORDINATES:
+            raise InvalidDataError("story plan unit coordinates are too large")
+        for local_id, line_start, line_end in self.coordinates:
+            if local_id < 1 or line_start < 1 or line_end < line_start:
+                raise InvalidDataError("story plan unit coordinate is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationUnitRecord:
+    """Durable registration of one paid planning unit."""
+
+    run_id: UUID
+    graph_stage: Stage
+    slot: int
+    kind: UnitKind
+    effect_key: str
+    cache_key: str
+    input_digest: str
+    source_digest: str
+    spec_digest: str
+    input_digests: tuple[str, ...] = ()
+    coordinates: tuple[tuple[int, int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        canonical_uuid(self.run_id)
+        if self.graph_stage not in STORY_PLAN_STAGES:
+            raise InvalidDataError("story plan unit stage is unsupported")
+        if self.kind not in ("segmentation", "scene"):
+            raise InvalidDataError("story plan unit kind is invalid")
+        if self.slot < 1:
+            raise InvalidDataError("story plan unit slot is invalid")
+        for value in (
+            self.effect_key,
+            self.cache_key,
+            self.input_digest,
+            self.source_digest,
+            self.spec_digest,
+            *self.input_digests,
+        ):
+            if not _SHA256.fullmatch(value):
+                raise InvalidDataError("story plan unit record is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class StoryPlanRef:
+    """A stable, checkpoint-safe reference to one published StoryPlan."""
+
+    plan_id: str
+    revision_id: UUID
+    schema_version: int = STORY_PLAN_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        if not _SHA256.fullmatch(self.plan_id):
+            raise InvalidDataError("story plan id is invalid")
+        canonical_uuid(self.revision_id)
+        if self.schema_version != STORY_PLAN_SCHEMA_VERSION:
+            raise InvalidDataError("story plan schema version is unsupported")
+
+
+@dataclass(frozen=True, slots=True)
+class StoryPlanFailure:
+    """One terminal, safe planning failure record for a run."""
+
+    run_id: UUID
+    failed_stage: Stage
+    error_code: str
+    findings: tuple[dict[str, object], ...] = ()
+    findings_truncated: bool = False
+
+    def __post_init__(self) -> None:
+        canonical_uuid(self.run_id)
+        if not isinstance(self.error_code, str) or not self.error_code:
+            raise InvalidDataError("story plan failure code is invalid")
+        if len(self.findings) > MAX_UNIT_FINDINGS:
+            raise InvalidDataError("story plan failure findings are too large")
+
+
+@dataclass(frozen=True, slots=True)
+class StoryPlanParseRecord:
+    """Canonical, source-free parse metadata for one run."""
+
+    run_id: UUID
+    effect_key: str
+    metadata_version: int
+    digest: str
+    payload: bytes
+
+    def __post_init__(self) -> None:
+        canonical_uuid(self.run_id)
+        if not _SHA256.fullmatch(self.effect_key):
+            raise InvalidDataError("story plan parse effect key is invalid")
+        if self.metadata_version != 1:
+            raise InvalidDataError("story plan parse metadata version is unsupported")
+        if hashlib.sha256(self.payload).hexdigest() != self.digest:
+            raise InvalidDataError("story plan parse digest does not match payload")
+        if len(self.payload) > MAX_STORY_PLAN_ARTIFACT_BYTES:
+            raise InvalidDataError("story plan parse metadata is too large")
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,11 +545,14 @@ class GenerationStageStart:
     stage: Stage
     started_at: str
     deadline_at: str
+    unit_slot: int = 0
 
     def __post_init__(self) -> None:
         if not _SHA256.fullmatch(self.effect_key) or self.stage not in STRUCTURED_STAGES:
             raise InvalidDataError("generation stage identity is invalid")
         canonical_uuid(self.run_id)
+        if self.unit_slot < 0:
+            raise InvalidDataError("generation stage unit slot is invalid")
 
 
 class WorkflowRunStore(Protocol):
@@ -407,6 +638,45 @@ class GenerationStore(Protocol):
 
     def progress(self, run_id: UUID) -> tuple[GenerationProgress, ...]: ...
 
+    def get_unit(self, run_id: UUID, graph_stage: Stage, slot: int) -> GenerationUnitRecord | None: ...
+
+    def get_unit_by_effect_key(self, effect_key: str) -> GenerationUnitRecord | None: ...
+
+    def units_for_run(self, run_id: UUID) -> tuple[GenerationUnitRecord, ...]: ...
+
+    def register_unit(self, record: GenerationUnitRecord) -> GenerationUnitRecord: ...
+
+    def record_unit_findings(
+        self,
+        effect_key: str,
+        attempt_number: int,
+        findings: tuple[dict[str, object], ...],
+    ) -> None: ...
+
+    def unit_findings(
+        self, effect_key: str, attempt_number: int
+    ) -> tuple[dict[str, object], ...]: ...
+
+
+class StoryPlanStore(Protocol):
+    """Independent StoryPlan publication and read path."""
+
+    def publish(self, run_id: UUID, effect_key: str, plan: StoryPlan) -> StoryPlanRef: ...
+
+    def get_by_id(self, plan_id: str) -> StoryPlan: ...
+
+    def get_for_run(self, run_id: UUID) -> StoryPlanRef | None: ...
+
+    def has_plan(self, run_id: UUID) -> bool: ...
+
+    def put_parse(self, record: StoryPlanParseRecord) -> StoryPlanParseRecord: ...
+
+    def get_parse(self, run_id: UUID) -> StoryPlanParseRecord | None: ...
+
+    def record_failure(self, failure: StoryPlanFailure) -> StoryPlanFailure: ...
+
+    def get_failure(self, run_id: UUID) -> StoryPlanFailure | None: ...
+
 
 class WorkflowSessionPort(Protocol):
     """The runtime session surface consumed by the workflow service."""
@@ -414,6 +684,7 @@ class WorkflowSessionPort(Protocol):
     run_store: WorkflowRunStore
     effect_store: WorkflowEffectStore
     generation_store: GenerationStore
+    story_plan_store: StoryPlanStore
     checkpointer: object
 
 
@@ -422,18 +693,37 @@ __all__ = [
     "AttemptVariant",
     "EFFECT_SCHEMA_VERSION",
     "EffectReceipt",
+    "GENERATION_LEDGER_STORAGE_VERSION",
+    "GENERATION_METRICS_STORAGE_VERSION",
+    "GENERATION_STAGE_STORAGE_VERSION",
+    "GENERATION_STORY_PLAN_STORAGE_VERSION",
     "GenerationBinding",
     "GenerationCache",
     "GenerationMode",
     "GenerationProgress",
     "GenerationResult",
+    "GenerationStageStart",
     "GenerationStore",
+    "GenerationUnit",
+    "GenerationUnitRecord",
     "MAX_EFFECT_PAYLOAD_BYTES",
+    "MAX_STORY_PLAN_ARTIFACT_BYTES",
+    "MAX_UNIT_FINDINGS",
     "RetryReason",
     "STORAGE_SCHEMA_VERSION",
+    "STORY_PLAN_CACHE_NAMESPACE",
+    "STORY_PLAN_EFFECT_BINDING_VERSION",
+    "STORY_PLAN_EFFECT_NAMESPACE",
+    "STORY_PLAN_RECIPE_REVISION",
+    "STORY_PLAN_STAGES",
     "SourceKind",
     "Stage",
     "StartWorkflow",
+    "StoryPlanFailure",
+    "StoryPlanParseRecord",
+    "StoryPlanRef",
+    "StoryPlanStore",
+    "UnitKind",
     "UpstreamRef",
     "canonical_uuid",
     "WorkflowEffectStore",
@@ -442,6 +732,7 @@ __all__ = [
     "WorkflowSessionPort",
     "canonical_json_bytes",
     "compute_effect_key",
+    "compute_story_plan_unit_effect_key",
     "decode_payload",
     "derive_artifact_id",
     "identity_payload",

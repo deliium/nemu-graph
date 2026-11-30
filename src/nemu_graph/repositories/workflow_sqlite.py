@@ -24,6 +24,14 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+from nemu_graph.domain.story_plan import (
+    STORY_PLAN_SCHEMA_VERSION,
+    StoryPlan,
+    StoryPlanOptions,
+    decode_story_plan,
+    encode_story_plan,
+    story_plan_digest,
+)
 from nemu_graph.errors import (
     InvalidDataError,
     NotFoundError,
@@ -37,7 +45,9 @@ from nemu_graph.services.workflow_effects import (
     GENERATION_LEDGER_STORAGE_VERSION,
     GENERATION_METRICS_STORAGE_VERSION,
     GENERATION_STAGE_STORAGE_VERSION,
+    GENERATION_STORY_PLAN_STORAGE_VERSION,
     MAX_EFFECT_PAYLOAD_BYTES,
+    MAX_STORY_PLAN_ARTIFACT_BYTES,
     STORAGE_SCHEMA_VERSION,
     AttemptRecord,
     EffectReceipt,
@@ -46,9 +56,13 @@ from nemu_graph.services.workflow_effects import (
     GenerationProgress,
     GenerationResult,
     GenerationStageStart,
+    GenerationUnitRecord,
     RetryReason,
     Stage,
     StartWorkflow,
+    StoryPlanFailure,
+    StoryPlanParseRecord,
+    StoryPlanRef,
     canonical_json_bytes,
     canonical_uuid,
     decode_payload,
@@ -61,10 +75,11 @@ _GATE_TIMEOUT_MS = 2000
 _DATABASE_TIMEOUT_MS = 5000
 _RUN_SCHEMA_VERSION = 1
 _RUN_SCHEMA_VERSION_STRUCTURED = 2
+_RUN_SCHEMA_VERSION_STORY_PLAN = 3
 
 _EFFECTS_SCHEMA = (
     """
-    CREATE TABLE workflow_run (
+    CREATE TABLE IF NOT EXISTS workflow_run (
         run_id TEXT NOT NULL PRIMARY KEY,
         schema_version INTEGER NOT NULL,
         project_id TEXT NOT NULL,
@@ -78,7 +93,7 @@ _EFFECTS_SCHEMA = (
     )
     """,
     """
-    CREATE TABLE workflow_effect (
+    CREATE TABLE IF NOT EXISTS workflow_effect (
         effect_key TEXT NOT NULL PRIMARY KEY,
         artifact_id TEXT NOT NULL UNIQUE,
         run_id TEXT NOT NULL,
@@ -89,12 +104,12 @@ _EFFECTS_SCHEMA = (
         FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
     )
     """,
-    "CREATE INDEX workflow_effect_run_idx ON workflow_effect (run_id)",
+    "CREATE INDEX IF NOT EXISTS workflow_effect_run_idx ON workflow_effect (run_id)",
 )
 
 _GENERATION_SCHEMA = (
     """
-    CREATE TABLE workflow_generation_binding (
+    CREATE TABLE IF NOT EXISTS workflow_generation_binding (
         run_id TEXT NOT NULL PRIMARY KEY,
         schema_version INTEGER NOT NULL,
         generation_mode TEXT NOT NULL,
@@ -102,11 +117,13 @@ _GENERATION_SCHEMA = (
         source_sha256 TEXT NOT NULL,
         policy_fingerprint TEXT NOT NULL,
         policy_json BLOB NOT NULL,
+        story_options_json BLOB NOT NULL DEFAULT X'',
+        recipe_revision INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
     )
     """,
     """
-    CREATE TABLE workflow_generation_cache (
+    CREATE TABLE IF NOT EXISTS workflow_generation_cache (
         cache_key TEXT NOT NULL PRIMARY KEY,
         schema_version INTEGER NOT NULL,
         contract_version INTEGER NOT NULL,
@@ -115,7 +132,7 @@ _GENERATION_SCHEMA = (
     )
     """,
     """
-    CREATE TABLE workflow_generation_result (
+    CREATE TABLE IF NOT EXISTS workflow_generation_result (
         effect_key TEXT NOT NULL PRIMARY KEY,
         run_id TEXT NOT NULL,
         stage TEXT NOT NULL,
@@ -128,9 +145,9 @@ _GENERATION_SCHEMA = (
         FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
     )
     """,
-    "CREATE INDEX workflow_generation_result_run_idx ON workflow_generation_result (run_id)",
+    "CREATE INDEX IF NOT EXISTS workflow_generation_result_run_idx ON workflow_generation_result (run_id)",
     """
-    CREATE TABLE workflow_generation_attempt (
+    CREATE TABLE IF NOT EXISTS workflow_generation_attempt (
         effect_key TEXT NOT NULL,
         attempt_number INTEGER NOT NULL,
         run_id TEXT NOT NULL,
@@ -156,22 +173,90 @@ _GENERATION_SCHEMA = (
         FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
     )
     """,
-    "CREATE INDEX workflow_generation_attempt_run_idx ON workflow_generation_attempt (run_id)",
-    "CREATE INDEX workflow_generation_attempt_started_idx "
+    "CREATE INDEX IF NOT EXISTS workflow_generation_attempt_run_idx ON workflow_generation_attempt (run_id)",
+    "CREATE INDEX IF NOT EXISTS workflow_generation_attempt_started_idx "
     "ON workflow_generation_attempt (started_at)",
 )
 
 _STAGE_START_SCHEMA = """
-    CREATE TABLE workflow_generation_stage_start (
+    CREATE TABLE IF NOT EXISTS workflow_generation_stage_start (
         effect_key TEXT NOT NULL PRIMARY KEY,
         run_id TEXT NOT NULL,
         stage TEXT NOT NULL,
+        unit_slot INTEGER NOT NULL DEFAULT 0,
         started_at TEXT NOT NULL,
         deadline_at TEXT NOT NULL,
-        UNIQUE (run_id, stage),
+        UNIQUE (run_id, stage, unit_slot),
         FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
     )
 """
+
+_STORY_PLAN_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_story_plan_unit (
+        run_id TEXT NOT NULL,
+        graph_stage TEXT NOT NULL,
+        unit_slot INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        effect_key TEXT NOT NULL UNIQUE,
+        cache_key TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        source_digest TEXT NOT NULL,
+        spec_digest TEXT NOT NULL,
+        input_digests BLOB NOT NULL,
+        coordinates BLOB NOT NULL,
+        PRIMARY KEY (run_id, graph_stage, unit_slot),
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_story_plan_attempt_finding (
+        effect_key TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL,
+        findings BLOB NOT NULL,
+        PRIMARY KEY (effect_key, attempt_number)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_story_plan_parse (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        effect_key TEXT NOT NULL UNIQUE,
+        metadata_version INTEGER NOT NULL,
+        digest TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_story_plan (
+        plan_id TEXT NOT NULL PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        chapter_id TEXT NOT NULL,
+        base_revision_id TEXT NOT NULL,
+        schema_version INTEGER NOT NULL,
+        payload BLOB NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_story_plan_run (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        effect_key TEXT NOT NULL UNIQUE,
+        plan_id TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id),
+        FOREIGN KEY (plan_id) REFERENCES workflow_story_plan(plan_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_story_plan_failure (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        failed_stage TEXT NOT NULL,
+        error_code TEXT NOT NULL,
+        findings BLOB NOT NULL,
+        findings_truncated INTEGER NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
+    )
+    """,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +352,7 @@ def _validate_effects_schema(connection: sqlite3.Connection) -> int:
         1,
         GENERATION_LEDGER_STORAGE_VERSION,
         GENERATION_STAGE_STORAGE_VERSION,
+        GENERATION_METRICS_STORAGE_VERSION,
         STORAGE_SCHEMA_VERSION,
     ):
         raise StorageError("workflow effects schema version is unsupported")
@@ -277,7 +363,12 @@ def _initialize_effects(connection: sqlite3.Connection) -> None:
     try:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            for statement in (*_EFFECTS_SCHEMA, *_GENERATION_SCHEMA, _STAGE_START_SCHEMA):
+            for statement in (
+                *_EFFECTS_SCHEMA,
+                *_GENERATION_SCHEMA,
+                _STAGE_START_SCHEMA,
+                *_STORY_PLAN_SCHEMA,
+            ):
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
@@ -305,12 +396,33 @@ def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
                 GENERATION_LEDGER_STORAGE_VERSION,
                 GENERATION_STAGE_STORAGE_VERSION,
             ):
+                if not _has_column(connection, "workflow_generation_result", "cache_lookup_ms"):
+                    connection.execute(
+                        "ALTER TABLE workflow_generation_result ADD COLUMN cache_lookup_ms INTEGER"
+                    )
+                if not _has_column(connection, "workflow_generation_result", "elapsed_ms"):
+                    connection.execute(
+                        "ALTER TABLE workflow_generation_result ADD COLUMN elapsed_ms INTEGER"
+                    )
+            if (
+                GENERATION_STAGE_STORAGE_VERSION
+                <= version
+                < GENERATION_STORY_PLAN_STORAGE_VERSION
+            ):
+                _rebuild_stage_start_for_units(connection)
+            if not _has_column(connection, "workflow_generation_binding", "story_options_json"):
                 connection.execute(
-                    "ALTER TABLE workflow_generation_result ADD COLUMN cache_lookup_ms INTEGER"
+                    "ALTER TABLE workflow_generation_binding ADD COLUMN "
+                    "story_options_json BLOB NOT NULL DEFAULT X''"
                 )
+            if not _has_column(connection, "workflow_generation_binding", "recipe_revision"):
                 connection.execute(
-                    "ALTER TABLE workflow_generation_result ADD COLUMN elapsed_ms INTEGER"
+                    "ALTER TABLE workflow_generation_binding ADD COLUMN "
+                    "recipe_revision INTEGER NOT NULL DEFAULT 0"
                 )
+            if version < GENERATION_STORY_PLAN_STORAGE_VERSION:
+                for statement in _STORY_PLAN_SCHEMA:
+                    connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -323,6 +435,33 @@ def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
         extra={"event": "workflow_storage_migrated", "version": STORAGE_SCHEMA_VERSION},
     )
     return STORAGE_SCHEMA_VERSION
+
+
+def _rebuild_stage_start_for_units(connection: sqlite3.Connection) -> None:
+    """Copy v4 stage starts to unit slot 0 without changing keys or timestamps."""
+
+    if _has_column(connection, "workflow_generation_stage_start", "unit_slot"):
+        return
+    connection.execute(
+        "ALTER TABLE workflow_generation_stage_start "
+        "RENAME TO workflow_generation_stage_start_v4"
+    )
+    connection.execute(_STAGE_START_SCHEMA)
+    connection.execute(
+        "INSERT INTO workflow_generation_stage_start "
+        "(effect_key, run_id, stage, unit_slot, started_at, deadline_at) "
+        "SELECT effect_key, run_id, stage, 0, started_at, deadline_at "
+        "FROM workflow_generation_stage_start_v4"
+    )
+    connection.execute("DROP TABLE workflow_generation_stage_start_v4")
+
+
+def _has_column(connection: sqlite3.Connection, table: str, column: str) -> bool:
+    try:
+        rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(str(row[1]) == column for row in rows)
 
 
 def _registry_count(connection: sqlite3.Connection) -> int:
@@ -339,6 +478,13 @@ def _has_any_progress(connection: sqlite3.Connection, schema_version: int) -> bo
         )
     if schema_version >= GENERATION_STAGE_STORAGE_VERSION:
         query += " UNION ALL SELECT 1 FROM workflow_generation_stage_start"
+    if schema_version >= GENERATION_STORY_PLAN_STORAGE_VERSION:
+        query += (
+            " UNION ALL SELECT 1 FROM workflow_story_plan_unit"
+            " UNION ALL SELECT 1 FROM workflow_story_plan_parse"
+            " UNION ALL SELECT 1 FROM workflow_story_plan_run"
+            " UNION ALL SELECT 1 FROM workflow_story_plan_failure"
+        )
     try:
         return connection.execute(query + " LIMIT 1").fetchone() is not None
     except sqlite3.Error:
@@ -558,17 +704,19 @@ class _GenerationStore:
         enabled: bool,
         has_stage_start: bool = False,
         has_metrics: bool = False,
+        has_units: bool = False,
     ) -> None:
         self._connection = connection
         self._enabled = enabled
         self._has_stage_start = has_stage_start
         self._has_metrics = has_metrics
+        self._has_units = has_units
 
     def get_stage_start(self, effect_key: str) -> GenerationStageStart | None:
         if not self._has_stage_start:
             return None
         row = self._fetch(
-            "SELECT effect_key, run_id, stage, started_at, deadline_at "
+            "SELECT effect_key, run_id, stage, unit_slot, started_at, deadline_at "
             "FROM workflow_generation_stage_start WHERE effect_key = ?",
             (effect_key,),
         )
@@ -581,6 +729,7 @@ class _GenerationStore:
                 stage=cast(Stage, row["stage"]),
                 started_at=str(row["started_at"]),
                 deadline_at=str(row["deadline_at"]),
+                unit_slot=int(row["unit_slot"]),
             )
         except (InvalidDataError, ValueError):
             raise StorageError("generation stage start is corrupt") from None
@@ -591,11 +740,13 @@ class _GenerationStore:
         with self._generation_transaction():
             self._connection.execute(
                 "INSERT INTO workflow_generation_stage_start "
-                "(effect_key, run_id, stage, started_at, deadline_at) VALUES (?, ?, ?, ?, ?)",
+                "(effect_key, run_id, stage, unit_slot, started_at, deadline_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     record.effect_key,
                     str(record.run_id),
                     record.stage,
+                    record.unit_slot,
                     record.started_at,
                     record.deadline_at,
                 ),
@@ -606,8 +757,8 @@ class _GenerationStore:
             return None
         row = self._fetch(
             "SELECT run_id, schema_version, generation_mode, source_kind, "
-            "source_sha256, policy_fingerprint, policy_json FROM workflow_generation_binding "
-            "WHERE run_id = ?",
+            "source_sha256, policy_fingerprint, policy_json, story_options_json, "
+            "recipe_revision FROM workflow_generation_binding WHERE run_id = ?",
             (str(run_id),),
         )
         if row is None:
@@ -629,7 +780,8 @@ class _GenerationStore:
         self._connection.execute(
             "INSERT INTO workflow_generation_binding (run_id, schema_version, "
             "generation_mode, source_kind, source_sha256, policy_fingerprint, "
-            "policy_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "policy_json, story_options_json, recipe_revision) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 str(binding.run_id),
                 binding.schema_version,
@@ -638,6 +790,8 @@ class _GenerationStore:
                 binding.source_sha256,
                 binding.policy_fingerprint,
                 binding.policy_json.encode("utf-8"),
+                binding.story_options_json.encode("utf-8"),
+                binding.recipe_revision,
             ),
         )
         return binding
@@ -993,6 +1147,121 @@ class _GenerationStore:
         )
         return tuple(self._attempt(row) for row in rows)
 
+    def get_unit(
+        self,
+        run_id: UUID,
+        graph_stage: Stage,
+        slot: int,
+    ) -> GenerationUnitRecord | None:
+        if not self._has_units:
+            return None
+        row = self._fetch(
+            _UNIT_COLUMNS + " WHERE run_id = ? AND graph_stage = ? AND unit_slot = ?",
+            (str(run_id), graph_stage, slot),
+        )
+        return None if row is None else self._unit(row)
+
+    def get_unit_by_effect_key(self, effect_key: str) -> GenerationUnitRecord | None:
+        if not self._has_units:
+            return None
+        row = self._fetch(_UNIT_COLUMNS + " WHERE effect_key = ?", (effect_key,))
+        return None if row is None else self._unit(row)
+
+    def units_for_run(self, run_id: UUID) -> tuple[GenerationUnitRecord, ...]:
+        if not self._has_units:
+            return ()
+        rows = self._fetch_all(
+            _UNIT_COLUMNS + " WHERE run_id = ? ORDER BY graph_stage, unit_slot",
+            (str(run_id),),
+        )
+        return tuple(self._unit(row) for row in rows)
+
+    def register_unit(self, record: GenerationUnitRecord) -> GenerationUnitRecord:
+        if not self._has_units:
+            raise StorageError("story plan unit storage is unavailable")
+        with self._generation_transaction():
+            row = self._fetch(
+                _UNIT_COLUMNS + " WHERE effect_key = ? OR (run_id = ? AND graph_stage = ? "
+                "AND unit_slot = ?)",
+                (
+                    record.effect_key,
+                    str(record.run_id),
+                    record.graph_stage,
+                    record.slot,
+                ),
+            )
+            if row is not None:
+                existing = self._unit(row)
+                if existing != record:
+                    raise StorageError("story plan unit conflicts with stored data")
+                return existing
+            run_row = self._connection.execute(
+                "SELECT revision_id FROM workflow_run WHERE run_id = ?",
+                (str(record.run_id),),
+            ).fetchone()
+            if run_row is None:
+                raise StorageError("story plan unit run is not registered")
+            self._connection.execute(
+                "INSERT INTO workflow_story_plan_unit (run_id, graph_stage, unit_slot, "
+                "kind, effect_key, cache_key, input_digest, source_digest, spec_digest, "
+                "input_digests, coordinates) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(record.run_id),
+                    record.graph_stage,
+                    record.slot,
+                    record.kind,
+                    record.effect_key,
+                    record.cache_key,
+                    record.input_digest,
+                    record.source_digest,
+                    record.spec_digest,
+                    canonical_json_bytes({"values": list(record.input_digests)}),
+                    canonical_json_bytes({"values": [list(item) for item in record.coordinates]}),
+                ),
+            )
+            return record
+
+    def record_unit_findings(
+        self,
+        effect_key: str,
+        attempt_number: int,
+        findings: tuple[dict[str, object], ...],
+    ) -> None:
+        if not self._has_units:
+            return
+        encoded = canonical_json_bytes({"findings": list(findings)})
+        with self._generation_transaction():
+            existing = self._fetch(
+                "SELECT findings FROM workflow_story_plan_attempt_finding "
+                "WHERE effect_key = ? AND attempt_number = ?",
+                (effect_key, attempt_number),
+            )
+            if existing is not None:
+                if bytes(existing["findings"]) != encoded:
+                    raise StorageError("story plan attempt findings conflict")
+                return
+            self._connection.execute(
+                "INSERT INTO workflow_story_plan_attempt_finding "
+                "(effect_key, attempt_number, findings) VALUES (?, ?, ?)",
+                (effect_key, attempt_number, encoded),
+            )
+
+    def unit_findings(
+        self,
+        effect_key: str,
+        attempt_number: int,
+    ) -> tuple[dict[str, object], ...]:
+        if not self._has_units:
+            return ()
+        row = self._fetch(
+            "SELECT findings FROM workflow_story_plan_attempt_finding "
+            "WHERE effect_key = ? AND attempt_number = ?",
+            (effect_key, attempt_number),
+        )
+        if row is None:
+            return ()
+        return _findings_payload(bytes(row["findings"]))
+
     def has_generation_progress(self, run_id: UUID) -> bool:
         if not self._enabled:
             return False
@@ -1004,6 +1273,8 @@ class _GenerationStore:
             query += (
                 " UNION ALL SELECT 1 FROM workflow_generation_stage_start WHERE run_id = :run_id"
             )
+        if self._has_units:
+            query += " UNION ALL SELECT 1 FROM workflow_story_plan_unit WHERE run_id = :run_id"
         row = self._fetch(query + " LIMIT 1", {"run_id": str(run_id)})
         return row is not None
 
@@ -1040,6 +1311,24 @@ class _GenerationStore:
             )
         return tuple(merged[stage] for stage in sorted(merged))
 
+    def _unit(self, row: sqlite3.Row) -> GenerationUnitRecord:
+        try:
+            return GenerationUnitRecord(
+                run_id=canonical_uuid(str(row["run_id"])),
+                graph_stage=cast(Stage, str(row["graph_stage"])),
+                slot=int(row["unit_slot"]),
+                kind=str(row["kind"]),  # type: ignore[arg-type]
+                effect_key=str(row["effect_key"]),
+                cache_key=str(row["cache_key"]),
+                input_digest=str(row["input_digest"]),
+                source_digest=str(row["source_digest"]),
+                spec_digest=str(row["spec_digest"]),
+                input_digests=tuple(_string_list(bytes(row["input_digests"]))),
+                coordinates=tuple(_coordinate_list(bytes(row["coordinates"]))),
+            )
+        except (InvalidDataError, ValueError, KeyError):
+            raise StorageError("story plan unit is corrupt") from None
+
     def _require_enabled(self) -> None:
         if not self._enabled:
             raise StorageError("generation storage schema is unsupported")
@@ -1054,6 +1343,8 @@ class _GenerationStore:
                 policy_fingerprint=str(row["policy_fingerprint"]),
                 policy_json=bytes(row["policy_json"]).decode("utf-8"),
                 schema_version=int(row["schema_version"]),
+                story_options_json=_blob_text(row["story_options_json"]),
+                recipe_revision=int(row["recipe_revision"]),
             )
         except (InvalidDataError, ValueError):
             raise StorageError("generation binding is corrupt") from None
@@ -1144,6 +1435,347 @@ _ATTEMPT_COLUMNS = (
 )
 
 
+class _StoryPlanStore:
+    """Content-addressed StoryPlan publication independent of creative revisions."""
+
+    def __init__(self, connection: sqlite3.Connection, *, writable: bool) -> None:
+        self._connection = connection
+        self._writable = writable
+
+    def publish(self, run_id: UUID, effect_key: str, plan: StoryPlan) -> StoryPlanRef:
+        if not self._writable:
+            raise StorageError("story plan storage is read-only")
+        payload = encode_story_plan(plan)
+        if len(payload) > MAX_STORY_PLAN_ARTIFACT_BYTES:
+            raise StorageError("story plan artifact is too large")
+        plan_id = story_plan_digest(payload)
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                run_row = self._connection.execute(
+                    "SELECT revision_id FROM workflow_run WHERE run_id = ?",
+                    (str(run_id),),
+                ).fetchone()
+                if run_row is None:
+                    raise StorageError("story plan run is not registered")
+                if str(run_row["revision_id"]) != str(plan.base_revision_id):
+                    raise StorageError("story plan revision does not match the run")
+                if self._failure_row(run_id) is not None:
+                    raise StorageError("story plan run already has a terminal failure")
+                existing_plan = self._connection.execute(
+                    "SELECT project_id, chapter_id, base_revision_id, schema_version, payload "
+                    "FROM workflow_story_plan WHERE plan_id = ?",
+                    (plan_id,),
+                ).fetchone()
+                if existing_plan is not None:
+                    if (
+                        str(existing_plan["project_id"]) != str(plan.project_id)
+                        or str(existing_plan["chapter_id"]) != str(plan.chapter_id)
+                        or str(existing_plan["base_revision_id"]) != str(plan.base_revision_id)
+                        or int(existing_plan["schema_version"]) != plan.schema_version
+                        or bytes(existing_plan["payload"]) != payload
+                    ):
+                        raise StorageError("story plan artifact conflicts with stored data")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO workflow_story_plan (plan_id, project_id, chapter_id, "
+                        "base_revision_id, schema_version, payload) VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            plan_id,
+                            str(plan.project_id),
+                            str(plan.chapter_id),
+                            str(plan.base_revision_id),
+                            plan.schema_version,
+                            payload,
+                        ),
+                    )
+                existing_link = self._connection.execute(
+                    "SELECT effect_key, plan_id FROM workflow_story_plan_run WHERE run_id = ?",
+                    (str(run_id),),
+                ).fetchone()
+                if existing_link is not None:
+                    if str(existing_link["effect_key"]) != effect_key or str(
+                        existing_link["plan_id"]
+                    ) != plan_id:
+                        raise StorageError("story plan run link conflicts with stored data")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO workflow_story_plan_run (run_id, effect_key, plan_id) "
+                        "VALUES (?, ?, ?)",
+                        (str(run_id), effect_key, plan_id),
+                    )
+                self._connection.commit()
+            except BaseException:
+                try:
+                    self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        except sqlite3.Error:
+            raise StorageError("story plan could not be published") from None
+        return StoryPlanRef(
+            plan_id=plan_id,
+            revision_id=plan.base_revision_id,
+            schema_version=plan.schema_version,
+        )
+
+    def get_by_id(self, plan_id: str) -> StoryPlan:
+        row = self._fetch(
+            "SELECT project_id, chapter_id, base_revision_id, schema_version, payload "
+            "FROM workflow_story_plan WHERE plan_id = ?",
+            (plan_id,),
+        )
+        if row is None:
+            raise NotFoundError("story plan not found")
+        return self._plan(row, plan_id)
+
+    def get_for_run(self, run_id: UUID) -> StoryPlanRef | None:
+        row = self._fetch(
+            "SELECT link.plan_id AS plan_id, plan.base_revision_id AS base_revision_id, "
+            "plan.schema_version AS schema_version FROM workflow_story_plan_run AS link "
+            "JOIN workflow_story_plan AS plan ON plan.plan_id = link.plan_id "
+            "WHERE link.run_id = ?",
+            (str(run_id),),
+        )
+        if row is None:
+            return None
+        try:
+            return StoryPlanRef(
+                plan_id=str(row["plan_id"]),
+                revision_id=canonical_uuid(str(row["base_revision_id"])),
+                schema_version=int(row["schema_version"]),
+            )
+        except (InvalidDataError, ValueError):
+            raise StorageError("story plan association is corrupt") from None
+
+    def has_plan(self, run_id: UUID) -> bool:
+        return (
+            self._fetch(
+                "SELECT 1 FROM workflow_story_plan_run WHERE run_id = ? LIMIT 1",
+                (str(run_id),),
+            )
+            is not None
+        )
+
+    def get_run_request(self, run_id: UUID) -> StartWorkflow | None:
+        row = self._fetch(
+            "SELECT request_json FROM workflow_run WHERE run_id = ?",
+            (str(run_id),),
+        )
+        if row is None:
+            return None
+        return _decode_request(bytes(row["request_json"]))
+
+    def put_parse(self, record: StoryPlanParseRecord) -> StoryPlanParseRecord:
+        if not self._writable:
+            raise StorageError("story plan storage is read-only")
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._parse_row(record.run_id)
+                if existing is not None:
+                    if self._parse(existing) != record:
+                        raise StorageError("story plan parse metadata conflicts")
+                    self._connection.commit()
+                    return record
+                self._connection.execute(
+                    "INSERT INTO workflow_story_plan_parse (run_id, effect_key, "
+                    "metadata_version, digest, payload) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        str(record.run_id),
+                        record.effect_key,
+                        record.metadata_version,
+                        record.digest,
+                        record.payload,
+                    ),
+                )
+                self._connection.commit()
+                return record
+            except BaseException:
+                try:
+                    self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        except sqlite3.Error:
+            raise StorageError("story plan parse metadata could not be committed") from None
+
+    def get_parse(self, run_id: UUID) -> StoryPlanParseRecord | None:
+        row = self._parse_row(run_id)
+        return None if row is None else self._parse(row)
+
+    def record_failure(self, failure: StoryPlanFailure) -> StoryPlanFailure:
+        if not self._writable:
+            raise StorageError("story plan storage is read-only")
+        if self.has_plan(failure.run_id):
+            raise StorageError("story plan run already published an artifact")
+        encoded = canonical_json_bytes({"findings": list(failure.findings)})
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._failure_row(failure.run_id)
+                if existing is not None:
+                    stored = self._failure(existing)
+                    if stored != failure:
+                        raise StorageError("story plan failure record conflicts")
+                    self._connection.commit()
+                    return failure
+                self._connection.execute(
+                    "INSERT INTO workflow_story_plan_failure (run_id, failed_stage, "
+                    "error_code, findings, findings_truncated) VALUES (?, ?, ?, ?, ?)",
+                    (
+                        str(failure.run_id),
+                        failure.failed_stage,
+                        failure.error_code,
+                        encoded,
+                        int(failure.findings_truncated),
+                    ),
+                )
+                self._connection.commit()
+                return failure
+            except BaseException:
+                try:
+                    self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        except sqlite3.Error:
+            raise StorageError("story plan failure could not be committed") from None
+
+    def get_failure(self, run_id: UUID) -> StoryPlanFailure | None:
+        row = self._failure_row(run_id)
+        return None if row is None else self._failure(row)
+
+    def _plan(self, row: sqlite3.Row, plan_id: str) -> StoryPlan:
+        payload = bytes(row["payload"])
+        if story_plan_digest(payload) != plan_id:
+            raise StorageError("story plan digest does not match its payload")
+        if int(row["schema_version"]) != STORY_PLAN_SCHEMA_VERSION:
+            raise StorageError("story plan schema version is unsupported")
+        try:
+            plan = decode_story_plan(payload)
+        except ValueError:
+            raise StorageError("story plan is corrupt") from None
+        if (
+            str(plan.project_id) != str(row["project_id"])
+            or str(plan.chapter_id) != str(row["chapter_id"])
+            or str(plan.base_revision_id) != str(row["base_revision_id"])
+        ):
+            raise StorageError("story plan provenance does not match its record")
+        return plan
+
+    def _parse_row(self, run_id: UUID) -> sqlite3.Row | None:
+        return self._fetch(
+            "SELECT run_id, effect_key, metadata_version, digest, payload "
+            "FROM workflow_story_plan_parse WHERE run_id = ?",
+            (str(run_id),),
+        )
+
+    def _parse(self, row: sqlite3.Row) -> StoryPlanParseRecord:
+        try:
+            return StoryPlanParseRecord(
+                run_id=canonical_uuid(str(row["run_id"])),
+                effect_key=str(row["effect_key"]),
+                metadata_version=int(row["metadata_version"]),
+                digest=str(row["digest"]),
+                payload=bytes(row["payload"]),
+            )
+        except (InvalidDataError, ValueError):
+            raise StorageError("story plan parse metadata is corrupt") from None
+
+    def _failure_row(self, run_id: UUID) -> sqlite3.Row | None:
+        return self._fetch(
+            "SELECT run_id, failed_stage, error_code, findings, findings_truncated "
+            "FROM workflow_story_plan_failure WHERE run_id = ?",
+            (str(run_id),),
+        )
+
+    def _failure(self, row: sqlite3.Row) -> StoryPlanFailure:
+        try:
+            return StoryPlanFailure(
+                run_id=canonical_uuid(str(row["run_id"])),
+                failed_stage=cast(Stage, str(row["failed_stage"])),
+                error_code=str(row["error_code"]),
+                findings=_findings_payload(bytes(row["findings"])),
+                findings_truncated=bool(int(row["findings_truncated"])),
+            )
+        except (InvalidDataError, ValueError):
+            raise StorageError("story plan failure record is corrupt") from None
+
+    def _fetch(
+        self,
+        statement: str,
+        parameters: tuple[object, ...],
+    ) -> sqlite3.Row | None:
+        try:
+            return cast(
+                sqlite3.Row | None,
+                self._connection.execute(statement, parameters).fetchone(),
+            )
+        except sqlite3.Error:
+            raise StorageError("story plan storage could not be read") from None
+
+
+_UNIT_COLUMNS = (
+    "SELECT run_id, graph_stage, unit_slot, kind, effect_key, cache_key, input_digest, "
+    "source_digest, spec_digest, input_digests, coordinates "
+    "FROM workflow_story_plan_unit"
+)
+
+
+def _string_list(data: bytes) -> list[str]:
+    try:
+        payload = decode_payload(data)
+        values = payload.get("values")
+    except (InvalidDataError, ValueError):
+        raise StorageError("story plan unit record is corrupt") from None
+    if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+        raise StorageError("story plan unit record is corrupt")
+    return [str(item) for item in values]
+
+
+def _coordinate_list(data: bytes) -> list[tuple[int, int, int]]:
+    try:
+        payload = decode_payload(data)
+        values = payload.get("values")
+    except (InvalidDataError, ValueError):
+        raise StorageError("story plan unit record is corrupt") from None
+    if not isinstance(values, list):
+        raise StorageError("story plan unit record is corrupt")
+    coordinates: list[tuple[int, int, int]] = []
+    for item in values:
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or not all(type(value) is int for value in item)
+        ):
+            raise StorageError("story plan unit record is corrupt")
+        coordinates.append((int(item[0]), int(item[1]), int(item[2])))
+    return coordinates
+
+
+def _findings_payload(data: bytes) -> tuple[dict[str, object], ...]:
+    try:
+        payload = decode_payload(data)
+        values = payload.get("findings")
+    except (InvalidDataError, ValueError):
+        raise StorageError("story plan findings are corrupt") from None
+    if not isinstance(values, list):
+        raise StorageError("story plan findings are corrupt")
+    findings: list[dict[str, object]] = []
+    for item in values:
+        if not isinstance(item, dict):
+            raise StorageError("story plan findings are corrupt")
+        findings.append(dict(item))
+    return tuple(findings)
+
+
+def _blob_text(value: object) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8")
+    return "" if value is None else str(value)
+
+
 def _optional_str(value: object) -> str | None:
     return None if value is None else str(value)
 
@@ -1163,6 +1795,7 @@ class WorkflowSession:
     run_store: _RunStore
     effect_store: _EffectStore
     generation_store: _GenerationStore
+    story_plan_store: _StoryPlanStore
     checkpointer: Any
     state: WorkflowStorageState
 
@@ -1179,7 +1812,15 @@ def _request_payload(request: StartWorkflow) -> dict[str, object]:
         "require_concept_approval": request.require_concept_approval,
         "retry_budget": request.retry_budget,
     }
-    if request.generation_mode != "offline":
+    if request.generation_mode == "story-plan":
+        payload["schema_version"] = _RUN_SCHEMA_VERSION_STORY_PLAN
+        payload["generation_mode"] = request.generation_mode
+        payload["story_options"] = (
+            None
+            if request.story_options is None
+            else request.story_options.model_dump(mode="json")
+        )
+    elif request.generation_mode != "offline":
         payload["schema_version"] = _RUN_SCHEMA_VERSION_STRUCTURED
         payload["generation_mode"] = request.generation_mode
     return payload
@@ -1188,9 +1829,19 @@ def _request_payload(request: StartWorkflow) -> dict[str, object]:
 def _decode_request(data: bytes) -> StartWorkflow:
     payload = decode_payload(data)
     version = payload.get("schema_version")
-    if version not in (_RUN_SCHEMA_VERSION, _RUN_SCHEMA_VERSION_STRUCTURED):
+    if version not in (
+        _RUN_SCHEMA_VERSION,
+        _RUN_SCHEMA_VERSION_STRUCTURED,
+        _RUN_SCHEMA_VERSION_STORY_PLAN,
+    ):
         raise StorageError("workflow run schema version is unsupported")
     try:
+        options = None
+        if version == _RUN_SCHEMA_VERSION_STORY_PLAN:
+            raw_options = payload.get("story_options")
+            if not isinstance(raw_options, dict):
+                raise StorageError("workflow story options are invalid")
+            options = StoryPlanOptions.model_validate(raw_options)
         return StartWorkflow(
             run_id=canonical_uuid(payload["run_id"]),
             project_id=canonical_uuid(payload["project_id"]),
@@ -1203,8 +1854,9 @@ def _decode_request(data: bytes) -> StartWorkflow:
             generation_mode=(
                 "offline" if version == _RUN_SCHEMA_VERSION else payload["generation_mode"]  # type: ignore[arg-type]
             ),
+            story_options=options,
         )
-    except (KeyError, InvalidDataError, TypeError):
+    except (KeyError, InvalidDataError, TypeError, ValueError):
         raise StorageError("workflow run inputs are invalid") from None
 
 
@@ -1293,7 +1945,9 @@ class WorkflowRuntimeRepository:
                     enabled=effects_schema_version >= GENERATION_LEDGER_STORAGE_VERSION,
                     has_stage_start=effects_schema_version >= GENERATION_STAGE_STORAGE_VERSION,
                     has_metrics=effects_schema_version >= GENERATION_METRICS_STORAGE_VERSION,
+                    has_units=effects_schema_version >= GENERATION_STORY_PLAN_STORAGE_VERSION,
                 ),
+                story_plan_store=_StoryPlanStore(effects, writable=True),
                 checkpointer=saver,
                 state=WorkflowStorageState(
                     has_effects=True,
@@ -1319,6 +1973,35 @@ class WorkflowRuntimeRepository:
                 except sqlite3.Error:
                     pass
             _release_gate(gate)
+
+    @contextmanager
+    def open_story_plan_read(self) -> Iterator[_StoryPlanStore]:
+        """Open effects storage read-only; no gate, saver, or provider is needed."""
+
+        effects_size = _file_size(self._paths.effects)
+        if effects_size is None or effects_size == 0:
+            raise NotFoundError("workflow run not found")
+        try:
+            connection = sqlite3.connect(
+                f"file:{self._paths.effects}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                timeout=_DATABASE_TIMEOUT_MS / 1000,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA busy_timeout = {_DATABASE_TIMEOUT_MS}")
+        except sqlite3.Error:
+            raise StorageError("workflow storage could not be opened") from None
+        try:
+            version = _validate_effects_schema(connection)
+            if version < GENERATION_STORY_PLAN_STORAGE_VERSION:
+                raise StorageError("workflow effects schema version is unsupported")
+            yield _StoryPlanStore(connection, writable=False)
+        finally:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
 
 
 def _default_checkpointer(connection: sqlite3.Connection) -> Any:

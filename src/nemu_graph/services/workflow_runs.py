@@ -12,6 +12,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from nemu_graph.domain.execution import CancellationToken
+from nemu_graph.domain.story_plan import StoryPlan, StoryPlanOptions
 from nemu_graph.errors import InvalidDataError
 
 WORKFLOW_SCHEMA_VERSION = 1
@@ -37,7 +38,8 @@ Stage = Literal[
 StageStatus = Literal["pending", "done", "skipped", "retry_pending", "failed", "rejected"]
 RunStatus = Literal["ready", "interrupted", "recoverable", "completed", "rejected", "failed"]
 WorkflowMode = Literal["structural", "comfyui"]
-GenerationMode = Literal["offline", "structured"]
+GenerationMode = Literal["offline", "structured", "story-plan"]
+StoryPlanUnitKind = Literal["segmentation", "scene"]
 ApprovalDecision = Literal["approve", "reject"]
 UsageDisposition = Literal[
     "unavailable",
@@ -117,13 +119,14 @@ class StartWorkflow:
     require_concept_approval: bool = False
     retry_budget: int = 1
     generation_mode: GenerationMode = "offline"
+    story_options: StoryPlanOptions | None = None
 
     def __post_init__(self) -> None:
         for name in ("run_id", "project_id", "chapter_id", "revision_id"):
             canonical_uuid(getattr(self, name))
         if self.mode not in ("structural", "comfyui"):
             raise InvalidDataError("workflow mode is invalid")
-        if self.generation_mode not in ("offline", "structured"):
+        if self.generation_mode not in ("offline", "structured", "story-plan"):
             raise InvalidDataError("generation mode is invalid")
         if type(self.develop_concept) is not bool:
             raise InvalidDataError("concept selector is invalid")
@@ -135,6 +138,13 @@ class StartWorkflow:
             raise InvalidDataError("retry budget is invalid")
         if not 0 <= self.retry_budget <= MAX_RETRY_BUDGET:
             raise InvalidDataError("retry budget is invalid")
+        if self.generation_mode == "story-plan":
+            if self.mode != "structural":
+                raise InvalidDataError("story plan mode requires structural composition")
+            if self.develop_concept or self.require_concept_approval:
+                raise InvalidDataError("story plan mode forbids concept selectors")
+        elif self.story_options is not None:
+            raise InvalidDataError("story plan options require the story-plan mode")
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,9 +194,10 @@ class AttemptUsage:
     output_tokens: int | None
     total_tokens: int | None
     estimated_cost_usd: str | None
+    slot: int | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "ordinal": self.ordinal,
             "outcome": self.outcome,
             "latency_ms": self.latency_ms,
@@ -198,6 +209,9 @@ class AttemptUsage:
             "total_tokens": self.total_tokens,
             "estimated_cost_usd": self.estimated_cost_usd,
         }
+        if self.slot is not None:
+            payload["slot"] = self.slot
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +255,22 @@ class StageUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class UnitUsage:
+    """One story-planning unit's accounting row, ordered by stage then slot."""
+
+    stage: Stage
+    slot: int
+    kind: StoryPlanUnitKind
+    usage: StageUsage
+
+    def to_dict(self) -> dict[str, object]:
+        payload = self.usage.to_dict()
+        payload["slot"] = self.slot
+        payload["kind"] = self.kind
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
 class WorkflowUsage:
     """Per-stage usage and cost report for one durable run."""
 
@@ -249,16 +279,23 @@ class WorkflowUsage:
     stages: tuple[StageUsage, ...]
     schema_version: int = USAGE_SCHEMA_VERSION
     stage_order: tuple[Stage, ...] = field(default=("script_parse", "narrative_plan", "continuity"))
+    units: tuple[UnitUsage, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         order = {stage: index for index, stage in enumerate(self.stage_order)}
         rows = sorted(self.stages, key=lambda row: order.get(row.stage, len(order)))
-        return {
+        payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "run_id": str(self.run_id),
             "generation_mode": self.generation_mode,
             "stages": [row.to_dict() for row in rows],
         }
+        if self.units:
+            payload["units"] = [
+                row.to_dict()
+                for row in sorted(self.units, key=lambda row: (order.get(row.stage, len(order)), row.slot))
+            ]
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +381,21 @@ def validate_history_limit(history_limit: int) -> int:
     return history_limit
 
 
+@dataclass(frozen=True, slots=True)
+class StoryPlanResult:
+    """One independently readable published StoryPlan."""
+
+    plan_id: str
+    revision_id: UUID
+    plan: StoryPlan
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plan_id": self.plan_id,
+            "story_plan": self.plan.model_dump(mode="json"),
+        }
+
+
 class WorkflowRunService(Protocol):
     """Reusable in-process service surface for callers such as the CLI."""
 
@@ -368,6 +420,13 @@ class WorkflowRunService(Protocol):
 
     def usage(self, run_id: UUID) -> WorkflowUsage: ...
 
+    def story_plan(
+        self,
+        *,
+        run_id: UUID | None = None,
+        plan_id: str | None = None,
+    ) -> StoryPlanResult: ...
+
 
 __all__ = [
     "ApprovalDecision",
@@ -389,6 +448,9 @@ __all__ = [
     "StageStatus",
     "StageUsage",
     "StartWorkflow",
+    "StoryPlanResult",
+    "StoryPlanUnitKind",
+    "UnitUsage",
     "USAGE_SCHEMA_VERSION",
     "UsageCompleteness",
     "UsageDisposition",

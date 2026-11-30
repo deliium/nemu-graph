@@ -56,6 +56,15 @@ def _simple_route(stage: Stage, next_stage: str) -> Route:
     return route
 
 
+def _narrative_plan_route(state: WorkflowState) -> str:
+    status = _stage_status(state, "narrative_plan")
+    if status == "retry_pending":
+        return "narrative_plan"
+    if status in ("failed", "rejected") or state.get("outcome") == "failed":
+        return END
+    return END
+
+
 def _concept_route(state: WorkflowState) -> str:
     status = _stage_status(state, "concept")
     if status == "retry_pending":
@@ -159,7 +168,11 @@ def build_chapter_graph(deps: StageDeps, checkpointer: object) -> object:
     routes: dict[str, Route] = {
         "load": _simple_route("load", "script_parse"),
         "script_parse": _simple_route("script_parse", "narrative_plan"),
-        "narrative_plan": _simple_route("narrative_plan", "continuity"),
+        "narrative_plan": (
+            _guarded(_narrative_plan_route)
+            if deps.request.generation_mode == "story-plan"
+            else _simple_route("narrative_plan", "continuity")
+        ),
         "continuity": _guarded(_continuity_route),
         "concept": _guarded(_concept_route),
         "concept_approval": _guarded(_approval_route),

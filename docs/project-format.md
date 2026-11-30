@@ -1,4 +1,4 @@
-[← Architecture](architecture.md) · [Back to README](../README.md) · [Krita Contract →](krita-contract.md)
+[← Workflow Runtime](workflow-runtime.md) · [Back to README](../README.md) · [Krita Contract →](krita-contract.md)
 
 # Project Format and Compatibility
 
@@ -19,7 +19,9 @@ SQLite `user_version`, and the future API major are independent.
 | v2 `manifest.json` | 2 | Binds storyboard, assets, and editor map digests. |
 | v1 `manifest.json` | 1 | Historical reads only; still published by the legacy writer. |
 | `assets.json` / `editor-map.json` | 1 | Present only for manifest v2. |
-| SQLite `user_version` | 1 | No DDL change for v2 payloads. |
+| SQLite `user_version` | 1 | Creative `state.sqlite3`; no DDL change for v2 payloads. |
+| Workflow effects `user_version` | 5 | Runtime-only `.nemu/workflow-effects.sqlite3`; story-plan tables were added in v5. |
+| `StoryPlan` artifact | 1 | Separate canonical JSON keyed by SHA-256; independent of project/storyboard versions. |
 | Future HTTP API | 1 | Additive fields tolerated; major 2 for breaking changes. |
 
 Unknown or missing versions fail closed. Future breaking shapes require a new
@@ -223,6 +225,22 @@ matching orphan bytes; a different payload with the same ID is a conflict.
 not bootstrap, and rejects writes. Reads require canonical v2 bytes and matching
 digests, validate all cross-document links, and never fall back to an older head
 or an empty sidecar.
+
+## StoryPlan artifact
+
+A story plan is a runtime artifact, not a creative revision. It lives in
+`.nemu/workflow-effects.sqlite3` under its own schema version, content address,
+and run association and is never written into a revision directory or
+`state.sqlite3`. It may be read by plan ID or run ID without opening the
+creative store, a checkpoint saver, the source file, or a provider.
+
+The artifact carries exact explicit dialogue and source anchors, but no raw
+chapter document. Its byte-level source provenance is the pinned Markdown
+SHA-256 plus per-event spans/digests; publication re-checks those against the
+pinned bytes. Sharing a plan across runs requires identical provenance and
+identical canonical bytes. Reading validates the artifact digest, provenance
+columns, and typed coverage/dialogue/page invariants before exposure. A corrupt
+or misbound row is a `storage_error`, never an empty plan or an older version.
 
 ## Errors
 

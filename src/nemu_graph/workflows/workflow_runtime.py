@@ -28,7 +28,7 @@ from nemu_graph.errors import (
     WorkflowConflictError,
 )
 from nemu_graph.services.generation_gateway import GenerationPolicy
-from nemu_graph.services.generation_report import build_usage_report
+from nemu_graph.services.generation_report import build_story_plan_usage, build_usage_report
 from nemu_graph.services.workflow_effects import (
     GenerationBinding,
     WorkflowProjectReader,
@@ -39,12 +39,14 @@ from nemu_graph.services.workflow_runs import (
     WORKFLOW_SCHEMA_VERSION,
     ApprovalPrompt,
     ApprovalResume,
+    ArtifactPointer,
     CheckpointSummary,
     ContinueRun,
     RunStatus,
     Stage,
     StageStatus,
     StartWorkflow,
+    StoryPlanResult,
     WorkflowRunService,
     WorkflowStatus,
     WorkflowUsage,
@@ -88,6 +90,7 @@ class WorkflowRuntime:
     producers: Mapping[Stage, StubProducer]
     binding_factory: BindingFactory | None = None
     producer_factory: ProducerFactory | None = None
+    read_story_plan: Callable[..., StoryPlanResult] | None = None
 
 
 def _config(run_id: UUID) -> dict[str, object]:
@@ -205,7 +208,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                     "mode": request.mode,
                 },
             )
-            return self._project(graph, snapshot, request, history_limit=0)
+            return self._project(graph, snapshot, request, history_limit=0, session=session)
 
         self._log_started(request)
         with tracing_context(enabled=False):
@@ -219,6 +222,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             _get_state(graph, _config(request.run_id)),
             request,
             history_limit=0,
+            session=session,
         )
 
     def status(self, run_id: UUID, *, history_limit: int = 0) -> WorkflowStatus:
@@ -238,7 +242,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             snapshot = _get_state(graph, _config(run_id))
             if _checkpoint_id(snapshot) is None and self._has_progress(session, run_id):
                 raise StorageError("workflow progress exists without a checkpoint")
-            return self._project(graph, snapshot, run, history_limit=history_limit)
+            return self._project(graph, snapshot, run, history_limit=history_limit, session=session)
 
     def resume(
         self,
@@ -254,6 +258,8 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         with self._runtime.open_session(initialize=False, migrate=True) as session:
             run = self._registered_run(session, run_id, descriptor)
             self._require_generation_binding(session, run)
+            if run.generation_mode == "story-plan" and isinstance(request, ApprovalResume):
+                raise WorkflowConflictError("story plan runs do not accept approvals")
             if session.checkpointer is not None:
                 graph = self._graph(session, run, script_path, cancellation)
                 return self._resume_with_graph(graph, run, request, session)
@@ -278,6 +284,16 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             attempts = session.generation_store.attempts_for_run(run_id)
             results = session.generation_store.results_for_run(run_id)
             input_ceiling, output_ceiling = _policy_ceilings(binding)
+            if binding is not None and binding.generation_mode == "story-plan":
+                return build_story_plan_usage(
+                    run_id,
+                    binding,
+                    session.generation_store.units_for_run(run_id),
+                    attempts,
+                    results,
+                    input_ceiling=input_ceiling,
+                    output_ceiling=output_ceiling,
+                )
             return build_usage_report(
                 run_id,
                 binding,
@@ -286,6 +302,16 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                 input_ceiling=input_ceiling,
                 output_ceiling=output_ceiling,
             )
+
+    def story_plan(
+        self,
+        *,
+        run_id: UUID | None = None,
+        plan_id: str | None = None,
+    ) -> StoryPlanResult:
+        if self._runtime.read_story_plan is None:
+            raise StorageError("story plan reads are not configured")
+        return self._runtime.read_story_plan(run_id=run_id, plan_id=plan_id)
 
     def _resume_with_graph(
         self,
@@ -327,6 +353,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                 _get_state(graph, config),
                 run,
                 history_limit=0,
+                session=session,
             )
 
         if isinstance(request, ApprovalResume):
@@ -346,6 +373,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             _get_state(graph, config),
             run,
             history_limit=0,
+            session=session,
         )
 
     def _registered_run(
@@ -391,16 +419,22 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         binding = session.generation_store.get_binding(run.run_id)
         if binding is not None and binding.generation_mode != run.generation_mode:
             raise StorageError("generation binding does not match the run")
-        if run.generation_mode == "structured":
+        if run.generation_mode in ("structured", "story-plan"):
             if binding is None:
-                raise StorageError("structured generation binding is missing")
-            if binding.generation_mode != "structured":
-                raise StorageError("structured generation binding is invalid")
+                raise StorageError("generation binding is missing")
+            if binding.generation_mode != run.generation_mode:
+                raise StorageError("generation binding is invalid")
+            if run.generation_mode == "story-plan" and binding.story_options() != run.story_options:
+                raise StorageError("story plan options do not match the run")
         return binding
 
     def _has_progress(self, session: WorkflowSessionPort, run_id: UUID) -> bool:
-        return session.effect_store.has_receipts(run_id) or (
-            session.generation_store.has_generation_progress(run_id)
+        return (
+            session.effect_store.has_receipts(run_id)
+            or session.generation_store.has_generation_progress(run_id)
+            or session.story_plan_store.has_plan(run_id)
+            or session.story_plan_store.get_parse(run_id) is not None
+            or session.story_plan_store.get_failure(run_id) is not None
         )
 
     def _graph(
@@ -414,7 +448,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             raise StorageError("workflow checkpoint storage is unavailable")
         producers: dict[Stage, StubProducer] = dict(self._runtime.producers)
         binding = None
-        if run.generation_mode == "structured":
+        if run.generation_mode in ("structured", "story-plan"):
             binding = self._require_generation_binding(session, run)
             factory = self._runtime.producer_factory
             if factory is None:
@@ -426,6 +460,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             effects=session.effect_store,
             producers=producers,
             generation_binding=binding,
+            story_plan=session.story_plan_store,
         )
         return build_chapter_graph(deps, session.checkpointer)
 
@@ -445,6 +480,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         run: StartWorkflow,
         *,
         history_limit: int,
+        session: WorkflowSessionPort | None = None,
     ) -> WorkflowStatus:
         values = dict(getattr(snapshot, "values", {}) or {})
         if not values:
@@ -460,6 +496,8 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             cast(Stage, stage): pointer_from_payload(payload)
             for stage, payload in dict(values.get("artifact_refs", {})).items()
         }
+        if session is not None:
+            self._validate_story_plan_completion(session, run, values, artifact_refs)
         warning_codes = tuple(str(code) for code in values.get("warning_codes", []))
         outcome = str(values.get("outcome", "running"))
         interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
@@ -526,6 +564,38 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             approval=approval,
             history=history,
         )
+
+    def _validate_story_plan_completion(
+        self,
+        session: WorkflowSessionPort,
+        run: StartWorkflow,
+        values: Mapping[str, object],
+        artifact_refs: Mapping[Stage, ArtifactPointer],
+    ) -> None:
+        if run.generation_mode != "story-plan":
+            return
+        if values.get("outcome") != "completed":
+            return
+        reference = session.story_plan_store.get_for_run(run.run_id)
+        if reference is None:
+            raise StorageError("story plan association is missing")
+        pointer = artifact_refs.get("narrative_plan")
+        if pointer is None:
+            raise StorageError("story plan receipt is missing")
+        if pointer.revision_id != run.revision_id:
+            raise StorageError("story plan receipt revision does not match")
+        receipt = session.effect_store.get_by_artifact(
+            run.run_id, pointer.revision_id, pointer.artifact_id
+        )
+        if receipt.stage != "narrative_plan":
+            raise StorageError("story plan receipt stage does not match")
+        marker = receipt.decoded()
+        plan_info = marker.get("plan")
+        if not isinstance(plan_info, Mapping):
+            raise StorageError("story plan receipt marker is invalid")
+        if plan_info.get("plan_id") != reference.plan_id:
+            raise StorageError("story plan receipt does not match its association")
+        session.story_plan_store.get_by_id(reference.plan_id)
 
     def _ready_status(
         self,

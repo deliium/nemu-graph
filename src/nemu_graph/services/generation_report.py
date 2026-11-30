@@ -9,12 +9,14 @@ from nemu_graph.services.workflow_effects import (
     AttemptRecord,
     GenerationBinding,
     GenerationResult,
+    GenerationUnitRecord,
 )
 from nemu_graph.services.workflow_runs import (
     AttemptUsage,
     GenerationMode,
     Stage,
     StageUsage,
+    UnitUsage,
     UsageCompleteness,
     UsageDisposition,
     WorkflowUsage,
@@ -55,6 +57,7 @@ def _stage_row(
     *,
     input_ceiling: int,
     output_ceiling: int,
+    slot: int | None = None,
 ) -> StageUsage:
     if binding is None:
         return StageUsage(
@@ -107,6 +110,7 @@ def _stage_row(
             estimated_cost_usd=(
                 None if item.estimated_cost_usd is None else str(item.estimated_cost_usd)
             ),
+            slot=slot,
         )
         for item in attempts
     )
@@ -168,4 +172,157 @@ def _stage_row(
     )
 
 
-__all__ = ["REPORT_STAGES", "build_usage_report"]
+__all__ = ["REPORT_STAGES", "build_story_plan_usage", "build_usage_report"]
+
+
+def build_story_plan_usage(
+    run_id: UUID,
+    binding: GenerationBinding,
+    units: tuple[GenerationUnitRecord, ...],
+    attempts: tuple[AttemptRecord, ...],
+    results: tuple[GenerationResult, ...],
+    *,
+    input_ceiling: int,
+    output_ceiling: int,
+) -> WorkflowUsage:
+    """Report one story-planning run by unit, with stage rollups."""
+
+    ordered = tuple(sorted(units, key=lambda unit: (REPORT_STAGES.index(unit.graph_stage), unit.slot)))
+    unit_rows: list[UnitUsage] = []
+    for unit in ordered:
+        unit_attempts = tuple(
+            item
+            for item in attempts
+            if item.effect_key == unit.effect_key
+        )
+        unit_results = tuple(
+            item for item in results if item.effect_key == unit.effect_key
+        )
+        unit_rows.append(
+            UnitUsage(
+                stage=unit.graph_stage,
+                slot=unit.slot,
+                kind=unit.kind,
+                usage=_stage_row(
+                    unit.graph_stage,
+                    binding,
+                    unit_attempts,
+                    unit_results,
+                    input_ceiling=input_ceiling,
+                    output_ceiling=output_ceiling,
+                    slot=unit.slot,
+                ),
+            )
+        )
+
+    stages: list[StageUsage] = []
+    for stage in REPORT_STAGES:
+        rows = tuple(row for row in unit_rows if row.stage == stage)
+        if not rows:
+            stages.append(
+                StageUsage(
+                    stage=stage,
+                    disposition="not_started",
+                    cache_hit=False,
+                    cache_lookup_ms=None,
+                )
+            )
+            continue
+        stages.append(_rollup_stage(stage, rows))
+    return WorkflowUsage(
+        run_id=run_id,
+        generation_mode=binding.generation_mode,
+        stages=tuple(stages),
+        units=tuple(unit_rows),
+    )
+
+
+_DISPOSITION_PRIORITY = {
+    "unresolved": 6,
+    "failed": 5,
+    "in_progress": 4,
+    "completed": 3,
+    "cache_hit": 2,
+    "not_started": 1,
+}
+
+
+def _rollup_stage(stage: Stage, rows: tuple[UnitUsage, ...]) -> StageUsage:
+    disposition: UsageDisposition = "not_started"
+    for row in rows:
+        candidate = row.usage.disposition
+        if candidate in _DISPOSITION_PRIORITY and _DISPOSITION_PRIORITY[candidate] > (
+            _DISPOSITION_PRIORITY[disposition]
+        ):
+            disposition = candidate
+    cache_hit = any(row.usage.cache_hit for row in rows)
+    observed = [row.usage for row in rows if row.usage.disposition != "not_started"]
+    latencies = [row.cache_lookup_ms for row in observed]
+    cache_lookup_ms = (
+        sum(latency for latency in latencies if latency is not None)
+        if latencies and all(latency is not None for latency in latencies)
+        else None
+    )
+    elapsed_values = [row.elapsed_ms for row in observed]
+    elapsed_ms = (
+        sum(value for value in elapsed_values if value is not None)
+        if elapsed_values and all(value is not None for value in elapsed_values)
+        else None
+    )
+    input_tokens = _complete_sum(observed, "input_tokens")
+    output_tokens = _complete_sum(observed, "output_tokens")
+    total_tokens = _complete_sum(observed, "total_tokens")
+    costs = [row.estimated_cost_usd for row in observed]
+    cost: str | None = None
+    if costs and all(value is not None for value in costs):
+        try:
+            cost = str(sum((Decimal(str(value)) for value in costs), Decimal("0")))
+        except InvalidOperation:
+            cost = None
+    complete = None not in (input_tokens, output_tokens, total_tokens, cost)
+    completeness: UsageCompleteness = "complete" if complete else "partial"
+    attempts = tuple(
+        attempt
+        for row in rows
+        for attempt in row.usage.attempts
+    )
+    return StageUsage(
+        stage=stage,
+        disposition=disposition,
+        cache_hit=cache_hit,
+        cache_lookup_ms=cache_lookup_ms,
+        attempts=attempts,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        estimated_cost_usd=cost,
+        completeness=completeness,
+        attempts_count=sum(row.attempts_count for row in observed),
+        elapsed_ms=elapsed_ms,
+        known_input_tokens=_known_sum(observed, "known_input_tokens"),
+        known_output_tokens=_known_sum(observed, "known_output_tokens"),
+        known_total_tokens=_known_sum(observed, "known_total_tokens"),
+        known_estimated_cost_usd=_known_cost(observed),
+    )
+
+
+def _complete_sum(rows: list[StageUsage], field_name: str) -> int | None:
+    values = [getattr(row, field_name) for row in rows]
+    if not values or any(value is None for value in values):
+        return None
+    return sum(int(value) for value in values)
+
+
+def _known_sum(rows: list[StageUsage], field_name: str) -> int | None:
+    values = [getattr(row, field_name) for row in rows if getattr(row, field_name) is not None]
+    return sum(int(value) for value in values) if values else None
+
+
+def _known_cost(rows: list[StageUsage]) -> str | None:
+    values = [row.known_estimated_cost_usd for row in rows if row.known_estimated_cost_usd]
+    if not values:
+        return None
+    try:
+        return str(sum((Decimal(str(value)) for value in values), Decimal("0")))
+    except InvalidOperation:
+        return None

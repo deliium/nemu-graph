@@ -139,6 +139,15 @@ class StructuredOutputExhaustedError(NemuError):
 
     code = "structured_output_exhausted"
 
+    def __init__(
+        self,
+        message: str = "structured output attempts are exhausted",
+        *,
+        findings: tuple[dict[str, object], ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.findings = findings
+
 
 class GenerationInputError(NemuError):
     """The selected stage input does not fit the configured admission budget."""
@@ -150,3 +159,24 @@ class GenerationConfigError(NemuError):
     """Structured generation is selected but its configuration is unusable."""
 
     code = "generation_not_configured"
+
+
+class StoryPlanNotReadyError(NemuError):
+    """A known story-planning run has not published an artifact yet."""
+
+    code = "story_plan_not_ready"
+
+    def __init__(self) -> None:
+        super().__init__("story plan is not ready")
+
+
+class StoryPlanFailedError(NemuError):
+    """A story-planning run failed with one recorded safe error code."""
+
+    code = "story_plan_failed"
+
+    def __init__(self, error_code: str, findings: tuple[dict[str, object], ...]) -> None:
+        super().__init__("story plan run failed")
+        self.failure_code = error_code
+        self.findings = findings
+        self.code = error_code

@@ -1,6 +1,6 @@
-[← Architecture](architecture.md) · [Back to README](../README.md)
+[← Architecture](architecture.md) · [Back to README](../README.md) · [Project Format →](project-format.md)
 
-# Durable Chapter Workflow Runtime (v1-03)
+# Durable Chapter Workflow Runtime
 
 ## Status
 
@@ -311,14 +311,16 @@ and schema digests, and effective non-secret policy, including a hashed endpoint
 identity. Run IDs, receipt identities, prices, and observation data never affect
 reuse.
 
-`.nemu/workflow-effects.sqlite3` stores `user_version = 4` with generation
+`.nemu/workflow-effects.sqlite3` stores `user_version = 5` with generation
 bindings, pre-dispatch stage deadlines, ordered attempts, immutable cache rows,
-run-stage result associations, and persisted stage lookup/elapsed metrics.
-`status` and `usage` never migrate or repair it. Databases with `user_version =
-1`, `2`, or `3` remain readable; the first write-capable start/resume migrates
-them under the project gate. A fresh offline registration also writes an
-`offline` binding so diagnostics can distinguish it from a historical run whose
-binding is absent; offline effect keys stay byte-identical to `v1-03`.
+run-stage result associations, persisted stage lookup/elapsed metrics, and the
+story-planning unit, parse, artifact, run-link, and failure tables described
+below. `status` and `usage` never migrate or repair it. Databases with
+`user_version = 1`, `2`, `3`, or `4` remain readable; the first write-capable
+start/resume migrates them under the project gate. A fresh offline registration
+also writes an `offline` binding so diagnostics can distinguish it from a
+historical run whose binding is absent; offline effect keys stay byte-identical
+to `v1-03`.
 
 Reservation limits are rechecked inside the same `BEGIN IMMEDIATE` transaction
 that inserts an attempt intent, so concurrent writers cannot overbook the
@@ -393,6 +395,145 @@ transport I/O, returns `130`, and leaves the durable outcome for
 `2`. In-stage provider failures become a durable `failed` status with
 `error_code` and exit `0`; configuration, storage, or dispatch-setup failures
 outside the graph exit `1` with a fixed code and a sanitized follow-up line.
+
+## Story planning (v1-05)
+
+`--generation story-plan` is a planning-only recipe over one owned Markdown
+chapter. It reuses the `load → script_parse → narrative_plan` stages, then ends
+the graph: `narrative_plan` success sets the run `completed`, downstream stages
+are `skipped`, and no concept, layout, render, composition, or export work runs.
+The run never advances the creative revision head and never writes under
+`renders/`, `pages/`, `visual-bible/concepts/`, or artist-owned files.
+
+```sh
+nemu workflow start --project-root ./project --run-id <uuid> \
+  --project-id <uuid> --chapter-id <uuid> --revision-id <uuid> \
+  --generation story-plan --script-path scripts/chapter.md \
+  [--scene-boundaries hybrid|explicit] [--scene-boundary-line N ...] \
+  [--max-pages N]
+nemu workflow resume --project-root ./project --run-id <uuid> \
+  --continue [--script-path scripts/chapter.md]
+nemu workflow story-plan --project-root ./project (--run-id <uuid> | --plan-id <sha256>)
+```
+
+Options are pinned at registration (`StoryPlanOptions` v1): `boundary_mode`
+(`hybrid` default), ordered one-based `boundary_lines`, and a strict
+`max_pages` in `1..100` (default 12). Duplicate starts reuse the existing
+checkpoint; changed source or options require a new run. `resume --continue`
+needs the pinned bytes only while planning is unfinished; reading a committed
+artifact needs neither source nor provider.
+
+### Markdown grammar
+
+The scanner owns event identity and authoritative dialogue.
+
+- Input is strict UTF-8 with LF or CRLF; a BOM, NUL, bare CR, or empty input is
+  rejected. Byte offsets refer to the original bytes and are half-open; line
+  ranges are inclusive and one-based.
+- Column-one `# ` on the first nonblank line is an optional title. Column-one
+  `## Scene: <title>` is a reserved hard-scene heading and needs a body event
+  before the next heading or end of file.
+- Column-one `**<speaker>:** <payload>` and `> <speaker>: <payload>` are explicit
+  dialogue. The speaker starts with a Unicode letter and contains letters,
+  marks, numbers, spaces, apostrophes, periods, or hyphens (1–80 characters).
+  Exactly one ASCII space follows the marker; every later payload byte is kept
+  verbatim, including inline Markdown.
+- Fenced blocks (0–3 leading spaces, at least three identical backticks or
+  tildes) are one opaque event including both fence lines; an unclosed or
+  mismatched fence fails. Everything else outside those forms — ordinary
+  blockquotes, bold prose, lists, plain lines — is an opaque event. Markdown is
+  never parsed inside dialogue or fences.
+- A recipe admits at most 256 events and 64 scenes; larger inputs fail with
+  `source_limit` before dispatch and are never truncated.
+
+`hybrid` treats headings and explicit `--scene-boundary-line` overrides as hard
+cuts. Only the unmarked prefix before the first hard cut (or the whole chapter
+when there is none) with more than one event may be segmented by the model; a
+single event is deterministic. `explicit` keeps that prefix as one deterministic
+scene. An override must be the first line of a non-structural event, unique and
+increasing; it cannot be the first event of a headed scene or an interior fence
+line, and it starts a new scene without inheriting a heading label. A
+first-event override is valid for an unheaded chapter and suppresses
+segmentation.
+
+### Scene decisions and allocation
+
+The `segment_unheaded_v1` unit returns ordered, contiguous local ranges that
+cover every event exactly once or an `ambiguous` list. The `plan_scene_v1` unit
+returns ordered beat event ranges, emphasis, pacing weight `1..3`, an optional
+break-after, an optional reveal-at-beat-start, opaque-event speech guesses, and
+source-backed mention claims. Replies can never contain rewritten dialogue: a
+replacement field is reported as `dialogue_rewrite`.
+
+Validation rebases local ids only after the reply is proven to cover every event
+in original order. Missing explicit dialogue is `dropped_dialogue`; overlaps,
+reordering, and gaps are reported separately. A character/location/prop/style
+claim is accepted only when its label appears literally in each cited event or
+matches a supplied pinned catalog fact id and version; otherwise the claim is
+omitted and an `unsupported_assumption` advisory is anchored to its events.
+Model-classified speech without explicit syntax is `ambiguous_dialogue`. Literal
+explicit speaker mentions and heading labels remain requirements even when the
+model returns no claim.
+
+Pages are deterministic. With `W` the ordered beat weights, `K = min(max_pages,
+beats, max(1, ceil(sum(W)/3)))`; a bounded dynamic program partitions the beats
+into exactly `K` nonempty contiguous slices, minimizing
+`sum((K * page_weight - total_weight)^2)`. Ties prefer more fulfilled
+break/reveal requests, then the lexicographically earliest break vector. A reveal
+is recorded only at the start of a non-first page; an unplaced reveal is an
+advisory `reveal_not_placed`. Pages contain beat references only — never panel
+geometry, camera framing, or final layout.
+
+### Artifact and visual handoff
+
+The published `StoryPlan` v1 is canonical UTF-8 JSON keyed by its SHA-256. It is
+independent of the storyboard, project revision, creative `user_version`, and
+panel generation. It carries project/chapter/base-revision IDs, source digest and
+length, the structural/anchor ledger, effective options, scenes, beats, pages,
+verbatim explicit dialogue with payload spans and digests, advisory/blocking
+findings, and `VisualRequirement(kind, label, source_event_ids, origin,
+catalog_ref?)` for `character`, `location`, `prop`, and `style`.
+
+Encoding and decoding require a gap-free byte partition, event IDs `1..N`, scene
+and beat ranges that flatten to `1..N` in order, page beat references that
+flatten to the ordered beats, consecutive page numbers within the cap, exactly
+one dialogue record per explicit dialogue event with an exact payload digest and
+subspan, and reveal/requirement evidence inside the cited beats/events.
+Publication re-verifies the whole-source digest, anchor digests, and dialogue
+slices against the pinned bytes; a plan with a blocking finding cannot be
+published. Identical provenance and bytes deduplicate across runs.
+
+`workflow story-plan` prints `{"plan_id": ..., "story_plan": ...}` and exits `0`.
+Failures print exactly one JSON object to stderr with `error_code`, `findings`
+(each `code`, `severity`, `event_ids`, `spans`, fixed `remediation`), and
+`findings_truncated`; no stdout is written and no source line or provider string
+is exposed. `not_found` and `story_plan_not_ready` exit `2` (the conflict class);
+a recorded terminal planning code such as `ambiguous_segmentation` or
+`dropped_dialogue` exits `1`; corrupt storage reports `storage_error`.
+
+### Unit cache and restart
+
+Story-planning units use a separate run-specific effect key and a separate
+cross-run cache key. The effect key binds the run, graph stage, unit kind,
+ordinal, pinned project/chapter/revision, source digest, binding fingerprint,
+and ordered input/spec digests. The cache key omits run/revision IDs, whole-source
+digests, unit positions, and page cap; it binds only the exact local input bytes,
+projected facts, rendered prompt, template/schema, and non-secret policy. An
+edited scene therefore misses only its own unit, while an unchanged scene or a
+page-cap change is a verified hit. A registered `(run, stage, slot)` must match
+its effect and cache keys on replay; a conflict, corrupt cache body, or wrong
+association is a storage error, never a repairable reply or a miss.
+
+Unit registration, attempts, parse metadata, the artifact, its run link, and
+terminal failures live in the v5 effect database. Parse metadata stores only
+source digests, anchors, and canonical ranges — never raw chapter text. A
+terminal failure record stores the failed stage, safe code, and at most 32
+anchored findings; a run with a committed plan cannot also gain one. Restart
+reuses committed units without redispatch. If the artifact commits but its
+receipt write is lost, the run surfaces as interrupted/recoverable, and
+`resume --continue` reconstructs the receipt from the plan association before
+opening the source or a provider. Completed reads and duplicate starts need
+neither the source nor credentials.
 
 ## Version matrix
 

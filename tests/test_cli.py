@@ -685,3 +685,57 @@ def test_structured_cli_route_is_inspectable_without_a_provider(
     assert all(row["elapsed_ms"] is not None for row in payload["stages"])
     assert "sk-" not in usage.stdout
     assert "sk-" not in usage.stderr
+
+
+def test_story_plan_options_require_story_plan_generation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(
+        [
+            "workflow",
+            "start",
+            "--project-root",
+            str(tmp_path),
+            "--run-id",
+            "d0000000-0000-4000-8000-000000000001",
+            "--project-id",
+            "d0000000-0000-4000-8000-000000000002",
+            "--chapter-id",
+            "d0000000-0000-4000-8000-000000000003",
+            "--revision-id",
+            "d0000000-0000-4000-8000-000000000004",
+            "--max-pages",
+            "3",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "invalid_data" in captured.err
+    assert not (tmp_path / ".nemu").exists()
+
+
+def test_story_plan_command_requires_exactly_one_selector(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as caught:
+        main(["workflow", "story-plan", "--project-root", str(tmp_path)])
+    assert caught.value.code == 2
+
+
+def test_story_plan_read_reports_missing_storage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = main(
+        [
+            "workflow",
+            "story-plan",
+            "--project-root",
+            str(tmp_path),
+            "--run-id",
+            "d0000000-0000-4000-8000-000000000001",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert captured.out == ""
+    diagnostic = json.loads(captured.err.strip().splitlines()[-1])
+    assert diagnostic["error_code"] == "not_found"
+    assert diagnostic["findings"] == []
