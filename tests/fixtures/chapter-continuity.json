@@ -1,0 +1,336 @@
+{
+  "schema_version": 1,
+  "story_plan_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "characters": [
+    {
+      "id": "c0000000-0000-4000-8000-000000000001",
+      "name": "Aoi",
+      "catalog_ref": {
+        "id": "80000000-0000-4000-8000-000000000001",
+        "version": 1
+      },
+      "traits": [
+        {
+          "key": "hair",
+          "value": "black bob"
+        }
+      ]
+    },
+    {
+      "id": "c0000000-0000-4000-8000-000000000002",
+      "name": "Ren",
+      "traits": [
+        {
+          "key": "hair",
+          "value": "short"
+        }
+      ]
+    }
+  ],
+  "costumes": [
+    {
+      "id": "d0000000-0000-4000-8000-000000000001",
+      "character_id": "c0000000-0000-4000-8000-000000000001",
+      "label": "School uniform",
+      "catalog_ref": {
+        "id": "80000000-0000-4000-8000-000000000002",
+        "version": 1
+      }
+    },
+    {
+      "id": "d0000000-0000-4000-8000-000000000002",
+      "character_id": "c0000000-0000-4000-8000-000000000001",
+      "label": "Raincoat"
+    }
+  ],
+  "locations": [
+    {
+      "id": "e0000000-0000-4000-8000-000000000001",
+      "name": "Bus stop",
+      "catalog_ref": {
+        "id": "80000000-0000-4000-8000-000000000003",
+        "version": 1
+      }
+    },
+    {
+      "id": "e0000000-0000-4000-8000-000000000002",
+      "name": "Evening street"
+    }
+  ],
+  "props": [
+    {
+      "id": "f0000000-0000-4000-8000-000000000001",
+      "name": "Umbrella"
+    },
+    {
+      "id": "f0000000-0000-4000-8000-000000000002",
+      "name": "Letter"
+    }
+  ],
+  "facts": [
+    {
+      "kind": "observation",
+      "event_id": 1,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "slot": {
+        "kind": "scene_location",
+        "location_id": "e0000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 1,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "slot": {
+        "kind": "presence",
+        "character_id": "c0000000-0000-4000-8000-000000000001",
+        "presence": "present"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 1,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 3,
+      "slot": {
+        "kind": "presence",
+        "character_id": "c0000000-0000-4000-8000-000000000002",
+        "presence": "present"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 1,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 4,
+      "slot": {
+        "kind": "costume",
+        "character_id": "c0000000-0000-4000-8000-000000000001",
+        "costume_id": "d0000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 1,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 5,
+      "slot": {
+        "kind": "prop_custody",
+        "prop_id": "f0000000-0000-4000-8000-000000000001",
+        "availability": "held",
+        "holder_id": "c0000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 1,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 6,
+      "slot": {
+        "kind": "relative_position",
+        "subject_id": "c0000000-0000-4000-8000-000000000001",
+        "reference_id": "c0000000-0000-4000-8000-000000000002",
+        "relation": "left_of"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 2,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "slot": {
+        "kind": "environment",
+        "location_id": "e0000000-0000-4000-8000-000000000001",
+        "env_key": "weather",
+        "env_value": "rain"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 2,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "slot": {
+        "kind": "facing",
+        "character_id": "c0000000-0000-4000-8000-000000000001",
+        "facing": "toward",
+        "target_id": "c0000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "kind": "transition",
+      "event_id": 3,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "provenance": "source",
+      "transition": {
+        "operation": "set",
+        "slot": {
+          "kind": "costume",
+          "character_id": "c0000000-0000-4000-8000-000000000001",
+          "costume_id": "d0000000-0000-4000-8000-000000000002"
+        },
+        "expected_previous": {
+          "kind": "costume",
+          "character_id": "c0000000-0000-4000-8000-000000000001",
+          "costume_id": "d0000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    {
+      "kind": "transition",
+      "event_id": 3,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "provenance": "source",
+      "transition": {
+        "operation": "set",
+        "slot": {
+          "kind": "prop_custody",
+          "prop_id": "f0000000-0000-4000-8000-000000000001",
+          "availability": "held",
+          "holder_id": "c0000000-0000-4000-8000-000000000002"
+        },
+        "expected_previous": {
+          "kind": "prop_custody",
+          "prop_id": "f0000000-0000-4000-8000-000000000001",
+          "availability": "held",
+          "holder_id": "c0000000-0000-4000-8000-000000000001"
+        }
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 4,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "slot": {
+        "kind": "scene_location",
+        "location_id": "e0000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 4,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "slot": {
+        "kind": "presence",
+        "character_id": "c0000000-0000-4000-8000-000000000001",
+        "presence": "present"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 5,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "slot": {
+        "kind": "costume",
+        "character_id": "c0000000-0000-4000-8000-000000000001",
+        "costume_id": "d0000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 5,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "slot": {
+        "kind": "prop_custody",
+        "prop_id": "f0000000-0000-4000-8000-000000000001",
+        "availability": "held",
+        "holder_id": "c0000000-0000-4000-8000-000000000001"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 5,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 3,
+      "slot": {
+        "kind": "environment",
+        "location_id": "e0000000-0000-4000-8000-000000000001",
+        "env_key": "weather",
+        "env_value": "clear"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 6,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "slot": {
+        "kind": "scene_location",
+        "location_id": "e0000000-0000-4000-8000-000000000002"
+      }
+    },
+    {
+      "kind": "observation",
+      "event_id": 6,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "slot": {
+        "kind": "environment",
+        "location_id": "e0000000-0000-4000-8000-000000000002",
+        "env_key": "streetlights",
+        "env_value": "on"
+      }
+    },
+    {
+      "kind": "transition",
+      "event_id": 7,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 1,
+      "provenance": "decision",
+      "decision_id": "a1000000-0000-4000-8000-000000000001",
+      "transition": {
+        "operation": "set",
+        "slot": {
+          "kind": "costume",
+          "character_id": "c0000000-0000-4000-8000-000000000001",
+          "costume_id": "d0000000-0000-4000-8000-000000000002"
+        },
+        "expected_previous": {
+          "kind": "costume",
+          "character_id": "c0000000-0000-4000-8000-000000000001",
+          "costume_id": "d0000000-0000-4000-8000-000000000002"
+        }
+      }
+    },
+    {
+      "kind": "transition",
+      "event_id": 7,
+      "event_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "ordinal": 2,
+      "provenance": "source",
+      "transition": {
+        "operation": "set",
+        "slot": {
+          "kind": "prop_custody",
+          "prop_id": "f0000000-0000-4000-8000-000000000001",
+          "availability": "held",
+          "holder_id": "c0000000-0000-4000-8000-000000000002"
+        },
+        "expected_previous": {
+          "kind": "prop_custody",
+          "prop_id": "f0000000-0000-4000-8000-000000000001",
+          "availability": "held",
+          "holder_id": "c0000000-0000-4000-8000-000000000002"
+        }
+      }
+    }
+  ],
+  "panel_bindings": [
+    {
+      "panel_id": "50000000-0000-4000-8000-000000000002",
+      "event_id": 2
+    },
+    {
+      "panel_id": "50000000-0000-4000-8000-000000000001",
+      "event_id": 4
+    }
+  ]
+}

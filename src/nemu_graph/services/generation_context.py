@@ -8,15 +8,24 @@ review notes never cross the gateway boundary.
 from __future__ import annotations
 
 import copy
+import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
+from nemu_graph.domain.continuity import (
+    MAX_CONTINUITY_PINS,
+    ContinuityArtifactV1,
+    ContinuityAssetPinV1,
+    ContinuitySnapshotV1,
+    continuity_artifact_digest,
+    encode_continuity_artifact,
+)
 from nemu_graph.domain.project import Chapter
 from nemu_graph.domain.revision_bundle import ProjectRevision, Revision
 from nemu_graph.domain.visual_bible import Character, Location
-from nemu_graph.errors import GenerationInputError
+from nemu_graph.errors import GenerationInputError, StorageError
 from nemu_graph.generation.stage_outputs import NarrativePlanV1, ParsedScriptV1
 from nemu_graph.generation.stages import (
     CONTINUITY_SPEC,
@@ -31,6 +40,7 @@ from nemu_graph.services.ports import ScriptSource
 
 MAX_CATALOG_FACTS = 24
 MAX_CONSTRAINTS = 16
+MAX_PANEL_CONTEXT_BYTES = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,10 +441,240 @@ def stage_spec_for_input(stage: str) -> StageSpec:
     raise ValueError("stage is not a structured generation stage")
 
 
+# ---------------------------------------------------------------------------
+# Panel-direction projection of a published continuity artifact
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class PanelContinuityContext:
+    """Bounded panel-direction text with separate, opt-in reference pins."""
+
+    artifact_digest: str
+    panel_id: UUID
+    text: str
+    references: tuple[ContinuityAssetPinV1, ...] = ()
+    text_records_omitted: int = 0
+    pins_omitted: int = 0
+
+    def render_pins(self, *, include_references: bool = False) -> tuple[ContinuityAssetPinV1, ...]:
+        """Expose pins only when the caller explicitly opts in."""
+
+        if not include_references:
+            return ()
+        return self.references
+
+
+def _panel_snapshot(artifact: ContinuityArtifactV1, panel_id: UUID) -> ContinuitySnapshotV1 | None:
+    for snapshot in artifact.snapshots:
+        if snapshot.phase == "panel" and snapshot.panel_id == panel_id:
+            return snapshot
+    return None
+
+
+def _context_records(snapshot: ContinuitySnapshotV1) -> list[dict[str, object]]:
+    confirmed = {item.slot.identity(): item for item in snapshot.state.confirmed}
+    present = {
+        item.slot.character_id
+        for item in snapshot.state.confirmed
+        if item.slot.kind == "presence" and item.slot.presence == "present"
+    }
+    records: list[dict[str, object]] = []
+
+    if snapshot.location_id is not None:
+        records.append(
+            {
+                "record": "location",
+                "id": str(snapshot.location_id),
+                "name": snapshot.location_name,
+            }
+        )
+
+    for subject in snapshot.scope_subjects:
+        if subject.kind != "character" or subject.id not in present:
+            continue
+        record: dict[str, object] = {
+            "record": "character",
+            "id": str(subject.id),
+            "name": subject.name,
+        }
+        if subject.traits:
+            record["traits"] = {trait.key: trait.value for trait in subject.traits}
+        if subject.costume_id is not None:
+            record["costume"] = {
+                "id": str(subject.costume_id),
+                "label": subject.costume_label,
+            }
+        records.append(record)
+
+    for subject in snapshot.scope_subjects:
+        if subject.kind != "prop":
+            continue
+        entry = confirmed.get(("prop_custody", str(subject.id)))
+        if entry is None:
+            continue
+        slot = entry.slot
+        if slot.availability == "held" and slot.holder_id in present:
+            custody: dict[str, object] = {"held_by": str(slot.holder_id)}
+        elif slot.availability == "at_location" and slot.location_id == snapshot.location_id:
+            custody = {"at_location": str(slot.location_id)}
+        else:
+            continue
+        records.append(
+            {
+                "record": "prop",
+                "id": str(subject.id),
+                "name": subject.name,
+                "custody": custody,
+            }
+        )
+
+    environment = [
+        item
+        for item in snapshot.state.confirmed
+        if item.slot.kind == "environment" and item.slot.location_id == snapshot.location_id
+    ]
+    for item in sorted(environment, key=lambda value: str(value.slot.env_key)):
+        records.append(
+            {
+                "record": "environment",
+                "key": item.slot.env_key,
+                "value": item.slot.env_value,
+            }
+        )
+
+    spatial: list[tuple[tuple[str, ...], dict[str, object]]] = []
+    for item in snapshot.state.confirmed:
+        slot = item.slot
+        if slot.kind == "relative_position":
+            spatial.append(
+                (
+                    ("relative_position", str(slot.subject_id), str(slot.reference_id)),
+                    {
+                        "record": "position",
+                        "subject": str(slot.subject_id),
+                        "relation": slot.relation,
+                        "reference": str(slot.reference_id),
+                    },
+                )
+            )
+        elif slot.kind == "facing" and slot.character_id in present:
+            spatial.append(
+                (
+                    ("facing", str(slot.character_id)),
+                    {
+                        "record": "facing",
+                        "character": str(slot.character_id),
+                        "value": slot.facing,
+                        "target": None if slot.target_id is None else str(slot.target_id),
+                    },
+                )
+            )
+    for _, payload in sorted(spatial, key=lambda entry: entry[0]):
+        records.append(payload)
+
+    unresolved: list[tuple[tuple[str, ...], dict[str, object]]] = []
+    for slot, reason in (
+        *((slot, "disputed") for slot in snapshot.state.disputed),
+        *((slot, "missing") for slot in snapshot.state.missing),
+    ):
+        unresolved_subject = _slot_subject(slot)
+        unresolved.append(
+            (
+                slot.sort_key(),
+                {
+                    "record": "unresolved",
+                    "slot": slot.kind,
+                    "subject": (None if unresolved_subject is None else str(unresolved_subject)),
+                    "reason": reason,
+                },
+            )
+        )
+    for _, payload in sorted(unresolved, key=lambda entry: entry[0]):
+        records.append(payload)
+    return records
+
+
+def _slot_subject(slot: object) -> UUID | None:
+    return (
+        getattr(slot, "character_id", None)
+        or getattr(slot, "prop_id", None)
+        or getattr(slot, "location_id", None)
+        or getattr(slot, "subject_id", None)
+    )
+
+
+def _encode_context(
+    digest: str,
+    panel_id: UUID,
+    records: list[dict[str, object]],
+    *,
+    omitted_records: int,
+    omitted_pins: int,
+) -> str:
+    payload = {
+        "artifact": digest,
+        "panel_id": str(panel_id),
+        "records": records,
+        "omitted": {"records": omitted_records, "pins": omitted_pins},
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def build_panel_continuity_context(
+    artifact: ContinuityArtifactV1,
+    panel_id: UUID,
+) -> PanelContinuityContext | None:
+    """Project one bound panel into bounded, deterministic panel direction."""
+
+    snapshot = _panel_snapshot(artifact, panel_id)
+    if snapshot is None:
+        return None
+    digest = continuity_artifact_digest(encode_continuity_artifact(artifact))
+    records = _context_records(snapshot)
+    kept: list[dict[str, object]] = []
+    omitted = 0
+    for index, record in enumerate(records):
+        candidate = [*kept, record]
+        text = _encode_context(
+            digest,
+            panel_id,
+            candidate,
+            omitted_records=len(records) - index - 1,
+            omitted_pins=0,
+        )
+        if len(text.encode("utf-8")) > MAX_PANEL_CONTEXT_BYTES:
+            omitted = len(records) - index
+            break
+        kept.append(record)
+    pins = tuple(snapshot.asset_pins[:MAX_CONTINUITY_PINS])
+    pins_omitted = max(0, len(snapshot.asset_pins) - len(pins))
+    text = _encode_context(
+        digest,
+        panel_id,
+        kept,
+        omitted_records=omitted,
+        omitted_pins=pins_omitted,
+    )
+    if len(text.encode("utf-8")) > MAX_PANEL_CONTEXT_BYTES:
+        raise StorageError("continuity panel context exceeds its budget")
+    return PanelContinuityContext(
+        artifact_digest=digest,
+        panel_id=panel_id,
+        text=text,
+        references=pins,
+        text_records_omitted=omitted,
+        pins_omitted=pins_omitted,
+    )
+
+
 __all__ = [
     "CatalogSelection",
+    "MAX_PANEL_CONTEXT_BYTES",
+    "PanelContinuityContext",
     "build_continuity_input",
     "build_narrative_plan_input",
+    "build_panel_continuity_context",
     "build_script_parse_input",
     "select_catalog",
     "stage_spec_for_input",

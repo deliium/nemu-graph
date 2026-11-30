@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal
 
+from nemu_graph.domain.continuity import ContinuityAssetPinV1
+
 StructuredMode = Literal["json_object"]
 ChatRole = Literal["system", "user", "assistant"]
 FinishReason = Literal["stop", "length", "content_filter", "tool_calls", "unknown"]
@@ -123,12 +125,17 @@ class RenderRequest:
     width: int
     height: int
     seed: int
+    continuity_references: tuple[ContinuityAssetPinV1, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError("prompt must be nonblank")
         if self.width <= 0 or self.height <= 0:
             raise ValueError("dimensions must be positive")
+        if not isinstance(self.continuity_references, tuple) or not all(
+            isinstance(item, ContinuityAssetPinV1) for item in self.continuity_references
+        ):
+            raise ValueError("continuity references are invalid")
 
 
 @dataclass(frozen=True, slots=True)

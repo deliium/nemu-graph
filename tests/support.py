@@ -1145,3 +1145,65 @@ def restart_story_plan_kill_after_publish(
         story_options=StoryPlanOptions(max_pages=4),
     )
     service.start(request, script_path="scripts/chapter.md")
+
+
+CONTINUITY_TEMPLATE = FIXTURES_V2.parent / "chapter-continuity.json"
+
+
+def publish_story_plan_fixture(tmp_path: Path, fixture: str = "chapter-story-plan.md"):
+    """Publish the checked-in chapter plan through the real story-plan route."""
+
+    from nemu_graph.domain.story_plan import StoryPlanOptions
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.services.workflow_runs import StartWorkflow
+    from nemu_graph.transport.workflow_runtime import (
+        open_workflow_service,
+        read_story_plan,
+    )
+
+    workspace, revision_id = publish_example_project(tmp_path)
+    scripts = workspace.root / "scripts"
+    scripts.mkdir(exist_ok=True)
+    shutil.copyfile(FIXTURES_V2.parent / fixture, scripts / "chapter.md")
+    provider = FixtureLLMProvider(factory=story_plan_reply_factory)
+    service = open_workflow_service(
+        workspace.root,
+        provider_factory=lambda: provider,
+        provider_backend="fixture",
+    )
+    request = StartWorkflow(
+        run_id=UUID("12345678-1234-4234-8234-123456789012"),
+        project_id=PROJECT_ID,
+        chapter_id=CHAPTER_ID,
+        revision_id=revision_id,
+        generation_mode="story-plan",
+        story_options=StoryPlanOptions(max_pages=4),
+    )
+    status = service.start(request, script_path="scripts/chapter.md")
+    assert status.status == "completed"
+    return (
+        workspace,
+        revision_id,
+        read_story_plan(workspace.root, run_id=request.run_id),
+        request.run_id,
+    )
+
+
+def continuity_template() -> dict[str, object]:
+    import copy
+    import json as _json
+
+    return copy.deepcopy(_json.loads(CONTINUITY_TEMPLATE.read_text(encoding="utf-8")))
+
+
+def materialize_continuity_document(template, plan, plan_id: str):
+    """Fill exact event digests into the authored fixture template."""
+
+    import copy
+
+    document = copy.deepcopy(template)
+    document["story_plan_id"] = plan_id
+    for fact in document["facts"]:
+        event_id = int(fact["event_id"])
+        fact["event_sha256"] = plan.events[event_id - 1].sha256
+    return document

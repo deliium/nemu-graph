@@ -170,6 +170,24 @@ class StoryPlanNotReadyError(NemuError):
         super().__init__("story plan is not ready")
 
 
+class ContinuityNotReadyError(NemuError):
+    """A known visual-continuity run has not published an artifact yet."""
+
+    code = "continuity_not_ready"
+
+    def __init__(self) -> None:
+        super().__init__("continuity artifact is not ready")
+
+
+class ContinuityOutputLimitError(NemuError):
+    """The canonical continuity artifact exceeds the publication ceiling."""
+
+    code = "continuity_output_limit"
+
+    def __init__(self) -> None:
+        super().__init__("continuity artifact exceeds the output limit")
+
+
 class StoryPlanFailedError(NemuError):
     """A story-planning run failed with one recorded safe error code."""
 
