@@ -40,6 +40,7 @@ from nemu_graph.domain.story_plan import (
 )
 from nemu_graph.errors import (
     InvalidDataError,
+    NemuError,
     NotFoundError,
     ProviderRateLimitedError,
     StorageError,
@@ -1925,6 +1926,12 @@ class _ContinuityStore:
             artifact = decode_continuity_artifact(payload)
         except ValueError:
             raise StorageError("continuity artifact is corrupt") from None
+        try:
+            canonical = encode_continuity_artifact(artifact)
+        except (NemuError, ValueError):
+            raise StorageError("continuity artifact is corrupt") from None
+        if canonical != payload:
+            raise StorageError("continuity artifact is not canonical")
         request = self.get_run_request(run_id)
         try:
             self._verify_scope(request, artifact, str(link["effect_key"]))

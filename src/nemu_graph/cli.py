@@ -466,6 +466,9 @@ def _workflow(args: argparse.Namespace) -> int:
                     args.project_root,
                     story_plan_run_id=_uuid(story_plan_run),
                     continuity_input_path=continuity_input,
+                    project_id=_uuid(args.project_id),
+                    chapter_id=_uuid(args.chapter_id),
+                    revision_id=_uuid(args.revision_id),
                 )
             start_request = StartWorkflow(
                 run_id=_uuid(args.run_id),

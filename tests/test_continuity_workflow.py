@@ -571,3 +571,91 @@ def test_usage_reports_no_provider_activity(tmp_path: Path) -> None:
     assert usage["stages"][0]["disposition"] == "not_started"
     assert usage["stages"][0]["attempts"] == []
     assert "units" not in usage
+
+
+def test_non_canonical_artifact_bytes_are_rejected(tmp_path: Path) -> None:
+    import hashlib
+
+    ctx, inputs = prepare(tmp_path)
+    workspace = ctx[0]
+    service = _service(workspace.root)
+    request = request_for(ctx, inputs)
+    assert (
+        service.start(request, continuity_input_path="scripts/chapter-continuity.json").status
+        == "completed"
+    )
+    artifact = read_continuity(workspace.root, run_id=request.run_id).artifact
+    pretty = (
+        json.dumps(artifact.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+    effects = workspace.root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects)
+    try:
+        old = connection.execute(
+            "SELECT continuity_id FROM workflow_continuity_artifact"
+        ).fetchone()[0]
+        new_id = hashlib.sha256(pretty).hexdigest()
+        connection.execute(
+            "INSERT INTO workflow_continuity_artifact (continuity_id, schema_version, payload) "
+            "VALUES (?, 1, ?)",
+            (new_id, pretty),
+        )
+        connection.execute(
+            "UPDATE workflow_continuity_publication SET continuity_id = ?",
+            (new_id,),
+        )
+        connection.execute(
+            "DELETE FROM workflow_continuity_artifact WHERE continuity_id = ?", (old,)
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    with pytest.raises(StorageError):
+        read_continuity(workspace.root, run_id=request.run_id)
+
+
+def test_evidence_must_name_the_selected_plan_before_registration(
+    tmp_path: Path,
+) -> None:
+    ctx, _ = prepare(tmp_path)
+    workspace = ctx[0]
+    raw = support.materialize_continuity_document(
+        support.continuity_template(), ctx[2].plan, ctx[2].plan_id
+    )
+    raw["story_plan_id"] = "e" * 64
+    (workspace.root / "scripts" / "wrong-continuity.json").write_bytes(
+        json.dumps(raw, ensure_ascii=False).encode("utf-8")
+    )
+    with pytest.raises(Exception) as caught:
+        build_continuity_run_inputs(
+            workspace.root,
+            story_plan_run_id=ctx[3],
+            continuity_input_path="scripts/wrong-continuity.json",
+        )
+    assert getattr(caught.value, "code", None) == "invalid_data"
+    repository = WorkflowRuntimeRepository(workspace.root)
+    with repository.open(initialize=False, migrate=True) as session:
+        assert session.run_store.get(RUN_ID_1) is None
+
+
+def test_service_rejects_wrong_mode_invocation_options(tmp_path: Path) -> None:
+    from nemu_graph.errors import InvalidDataError
+
+    ctx, inputs = prepare(tmp_path)
+    workspace = ctx[0]
+    service = _service(workspace.root)
+    with pytest.raises(InvalidDataError):
+        service.start(
+            request_for(ctx, inputs),
+            script_path="scripts/chapter.md",
+            continuity_input_path="scripts/chapter-continuity.json",
+        )
+    offline = StartWorkflow(
+        run_id=RUN_ID_2,
+        project_id=support.PROJECT_ID,
+        chapter_id=support.CHAPTER_ID,
+        revision_id=ctx[1],
+        generation_mode="offline",
+    )
+    with pytest.raises(InvalidDataError):
+        service.start(offline, continuity_input_path="scripts/chapter-continuity.json")

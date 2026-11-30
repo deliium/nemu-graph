@@ -206,7 +206,6 @@ def compute_effect_key(
             raise InvalidDataError("continuity storyboard digest does not match")
         identity["visual_continuity"] = {
             "version": 1,
-            "story_plan_run_id": str(inputs.story_plan_run_id),
             "story_plan_id": inputs.story_plan_id,
             "input_sha256": inputs.input_sha256,
             "catalog_sha256": inputs.catalog_sha256,

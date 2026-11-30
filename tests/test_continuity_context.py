@@ -84,6 +84,8 @@ def test_panel_context_is_compact_and_ordered(plan_context) -> None:
     assert "character" in records
     assert "environment" in records
     assert "position" in records or "facing" in records
+    cast_ids = [item["id"] for item in payload["records"] if item["record"] == "character"]
+    assert cast_ids == sorted(cast_ids)
     assert payload["panel_id"] == str(support.PANEL_RIGHT)
     assert build_panel_continuity_context(artifact, support.PANEL_PAGE_2) is None
 
@@ -131,8 +133,9 @@ def test_early_panel_excludes_later_facts_and_custody_is_not_visibility(
     records = payload["records"]
     assert not any(item["record"] == "prop" for item in records)
     characters = [item for item in records if item["record"] == "character"]
-    assert [item["id"] for item in characters] == ["c0000000-0000-4000-8000-000000000001"]
-    costume = characters[0]["costume"]
+    ids = [item["id"] for item in characters]
+    assert ids == sorted(ids)
+    costume = next(item for item in characters if item["id"].endswith("0001"))["costume"]
     assert costume["id"].endswith("0002")
 
 

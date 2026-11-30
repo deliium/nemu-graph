@@ -490,9 +490,15 @@ def _context_records(snapshot: ContinuitySnapshotV1) -> list[dict[str, object]]:
             }
         )
 
-    for subject in snapshot.scope_subjects:
-        if subject.kind != "character" or subject.id not in present:
-            continue
+    characters = sorted(
+        (
+            subject
+            for subject in snapshot.scope_subjects
+            if subject.kind == "character" and subject.id in present
+        ),
+        key=lambda subject: str(subject.id),
+    )
+    for subject in characters:
         record: dict[str, object] = {
             "record": "character",
             "id": str(subject.id),
@@ -507,9 +513,11 @@ def _context_records(snapshot: ContinuitySnapshotV1) -> list[dict[str, object]]:
             }
         records.append(record)
 
-    for subject in snapshot.scope_subjects:
-        if subject.kind != "prop":
-            continue
+    props = sorted(
+        (subject for subject in snapshot.scope_subjects if subject.kind == "prop"),
+        key=lambda subject: str(subject.id),
+    )
+    for subject in props:
         entry = confirmed.get(("prop_custody", str(subject.id)))
         if entry is None:
             continue

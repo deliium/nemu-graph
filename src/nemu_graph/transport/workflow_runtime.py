@@ -1112,6 +1112,9 @@ def build_continuity_run_inputs(
     *,
     story_plan_run_id: UUID,
     continuity_input_path: str,
+    project_id: UUID | None = None,
+    chapter_id: UUID | None = None,
+    revision_id: UUID | None = None,
 ) -> ContinuityRunInputs:
     """Resolve the exact pins required to register a continuity run."""
 
@@ -1121,11 +1124,22 @@ def build_continuity_run_inputs(
         reference = store.get_for_run(story_plan_run_id)
         if reference is None:
             raise ContinuityNotReadyError()
+        plan = store.get_by_id(reference.plan_id)
     source = load_continuity_source(workspace, continuity_input_path)
     try:
-        decode_continuity_input(source.data)
+        document = decode_continuity_input(source.data)
     except ValueError:
         raise InvalidDataError("continuity input is invalid") from None
+    if document.story_plan_id != reference.plan_id:
+        raise InvalidDataError("continuity evidence names another story plan")
+    if plan.base_revision_id != reference.revision_id:
+        raise StorageError("continuity story plan provenance is inconsistent")
+    if project_id is not None and plan.project_id != project_id:
+        raise InvalidDataError("continuity story plan belongs to another project")
+    if chapter_id is not None and plan.chapter_id != chapter_id:
+        raise InvalidDataError("continuity story plan belongs to another chapter")
+    if revision_id is not None and plan.base_revision_id != revision_id:
+        raise InvalidDataError("continuity story plan belongs to another revision")
     reader = SQLiteProjectStore.open_existing(
         workspace,
         FilesystemArtifactStore(workspace),

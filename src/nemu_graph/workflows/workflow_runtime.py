@@ -173,6 +173,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus:
         self._validate_project_binding(request)
+        self._validate_invocation_options(request, script_path, continuity_input_path)
         existing = self._inspect_existing(request.run_id)
         if existing is not None and existing != request:
             _LOGGER.warning(
@@ -287,6 +288,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
 
         with self._runtime.open_session(initialize=False, migrate=True) as session:
             run = self._registered_run(session, run_id, descriptor)
+            self._validate_invocation_options(run, script_path, continuity_input_path)
             self._require_generation_binding(session, run)
             if run.generation_mode == "story-plan" and isinstance(request, ApprovalResume):
                 raise WorkflowConflictError("story plan runs do not accept approvals")
@@ -300,6 +302,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
 
         with self._runtime.open_session(initialize=True, migrate=True) as session:
             run = self._registered_run(session, run_id, descriptor)
+            self._validate_invocation_options(run, script_path, continuity_input_path)
             self._require_generation_binding(session, run)
             graph = self._graph(session, run, script_path, continuity_input_path, cancellation)
             return self._resume_with_graph(graph, run, request, session)
@@ -439,6 +442,19 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if run is None or run.project_id != descriptor.project_id:
             raise NotFoundError("workflow run not found")
         return run
+
+    def _validate_invocation_options(
+        self,
+        run: StartWorkflow,
+        script_path: str | None,
+        continuity_input_path: str | None,
+    ) -> None:
+        if run.generation_mode == "visual-continuity":
+            if script_path is not None:
+                raise InvalidDataError("continuity runs reject a script path")
+            return
+        if continuity_input_path is not None:
+            raise InvalidDataError("continuity input requires the continuity mode")
 
     def _validate_project_binding(self, request: StartWorkflow) -> None:
         reader = self._runtime.open_reader()
