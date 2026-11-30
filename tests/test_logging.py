@@ -143,3 +143,32 @@ def test_workflow_context_keys_are_allowlisted_and_secrets_are_not() -> None:
     assert "payload" not in payload
     assert "traceback" not in payload
     assert "do-not-log" not in stream.getvalue()
+
+
+def test_generation_attempt_fields_are_allowlisted_scalars() -> None:
+    stream = io.StringIO()
+    configure_logging("DEBUG", stream)
+    logger = logging.getLogger("nemu_graph")
+
+    logger.debug(
+        "generation attempt started",
+        extra={
+            "event": "generation_attempt_started",
+            "stage": "script_parse",
+            "attempt": 2,
+            "variant": "repair",
+            "disposition": "completed",
+            "completeness": "partial",
+            "prompt": "do-not-log-prompt",
+            "output": {"secret": "do-not-log"},
+        },
+    )
+
+    record = _records(stream)[0]
+    assert record["attempt"] == 2
+    assert record["variant"] == "repair"
+    assert record["disposition"] == "completed"
+    assert record["completeness"] == "partial"
+    assert "prompt" not in record
+    assert "output" not in record
+    assert "do-not-log" not in stream.getvalue()

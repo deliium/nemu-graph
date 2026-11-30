@@ -4,11 +4,13 @@
 
 ## Status
 
-Implemented for `v1-03-langgraph-workflow-runtime`. LangGraph `StateGraph` is
-the authoritative scheduler for chapter runs. The runtime executes synchronous,
-in-process, offline stub stages; it does not call an LLM, ComfyUI, Krita, or any
-network service. Real script parsing, media composition, export, and provider
-dispatch remain later work.
+Implemented for `v1-03-langgraph-workflow-runtime` and extended by
+`v1-04-llm-gateway-token-efficiency`. LangGraph `StateGraph` is the
+authoritative scheduler for chapter runs. The default runtime executes
+synchronous, in-process, offline stub stages and does not call an LLM, ComfyUI,
+Krita, or any network service. An explicitly selected `structured` run replaces
+only `script_parse`, `narrative_plan`, and `continuity` with bounded,
+provider-backed stages; media composition and export remain stub work.
 
 The earlier read-only project-status graph is unchanged and still checkpoint-free.
 
@@ -238,6 +240,140 @@ provider node is registered:
 
 There is no exactly-once claim for external provider work.
 
+## Structured generation (v1-04)
+
+Structured generation is opt-in per run. Offline runs and previously registered
+runs keep their original identities, effect keys, and stub output.
+
+```sh
+nemu workflow start ... --generation structured [--script-path scripts/chapter.txt]
+nemu workflow resume ... --continue [--script-path scripts/chapter.txt]
+nemu workflow usage --project-root ./project --run-id <uuid>
+```
+
+`--generation structured` requires an explicitly configured provider
+(`NEMU_LLM_PROVIDER=deepseek` plus a key) or an injected fixture provider in
+tests. Without a script, the first stage reads a compact projection of the pinned
+chapter. With `--script-path`, the file must be a canonical `.txt`/`.md` path
+under `scripts/`, contain no symlink component, and fit the bounded UTF-8 input.
+Only its SHA-256 is persisted.
+
+### Stages, context, and budgets
+
+| Stage | Input | Validated output |
+|---|---|---|
+| `script_parse` | Ordered source spans plus referenced cast/location facts | `ParsedScriptV1` |
+| `narrative_plan` | Typed candidates plus selected facts and constraints | `NarrativePlanV1` |
+| `continuity` | Typed beat state/transition facts and constraints | `ContinuityReportV1` |
+
+Templates are versioned and render an explicit `<stage_input>` block plus a
+compact JSON Schema. Only `VersionRef`-pinned or in-revision facts relevant to
+the selected chapter crosses the boundary; reviewer identities, free-form notes,
+unrelated catalog rows, and full chapter history are excluded.
+
+Admission uses a reproducible estimate (UTF-8 bytes of canonical rendered
+messages plus a fixed framing allowance), not a provider tokenizer. Defaults:
+estimated input ≤ 4096, `max_tokens` output ≤ 1024, wire request/response ≤ 64
+KiB, one repair credit, one throttle credit, and 30 seconds per stage. Optional
+descriptions, review constraints, and catalog rows are dropped in a fixed order
+before the budget is enforced; required spans, candidates, and beats still
+reject when they cannot fit.
+
+### Failure, repair, and accounting
+
+- A completed but invalid reply or an output-limit finish may consume the single
+  repair credit; a repair resends the original compact context plus a fixed
+  validation class, never the previous raw answer.
+- Only a trusted complete `429` may consume the throttle credit. `Retry-After`
+  is honored within the stage deadline.
+- Authentication, request rejection, ambiguous transport outcomes, and exhausted
+  budgets are terminal for the run. An unresolved intent is never resent.
+- Provider-supplied usage fields are recorded independently. Missing or invalid
+  counts stay unknown; totals are never inferred. Cost is estimated only when
+  both counts and configured USD-per-million prices are known.
+- Local admission limits (default 6 requests and 30,720 reserved tokens per
+  rolling minute) are project guardrails, not provider quotas.
+
+### Cache, receipts, and restart
+
+The run-specific `effect_key` is unchanged from v1-03. A separate cross-run
+`cache_key` hashes the stage, pinned project/chapter/revision, source digest,
+projected context digest, upstream normalized output digests, prompt, template
+and schema digests, and effective non-secret policy, including a hashed endpoint
+identity. Run IDs, receipt identities, prices, and observation data never affect
+reuse.
+
+`.nemu/workflow-effects.sqlite3` stores `user_version = 2` with a generation
+binding, ordered attempts, immutable cache rows, and run-stage result
+associations. `status` and `usage` never migrate or repair it. An old
+`user_version = 1` database remains readable; the first write-capable
+start/resume migrates it under the project gate.
+
+A duplicate `start` inspects the registered run and its checkpoint before any
+provider settings or script bytes are loaded. A committed result is replayed
+without reading the script or provider settings. A restart after the result
+commit but before the effect receipt recovers the same typed output; a crash
+before intent leaves no completed effect; an unresolved intent blocks dispatch
+and requires inspection.
+
+### `workflow usage` output
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "d0000000-0000-4000-8000-000000000001",
+  "generation_mode": "structured",
+  "stages": [
+    {
+      "stage": "script_parse",
+      "disposition": "completed",
+      "cache_hit": false,
+      "cache_lookup_ms": null,
+      "attempts_count": 1,
+      "elapsed_ms": 812,
+      "attempts": [
+        {
+          "ordinal": 1,
+          "outcome": "completed",
+          "latency_ms": 812,
+          "estimated_input_tokens": 3165,
+          "input_token_ceiling": 4096,
+          "output_token_ceiling": 1024,
+          "input_tokens": 1204,
+          "output_tokens": 233,
+          "total_tokens": 1437,
+          "estimated_cost_usd": "0.000257"
+        }
+      ],
+      "input_tokens": 1204,
+      "output_tokens": 233,
+      "total_tokens": 1437,
+      "estimated_cost_usd": "0.000257",
+      "known_input_tokens": 1204,
+      "known_output_tokens": 233,
+      "known_total_tokens": 1437,
+      "known_estimated_cost_usd": "0.000257",
+      "completeness": "complete"
+    }
+  ]
+}
+```
+
+Dispositions are `unavailable` (legacy data with no binding), `not_started`,
+`cache_hit`, `completed`, `failed`, `unresolved`, or `in_progress`. A verified
+cross-run hit reports `attempts: []` and `estimated_cost_usd: "0"`. A partial
+summary keeps `known_*` subtotals where at least one attempt reported a field and
+nulls the complete aggregate.
+
+### Exit codes and cancellation
+
+`Ctrl-C` signals an invocation-scoped cancellation token, cancels in-flight
+transport I/O, returns `130`, and leaves the durable outcome for
+`status`/`usage`. A second `Ctrl-C` exits immediately. Validation errors exit
+`2`. In-stage provider failures become a durable `failed` status with
+`error_code` and exit `0`; configuration, storage, or dispatch-setup failures
+outside the graph exit `1` with a fixed code and a sanitized follow-up line.
+
 ## Version matrix
 
 Verified locally with the repository's two test environments:
@@ -251,6 +387,8 @@ Verified locally with the repository's two test environments:
 | `langgraph-checkpoint` | 4.3.2 |
 | `langgraph-checkpoint-sqlite` | 3.1.3 |
 | `langsmith` | 0.16.3 |
+| `httpx` | 0.29.0 |
+| `pydantic` | 2.14.4 |
 | `aiosqlite` | 0.22.1 (transitive; no async API used) |
 | `sqlite-vec` | 0.1.9 (transitive) |
 

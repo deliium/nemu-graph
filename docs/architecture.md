@@ -44,7 +44,7 @@ are forbidden, are checked with `ast`, and include imports under `TYPE_CHECKING`
 | `composition` | `domain`, `layout` | Future deterministic assembly |
 | `export` | `domain`, `composition` | Future output conversion |
 | `integrations` | `domain`, `generation`, `services.ports`, `settings` | Replaceable external provider adapters |
-| `transport` | `settings`, `domain`, `services`, `workflows`, `repositories`, `integrations` | In-process dependency assembly; future local API |
+| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations` | In-process dependency assembly; future local API |
 | `cli.py`, `__main__.py` | `settings`; `cli.py` may import `transport.workflow_runtime`; `__main__` may import `cli` | Installed entry points |
 
 Consequences:
@@ -57,7 +57,11 @@ Consequences:
   contract in addition to `services.ports`; graph definitions never import
   repositories, renderers, or providers.
 - `cli.py` may import `transport.workflow_runtime` for assembly and DTO
-  re-exports. Provider settings are not resolved by workflow subcommands.
+  re-exports. Provider settings are resolved only for an invocation that can
+  dispatch a structured stage; status, usage, and completed replay stay
+  provider-free.
+- `transport` additionally imports `generation` because it is the composition
+  root for the structured-generation gateway and its typed stage schemas.
 - No dynamic cross-boundary imports are used.
 
 ## Workspace ownership
@@ -241,7 +245,11 @@ Future layout/composition/export code must obey these rules:
 
 Stable Core error codes: `invalid_config`, `invalid_data`, `not_found`,
 `revision_conflict`, `storage_error`, `provider_unavailable`,
-`provider_response`, `workflow_busy`, `workflow_conflict`, and
+`provider_response`, `provider_auth`, `provider_rate_limited`,
+`provider_rejected`, `provider_deadline`, `provider_cancelled`,
+`provider_ambiguous`, `structured_output_invalid`,
+`structured_output_exhausted`, `generation_input_too_large`,
+`generation_not_configured`, `workflow_busy`, `workflow_conflict`, and
 `workflow_interrupted`. Messages are sanitized; user-controlled values, secrets,
 document content, URLs, and raw exception text are not forwarded.
 

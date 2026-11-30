@@ -62,7 +62,7 @@ Dependencies point inward. The allowlist is executable, not aspirational:
 - ✅ `repositories` → `domain`, `services.ports`, `services.workflow_effects`
 - ✅ `workflows` → `domain`, `services`
 - ✅ `integrations` → `domain`, `generation`, `services.ports`, `settings`
-- ✅ `transport` → `settings`, `domain`, `services`, `workflows`,
+- ✅ `transport` → `settings`, `domain`, `generation`, `services`, `workflows`,
   `repositories`, `integrations`
 - ✅ `cli.py` → `settings`, `transport` (assembly and DTO re-exports only)
 - ✅ `errors` and `logging` are shared leaves importable from any package

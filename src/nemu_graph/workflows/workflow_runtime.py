@@ -8,6 +8,7 @@ pointers, warnings, and a retry budget.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -18,6 +19,7 @@ from uuid import UUID
 from langgraph.types import Command
 from langsmith import tracing_context
 
+from nemu_graph.domain.execution import CancellationToken
 from nemu_graph.domain.revisions import ProjectDescriptor
 from nemu_graph.errors import (
     InvalidDataError,
@@ -25,7 +27,10 @@ from nemu_graph.errors import (
     StorageError,
     WorkflowConflictError,
 )
+from nemu_graph.services.generation_gateway import GenerationPolicy
+from nemu_graph.services.generation_report import build_usage_report
 from nemu_graph.services.workflow_effects import (
+    GenerationBinding,
     WorkflowProjectReader,
     WorkflowSessionPort,
 )
@@ -42,6 +47,7 @@ from nemu_graph.services.workflow_runs import (
     StartWorkflow,
     WorkflowRunService,
     WorkflowStatus,
+    WorkflowUsage,
     canonical_uuid,
     validate_history_limit,
 )
@@ -60,7 +66,19 @@ _RECURSION_LIMIT = 64
 
 
 class SessionOpener(Protocol):
-    def __call__(self, *, initialize: bool) -> AbstractContextManager[WorkflowSessionPort]: ...
+    def __call__(
+        self,
+        *,
+        initialize: bool,
+        migrate: bool = False,
+    ) -> AbstractContextManager[WorkflowSessionPort]: ...
+
+
+BindingFactory = Callable[[StartWorkflow, str | None], GenerationBinding]
+ProducerFactory = Callable[
+    [StartWorkflow, WorkflowSessionPort, str | None, CancellationToken | None],
+    Mapping[Stage, StubProducer],
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +86,8 @@ class WorkflowRuntime:
     open_session: SessionOpener
     open_reader: Callable[[], WorkflowProjectReader]
     producers: Mapping[Stage, StubProducer]
+    binding_factory: BindingFactory | None = None
+    producer_factory: ProducerFactory | None = None
 
 
 def _config(run_id: UUID) -> dict[str, object]:
@@ -86,6 +106,16 @@ def _checkpoint_id(snapshot: object) -> str | None:
         return None
     value = configurable.get("checkpoint_id")
     return str(value) if value else None
+
+
+def _policy_ceilings(binding: GenerationBinding | None) -> tuple[int, int]:
+    if binding is None or not binding.policy_json:
+        return 0, 0
+    try:
+        policy = GenerationPolicy.from_payload(json.loads(binding.policy_json))
+    except ValueError:
+        return 0, 0
+    return policy.input_token_ceiling, policy.output_token_ceiling
 
 
 def _get_state(graph: object, config: dict[str, object]) -> object:
@@ -116,107 +146,160 @@ class LangGraphWorkflowRunService(WorkflowRunService):
     def __init__(self, runtime: WorkflowRuntime) -> None:
         self._runtime = runtime
 
-    def start(self, request: StartWorkflow) -> WorkflowStatus:
+    def start(
+        self,
+        request: StartWorkflow,
+        *,
+        script_path: str | None = None,
+        cancellation: CancellationToken | None = None,
+    ) -> WorkflowStatus:
         self._validate_project_binding(request)
-
-        with self._runtime.open_session(initialize=True) as session:
-            existing = session.run_store.get(request.run_id)
-            if existing is None:
-                session.run_store.register(request)
-            elif existing != request:
-                _LOGGER.warning(
-                    "workflow start conflict",
-                    extra={
-                        "event": "workflow_conflict",
-                        "run_id": str(request.run_id),
-                        "error_code": "workflow_conflict",
-                    },
-                )
-                raise WorkflowConflictError("workflow run inputs conflict")
-
-            graph = self._graph(session, request)
-            snapshot = _get_state(graph, _config(request.run_id))
-            if _checkpoint_id(snapshot) is None and session.effect_store.has_receipts(
-                request.run_id
-            ):
-                raise StorageError("workflow receipts exist without checkpoint progress")
-            if _checkpoint_id(snapshot) is not None:
-                _LOGGER.info(
-                    "workflow start reused",
-                    extra={
-                        "event": "workflow_started",
-                        "run_id": str(request.run_id),
-                        "mode": request.mode,
-                    },
-                )
-                return self._project(graph, snapshot, request, history_limit=0)
-
-            self._log_started(request)
-            with tracing_context(enabled=False):
-                graph.invoke(  # type: ignore[attr-defined]
-                    initialize_state(request),
-                    _config(request.run_id),
-                    durability="sync",
-                )
-            return self._project(
-                graph,
-                _get_state(graph, _config(request.run_id)),
-                request,
-                history_limit=0,
+        existing = self._inspect_existing(request.run_id)
+        if existing is not None and existing != request:
+            _LOGGER.warning(
+                "workflow start conflict",
+                extra={
+                    "event": "workflow_conflict",
+                    "run_id": str(request.run_id),
+                    "error_code": "workflow_conflict",
+                },
             )
+            raise WorkflowConflictError("workflow run inputs conflict")
+
+        if existing is not None:
+            # Duplicate starts inspect durable work before any live provider
+            # settings or script bytes are needed.
+            with self._runtime.open_session(initialize=False, migrate=True) as session:
+                self._require_generation_binding(session, request)
+                return self._start_with_session(session, request, script_path, cancellation)
+
+        binding = self._binding_for_start(request, script_path)
+        with self._runtime.open_session(initialize=True, migrate=True) as session:
+            session.run_store.register(request)
+            if binding is not None:
+                session.generation_store.bind(binding)
+            return self._start_with_session(session, request, script_path, cancellation)
+
+    def _inspect_existing(self, run_id: UUID) -> StartWorkflow | None:
+        try:
+            with self._runtime.open_session(initialize=False) as session:
+                return session.run_store.get(run_id)
+        except NotFoundError:
+            return None
+
+    def _start_with_session(
+        self,
+        session: WorkflowSessionPort,
+        request: StartWorkflow,
+        script_path: str | None,
+        cancellation: CancellationToken | None,
+    ) -> WorkflowStatus:
+        graph = self._graph(session, request, script_path, cancellation)
+        snapshot = _get_state(graph, _config(request.run_id))
+        if _checkpoint_id(snapshot) is None and self._has_progress(session, request.run_id):
+            raise StorageError("workflow progress exists without a checkpoint")
+        if _checkpoint_id(snapshot) is not None:
+            _LOGGER.info(
+                "workflow start reused",
+                extra={
+                    "event": "workflow_started",
+                    "run_id": str(request.run_id),
+                    "mode": request.mode,
+                },
+            )
+            return self._project(graph, snapshot, request, history_limit=0)
+
+        self._log_started(request)
+        with tracing_context(enabled=False):
+            graph.invoke(  # type: ignore[attr-defined]
+                initialize_state(request),
+                _config(request.run_id),
+                durability="sync",
+            )
+        return self._project(
+            graph,
+            _get_state(graph, _config(request.run_id)),
+            request,
+            history_limit=0,
+        )
 
     def status(self, run_id: UUID, *, history_limit: int = 0) -> WorkflowStatus:
         run_id = canonical_uuid(run_id)
         validate_history_limit(history_limit)
         descriptor = self._runtime.open_reader().descriptor()
 
-        with self._runtime.open_session(initialize=False) as session:
+        with self._runtime.open_session(initialize=False, migrate=False) as session:
             run = self._registered_run(session, run_id, descriptor)
+            self._require_generation_binding(session, run)
             if session.checkpointer is None:
-                if session.effect_store.has_receipts(run_id):
-                    raise StorageError("workflow receipts exist without checkpoint progress")
+                if self._has_progress(session, run_id):
+                    raise StorageError("workflow progress exists without a checkpoint")
                 return self._ready_status(run, history_limit)
 
-            graph = self._graph(session, run)
+            graph = self._graph(session, run, None, None)
             snapshot = _get_state(graph, _config(run_id))
-            if _checkpoint_id(snapshot) is None and session.effect_store.has_receipts(run_id):
-                raise StorageError("workflow receipts exist without checkpoint progress")
+            if _checkpoint_id(snapshot) is None and self._has_progress(session, run_id):
+                raise StorageError("workflow progress exists without a checkpoint")
             return self._project(graph, snapshot, run, history_limit=history_limit)
 
     def resume(
         self,
         run_id: UUID,
         request: ApprovalResume | ContinueRun,
+        *,
+        script_path: str | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus:
         run_id = canonical_uuid(run_id)
         descriptor = self._runtime.open_reader().descriptor()
 
-        with self._runtime.open_session(initialize=False) as session:
+        with self._runtime.open_session(initialize=False, migrate=True) as session:
             run = self._registered_run(session, run_id, descriptor)
+            self._require_generation_binding(session, run)
             if session.checkpointer is not None:
-                graph = self._graph(session, run)
-                return self._resume_with_graph(graph, run, request, session.effect_store)
-            if session.effect_store.has_receipts(run_id):
-                raise StorageError("workflow receipts exist without checkpoint progress")
+                graph = self._graph(session, run, script_path, cancellation)
+                return self._resume_with_graph(graph, run, request, session)
+            if self._has_progress(session, run_id):
+                raise StorageError("workflow progress exists without a checkpoint")
             if isinstance(request, ApprovalResume):
                 raise WorkflowConflictError("workflow is not waiting for approval")
 
-        with self._runtime.open_session(initialize=True) as session:
+        with self._runtime.open_session(initialize=True, migrate=True) as session:
             run = self._registered_run(session, run_id, descriptor)
-            graph = self._graph(session, run)
-            return self._resume_with_graph(graph, run, request, session.effect_store)
+            self._require_generation_binding(session, run)
+            graph = self._graph(session, run, script_path, cancellation)
+            return self._resume_with_graph(graph, run, request, session)
+
+    def usage(self, run_id: UUID) -> WorkflowUsage:
+        run_id = canonical_uuid(run_id)
+        descriptor = self._runtime.open_reader().descriptor()
+        with self._runtime.open_session(initialize=False, migrate=False) as session:
+            run = self._registered_run(session, run_id, descriptor)
+            self._require_generation_binding(session, run)
+            binding = session.generation_store.get_binding(run_id)
+            attempts = session.generation_store.attempts_for_run(run_id)
+            results = session.generation_store.results_for_run(run_id)
+            input_ceiling, output_ceiling = _policy_ceilings(binding)
+            return build_usage_report(
+                run_id,
+                binding,
+                attempts,
+                results,
+                input_ceiling=input_ceiling,
+                output_ceiling=output_ceiling,
+            )
 
     def _resume_with_graph(
         self,
         graph: object,
         run: StartWorkflow,
         request: ApprovalResume | ContinueRun,
-        effects: object,
+        session: WorkflowSessionPort,
     ) -> WorkflowStatus:
         config = _config(run.run_id)
         snapshot = _get_state(graph, config)
-        if _checkpoint_id(snapshot) is None and effects.has_receipts(run.run_id):  # type: ignore[attr-defined]
-            raise StorageError("workflow receipts exist without checkpoint progress")
+        if _checkpoint_id(snapshot) is None and self._has_progress(session, run.run_id):
+            raise StorageError("workflow progress exists without a checkpoint")
         values = dict(getattr(snapshot, "values", {}) or {})
         if values:
             self._validate_values(values, run)
@@ -289,14 +372,61 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if not any(chapter.id == request.chapter_id for chapter in revision.project.chapters):
             raise InvalidDataError("workflow chapter is not part of the revision")
 
-    def _graph(self, session: WorkflowSessionPort, run: StartWorkflow) -> object:
+    def _binding_for_start(
+        self,
+        request: StartWorkflow,
+        script_path: str | None,
+    ) -> GenerationBinding | None:
+        if request.generation_mode == "offline":
+            if script_path is not None:
+                raise InvalidDataError("a script path requires structured generation")
+            return None
+        factory = self._runtime.binding_factory
+        if factory is None:
+            raise StorageError("structured generation is not configured")
+        binding = factory(request, script_path)
+        if binding.generation_mode != request.generation_mode:
+            raise StorageError("generation binding does not match the run")
+        return binding
+
+    def _require_generation_binding(
+        self,
+        session: WorkflowSessionPort,
+        run: StartWorkflow,
+    ) -> GenerationBinding | None:
+        binding = session.generation_store.get_binding(run.run_id)
+        if run.generation_mode == "structured":
+            if binding is None:
+                raise StorageError("structured generation binding is missing")
+            if binding.generation_mode != "structured":
+                raise StorageError("structured generation binding is invalid")
+        return binding
+
+    def _has_progress(self, session: WorkflowSessionPort, run_id: UUID) -> bool:
+        return session.effect_store.has_receipts(run_id) or (
+            session.generation_store.has_generation_progress(run_id)
+        )
+
+    def _graph(
+        self,
+        session: WorkflowSessionPort,
+        run: StartWorkflow,
+        script_path: str | None,
+        cancellation: CancellationToken | None,
+    ) -> object:
         if session.checkpointer is None:
             raise StorageError("workflow checkpoint storage is unavailable")
+        producers: dict[Stage, StubProducer] = dict(self._runtime.producers)
+        if run.generation_mode == "structured":
+            factory = self._runtime.producer_factory
+            if factory is None:
+                raise StorageError("structured generation is not configured")
+            producers.update(factory(run, session, script_path, cancellation))
         deps = StageDeps(
             request=run,
             reader=self._runtime.open_reader(),
             effects=session.effect_store,
-            producers=self._runtime.producers,
+            producers=producers,
         )
         return build_chapter_graph(deps, session.checkpointer)
 

@@ -9,9 +9,9 @@ This repository contains the foundation, domain/persistence, and workflow-runtim
 milestones: an installable offline Core, typed configuration, versioned v2
 creative and sidecar schemas, JSON/SQLite local storage with v1 read-through
 migration, a read-only project-status graph, a durable checkpointed chapter
-workflow runtime with offline stubs, and a replaceable DeepSeek adapter. There is
-no live renderer, localhost server, Krita plugin, export pipeline, or custom UI
-yet.
+workflow runtime with offline stubs, and a replaceable DeepSeek adapter behind a
+bounded, cached structured-generation gateway. There is no live renderer,
+localhost server, Krita plugin, export pipeline, or custom UI yet.
 
 ## Requirements
 
@@ -41,9 +41,15 @@ python -m nemu_graph --help
 create a project, touch SQLite, bind a port, or contact a provider.
 
 `nemu workflow start|status|resume` drives durable chapter runs through offline
-stub stages. See [Durable Workflow Runtime](docs/workflow-runtime.md).
+stub stages. `--generation structured` replaces `script_parse`,
+`narrative_plan`, and `continuity` with bounded, validated provider calls; add
+`--script-path scripts/<file>.txt` to read an explicit artist script. Usage and
+cost are available with `nemu workflow usage --project-root ./project --run-id
+<uuid>`. See [Durable Workflow Runtime](docs/workflow-runtime.md).
 
-Exit codes: `0` success, `2` usage or configuration failure.
+Exit codes: `0` when the command returned a durable run status (including
+`failed`; inspect `status`), `2` usage/validation/configuration failure, `1`
+provider or storage failure outside the graph, `130` cancellation.
 
 ## Offline by default
 
@@ -59,6 +65,13 @@ selects one. Defaults are:
 | `NEMU_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | HTTPS, no credentials, query, or fragment. |
 | `NEMU_DEEPSEEK_MODEL` | `deepseek-chat` | Nonblank. |
 | `NEMU_RENDER_BACKEND` | `disabled` | `comfyui` is reserved and rejected in this milestone. |
+| `NEMU_GENERATION_INPUT_TOKEN_CEILING` | `4096` | Conservative admission estimate per stage attempt. |
+| `NEMU_GENERATION_OUTPUT_TOKEN_CEILING` | `1024` | `max_tokens` per attempt. |
+| `NEMU_GENERATION_STAGE_TIMEOUT_SECONDS` | `30` | Includes waits and repairs. |
+| `NEMU_GENERATION_REPAIR_CREDITS` | `1` | `0` or `1`. |
+| `NEMU_GENERATION_THROTTLE_CREDITS` | `1` | `0` or `1`. |
+| `NEMU_GENERATION_INPUT_PRICE_USD_PER_MILLION` | unset | Unset means unknown cost. |
+| `NEMU_GENERATION_OUTPUT_PRICE_USD_PER_MILLION` | unset | Unset means unknown cost. |
 
 Process environment values override an explicit `--env-file`. Unknown keys in
 an explicit dotenv file are rejected. The checked-in example is

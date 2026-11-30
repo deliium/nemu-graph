@@ -6,25 +6,38 @@ import argparse
 import importlib.metadata
 import json
 import logging
+import signal
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
+from types import FrameType
 from uuid import UUID
 
-from nemu_graph.errors import ConfigError, NemuError, WorkflowInterruptedError
+from nemu_graph.errors import (
+    ConfigError,
+    GenerationInputError,
+    NemuError,
+    ProviderCancelledError,
+    WorkflowInterruptedError,
+)
 from nemu_graph.logging import configure_logging
 from nemu_graph.settings import load_settings
 from nemu_graph.transport.workflow_runtime import (
     ApprovalResume,
+    CancellationToken,
     ContinueRun,
     StartWorkflow,
     WorkflowStatus,
+    WorkflowUsage,
     open_workflow_service,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.cli")
 
-_VALIDATION_CODES = frozenset({"invalid_data", "not_found", "workflow_conflict"})
+_VALIDATION_CODES = frozenset(
+    {"invalid_data", "not_found", "workflow_conflict", "generation_input_too_large"}
+)
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 
@@ -77,6 +90,25 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
         metavar="N",
         help="bounded safe-retry budget (0-3, default: 1)",
     )
+    start.add_argument(
+        "--generation",
+        choices=("offline", "structured"),
+        default="offline",
+        help="offline deterministic stubs or bounded structured LLM stages",
+    )
+    start.add_argument(
+        "--script-path",
+        default=None,
+        metavar="PATH",
+        help="explicit script under scripts/ for structured generation",
+    )
+    start.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="explicit dotenv file for structured provider settings",
+    )
 
     status = commands.add_parser("status", help="inspect a workflow run")
     status.add_argument("--project-root", type=Path, required=True, metavar="PATH")
@@ -106,6 +138,23 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
         default=None,
         help="explicit decision for --interrupt-id",
     )
+    resume.add_argument(
+        "--script-path",
+        default=None,
+        metavar="PATH",
+        help="explicit script under scripts/ when parsing is still unresolved",
+    )
+    resume.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="explicit dotenv file for structured provider settings",
+    )
+
+    usage = commands.add_parser("usage", help="report per-stage generation usage")
+    usage.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    usage.add_argument("--run-id", required=True, metavar="UUID")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -162,6 +211,50 @@ def _emit_status(status: WorkflowStatus) -> None:
     print(json.dumps(status.to_dict(), ensure_ascii=False, sort_keys=True))
 
 
+def _emit_usage(usage: WorkflowUsage) -> None:
+    print(json.dumps(usage.to_dict(), ensure_ascii=False, sort_keys=True))
+
+
+def _install_cancellation(token: CancellationToken) -> object | None:
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    previous = signal.getsignal(signal.SIGINT)
+
+    def _cancel(signum: int, frame: FrameType | None) -> None:
+        del signum, frame
+        if token.is_cancelled():
+            # A second interrupt exits immediately instead of waiting again.
+            signal.signal(
+                signal.SIGINT,
+                previous if callable(previous) else signal.SIG_DFL,
+            )
+            raise KeyboardInterrupt
+        token.cancel()
+
+    signal.signal(signal.SIGINT, _cancel)
+    return previous
+
+
+def _restore_cancellation(previous: object | None) -> None:
+    if previous is None:
+        return
+    signal.signal(signal.SIGINT, previous)  # type: ignore[arg-type]
+
+
+_FOLLOW_UP = {
+    "provider_auth": "configure credentials and retry with a new run",
+    "provider_rate_limited": "wait for the provider window to recover, then start a new run",
+    "provider_rejected": "narrow or correct the submitted stage input",
+    "provider_deadline": "inspect status, then authorize a new run",
+    "provider_ambiguous": "reconcile the unresolved attempt before authorizing a fresh run",
+    "structured_output_invalid": "inspect the failed validation class and start a new run",
+    "structured_output_exhausted": "inspect usage, then start a new run with a narrower input",
+    "generation_input_too_large": "narrow the selected script or chapter projection",
+    "generation_not_configured": "configure a supported provider and structured settings",
+    "invalid_config": "fix the reported setting name and retry",
+}
+
+
 def _workflow_failure(error: NemuError, log_level: str) -> int:
     configure_logging(log_level)
     _LOGGER.error(
@@ -173,7 +266,16 @@ def _workflow_failure(error: NemuError, log_level: str) -> int:
         },
     )
     print(f"nemu: {error.code}: {error.message}", file=sys.stderr)
+    follow_up = _FOLLOW_UP.get(error.code)
+    if follow_up is not None:
+        print(f"nemu: next: {follow_up}", file=sys.stderr)
     return 2 if error.code in _VALIDATION_CODES else 1
+
+
+def _cancelled(log_level: str) -> int:
+    configure_logging(log_level)
+    print("nemu: provider_cancelled: generation was cancelled", file=sys.stderr)
+    return 130
 
 
 def _workflow(args: argparse.Namespace) -> int:
@@ -181,9 +283,16 @@ def _workflow(args: argparse.Namespace) -> int:
     if args.workflow_command is None:
         return 0
 
+    token = CancellationToken()
+    previous = _install_cancellation(token)
     try:
         if args.workflow_command == "start":
-            service = open_workflow_service(args.project_root)
+            if args.generation == "offline" and args.script_path is not None:
+                raise ValueError("--script-path requires --generation structured")
+            service = open_workflow_service(
+                args.project_root,
+                env_file=args.env_file,
+            )
             start_request = StartWorkflow(
                 run_id=_uuid(args.run_id),
                 project_id=_uuid(args.project_id),
@@ -193,13 +302,26 @@ def _workflow(args: argparse.Namespace) -> int:
                 develop_concept=args.concept,
                 require_concept_approval=args.require_concept_approval,
                 retry_budget=args.retry_budget,
+                generation_mode=args.generation,
             )
-            _emit_status(service.start(start_request))
+            status = service.start(
+                start_request,
+                script_path=args.script_path,
+                cancellation=token,
+            )
+            if token.is_cancelled():
+                return _cancelled(args.log_level)
+            _emit_status(status)
             return 0
 
         if args.workflow_command == "status":
             service = open_workflow_service(args.project_root)
             _emit_status(service.status(_uuid(args.run_id), history_limit=args.history))
+            return 0
+
+        if args.workflow_command == "usage":
+            service = open_workflow_service(args.project_root)
+            _emit_usage(service.usage(_uuid(args.run_id)))
             return 0
 
         if args.workflow_command == "resume":
@@ -214,9 +336,24 @@ def _workflow(args: argparse.Namespace) -> int:
                     interrupt_id=args.interrupt_id,
                     decision=args.decision,
                 )
-            service = open_workflow_service(args.project_root)
-            _emit_status(service.resume(_uuid(args.run_id), resume_request))
+            service = open_workflow_service(
+                args.project_root,
+                env_file=args.env_file,
+            )
+            status = service.resume(
+                _uuid(args.run_id),
+                resume_request,
+                script_path=args.script_path,
+                cancellation=token,
+            )
+            if token.is_cancelled():
+                return _cancelled(args.log_level)
+            _emit_status(status)
             return 0
+    except (ProviderCancelledError, KeyboardInterrupt):
+        return _cancelled(args.log_level)
+    except GenerationInputError as error:
+        return _workflow_failure(error, args.log_level)
     except ValueError as error:
         configure_logging(args.log_level)
         _LOGGER.error(
@@ -233,6 +370,8 @@ def _workflow(args: argparse.Namespace) -> int:
         return _workflow_failure(error, args.log_level)
     except Exception:
         return _workflow_failure(WorkflowInterruptedError(), args.log_level)
+    finally:
+        _restore_cancellation(previous)
 
     return 2
 

@@ -308,3 +308,213 @@ def test_workflow_log_level_is_accepted(tmp_path: Path) -> None:
     assert result.returncode == 0
     events = [json.loads(line)["event"] for line in result.stderr.splitlines()]
     assert "workflow_started" in events
+
+
+def test_structured_start_requires_a_configured_provider_without_writing(
+    tmp_path: Path,
+) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+
+    result = _run(
+        _workflow_start_args(workspace.root, revision_id, "--generation", "structured"),
+        tmp_path,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "generation_not_configured" in result.stderr
+    assert "sk-" not in result.stderr
+    assert not (workspace.root / ".nemu" / "workflow-effects.sqlite3").exists()
+
+
+def test_script_path_requires_structured_generation(tmp_path: Path) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    result = _run(
+        _workflow_start_args(workspace.root, revision_id, "--script-path", "scripts/a.txt"),
+        tmp_path,
+    )
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert not (workspace.root / ".nemu" / "workflow-gate.sqlite3").exists()
+
+
+def test_usage_reports_unavailable_for_legacy_offline_runs(tmp_path: Path) -> None:
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    assert _run(_workflow_start_args(workspace.root, revision_id), tmp_path).returncode == 0
+
+    result = _run(
+        [
+            "workflow",
+            "usage",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+        ],
+        tmp_path,
+    )
+    assert result.returncode == 0
+    payload = json.loads(result.stdout)
+    assert payload["schema_version"] == 1
+    assert payload["generation_mode"] is None
+    assert [row["stage"] for row in payload["stages"]] == [
+        "script_parse",
+        "narrative_plan",
+        "continuity",
+    ]
+    assert [row["disposition"] for row in payload["stages"]] == [
+        "unavailable",
+        "unavailable",
+        "unavailable",
+    ]
+
+
+def test_usage_unknown_run_is_a_validation_error(tmp_path: Path) -> None:
+    import support
+
+    workspace, _ = support.publish_example_project(tmp_path)
+    result = _run(
+        [
+            "workflow",
+            "usage",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            "d0000000-0000-4000-8000-000000000099",
+        ],
+        tmp_path,
+    )
+    assert result.returncode == 2
+    assert "not_found" in result.stderr
+
+
+def test_interrupt_exit_code_is_130(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from nemu_graph.errors import ProviderCancelledError
+
+    class _Service:
+        def start(self, *args: object, **kwargs: object) -> object:
+            raise ProviderCancelledError(possibly_sent=False)
+
+    monkeypatch.setattr("nemu_graph.cli.open_workflow_service", lambda *a, **k: _Service())
+
+    code = main(
+        [
+            "workflow",
+            "start",
+            "--project-root",
+            str(tmp_path),
+            "--run-id",
+            RUN_ID,
+            "--project-id",
+            "11111111-1111-4111-8111-111111111111",
+            "--chapter-id",
+            "10000000-0000-4000-8000-000000000001",
+            "--revision-id",
+            "b0000000-0000-4000-8000-000000000001",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 130
+    assert captured.out == ""
+    assert "provider_cancelled" in captured.err
+
+
+def test_real_sigint_cancels_the_graph_and_restores_the_handler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import signal
+    import time
+
+    import support
+
+    from nemu_graph.domain.execution import ExecutionControl
+    from nemu_graph.errors import ProviderCancelledError
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+
+    class _InterruptingProvider:
+        def generate(self, request: object) -> object:  # pragma: no cover - unused
+            raise AssertionError("plain text must not run")
+
+        def generate_structured(
+            self,
+            request: object,
+            execution: ExecutionControl,
+        ) -> object:
+            del request
+            os.kill(os.getpid(), signal.SIGINT)
+            deadline = time.monotonic() + 5
+            while not execution.cancelled() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise ProviderCancelledError(possibly_sent=False)
+
+    def factory(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        return open_workflow_service(
+            workspace.root,
+            provider_factory=_InterruptingProvider,
+            provider_backend="fixture",
+        )
+
+    original = signal.getsignal(signal.SIGINT)
+    with monkeypatch.context() as patch:
+        patch.setattr("nemu_graph.cli.open_workflow_service", factory)
+        code = main(_workflow_start_args(workspace.root, revision_id, "--generation", "structured"))
+
+    captured = capsys.readouterr()
+    assert code == 130
+    assert captured.out == ""
+    assert "provider_cancelled" in captured.err
+    assert signal.getsignal(signal.SIGINT) is original
+
+    # A fresh provider-free invocation still reports the durable outcome.
+    status = _run(
+        [
+            "workflow",
+            "status",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+        ],
+        tmp_path,
+    )
+    assert status.returncode == 0
+    payload = json.loads(status.stdout)
+    assert payload["status"] == "failed"
+    assert payload["error_code"] == "provider_cancelled"
+
+    usage = _run(
+        [
+            "workflow",
+            "usage",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+        ],
+        tmp_path,
+    )
+    assert usage.returncode == 0
+    usage_payload = json.loads(usage.stdout)
+    script_parse = usage_payload["stages"][0]
+    assert script_parse["disposition"] == "failed"
+    assert script_parse["attempts_count"] == 1
+    assert script_parse["attempts"][0]["outcome"] == "cancelled"
+    assert script_parse["attempts"][0]["input_tokens"] is None
+    assert script_parse["attempts"][0]["estimated_cost_usd"] is None

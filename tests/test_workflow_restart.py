@@ -422,3 +422,44 @@ def test_concurrent_resume_admits_at_most_one_decision(tmp_path: Path) -> None:
     missing = _run(_status_args(other_root, run_id), tmp_path)
     assert missing.returncode == 2
     assert "not_found" in missing.stderr
+
+
+def test_structured_process_loss_after_result_commit_does_not_redispatch(
+    tmp_path: Path,
+) -> None:
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    root = workspace.root
+    run_id = "d0000000-0000-4000-8000-000000000107"
+    counter = tmp_path / "structured-counter.txt"
+
+    killed = _child(
+        "restart_structured_kill_after_result",
+        root,
+        run_id,
+        str(support.PROJECT_ID),
+        str(support.CHAPTER_ID),
+        revision_id,
+        counter,
+    )
+    assert killed.returncode == 80, killed.stderr
+
+    recovered = _payload(_run(_status_args(root, run_id), tmp_path))
+    assert recovered["status"] == "recoverable"
+    assert _effect_counts(root, run_id) == {}
+    assert counter.read_text(encoding="utf-8").splitlines() == ["generate:script_parse"]
+
+    continued = _child("restart_structured_continue", root, run_id, counter)
+    assert continued.returncode == 0, continued.stderr
+
+    completed = _payload(_run(_status_args(root, run_id), tmp_path))
+    assert completed["status"] == "completed"
+    counts = _effect_counts(root, run_id)
+    assert counts.get("script_parse") == 1
+    assert counts.get("narrative_plan") == 1
+    assert counts.get("continuity") == 1
+
+    lines = counter.read_text(encoding="utf-8").splitlines()
+    assert lines.count("generate:script_parse") == 1
+    assert "dispatch:script_parse" not in lines
+    assert lines.count("dispatch:narrative_plan") == 1
+    assert lines.count("dispatch:continuity") == 1

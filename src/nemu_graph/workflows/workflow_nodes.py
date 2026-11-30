@@ -115,6 +115,8 @@ class StageContext:
     chapter_title: str
     page_count: int
     upstream: tuple[ArtifactPointer, ...]
+    effect_key: str
+    upstream_refs: tuple[UpstreamRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,8 +247,16 @@ def _validate_marker(
     upstream: tuple[ArtifactPointer, ...],
 ) -> dict[str, object]:
     marker = dict(payload)
+    schema_version = marker.get("schema_version")
+    if schema_version == 2:
+        if marker.get("kind") != "structured_v1" or not isinstance(marker.get("output"), dict):
+            raise InvalidDataError("producer marker does not match its stage contract")
+        generation = marker.get("generation")
+        if not isinstance(generation, dict) or generation.get("contract_version") != 1:
+            raise InvalidDataError("producer marker does not match its stage contract")
+    elif schema_version != 1:
+        raise InvalidDataError("producer marker does not match its stage contract")
     expected = {
-        "schema_version": 1,
         "stage": stage,
         "run_id": str(request.run_id),
         "project_id": str(request.project_id),
@@ -415,6 +425,15 @@ class StageNodes:
             chapter_title=chapter.title,
             page_count=len(chapter.pages),
             upstream=upstream,
+            effect_key=effect_key,
+            upstream_refs=tuple(
+                UpstreamRef(
+                    artifact_id=str(receipt.artifact_id),
+                    revision_id=str(receipt.revision_id),
+                    payload_sha256=receipt.payload_sha256,
+                )
+                for receipt in receipts
+            ),
         )
         try:
             payload = producer(context, tuple(receipt.decoded() for receipt in receipts))

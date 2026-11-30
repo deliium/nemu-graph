@@ -13,11 +13,12 @@ import pytest
 import support
 from langgraph.types import Command
 
-from nemu_graph.errors import NemuError, WorkflowInterruptedError
+from nemu_graph.errors import NemuError, StorageError, WorkflowInterruptedError
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
-from nemu_graph.services.workflow_runs import Stage, StartWorkflow
+from nemu_graph.services.workflow_effects import AttemptRecord
+from nemu_graph.services.workflow_runs import ApprovalResume, ContinueRun, Stage, StartWorkflow
 from nemu_graph.workflows.chapter_workflow import build_chapter_graph
 from nemu_graph.workflows.workflow_nodes import (
     RetryableStageError,
@@ -552,3 +553,208 @@ def test_historical_v1_revision_loads_and_bytes_survive(tmp_path: Path) -> None:
     assert (directory / "manifest.json").read_bytes() == manifest_bytes
     assert (directory / "storyboard.json").read_bytes() == storyboard_bytes
     assert hashlib.sha256(storyboard_bytes).hexdigest() == revision.manifest.storyboard_sha256
+
+
+def _structured_request(harness: _Harness, **overrides: object) -> StartWorkflow:
+    values: dict[str, object] = {
+        "run_id": RUN_ID,
+        "project_id": support.PROJECT_ID,
+        "chapter_id": support.CHAPTER_ID,
+        "revision_id": harness.revision_id,
+        "mode": "structural",
+        "generation_mode": "structured",
+    }
+    values.update(overrides)
+    return StartWorkflow(**values)  # type: ignore[arg-type]
+
+
+def test_structured_stages_run_through_the_normal_chapter_graph(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    request = _structured_request(harness)
+
+    status = service.start(request)
+
+    assert status.status == "completed"
+    assert provider.call_count == 3
+    assert harness.counts(RUN_ID).get("script_parse") == 1
+    assert harness.counts(RUN_ID).get("narrative_plan") == 1
+    assert harness.counts(RUN_ID).get("continuity") == 1
+    for stage in ("script_parse", "narrative_plan", "continuity"):
+        payload = harness.payload(RUN_ID, stage)
+        assert payload["schema_version"] == 2
+        assert payload["kind"] == "structured_v1"
+        assert payload["generation"]["contract_version"] == 1
+        assert payload["output"]["schema_version"] == 1
+        assert payload["run_id"] == str(RUN_ID)
+
+
+def test_structured_cache_reuse_across_runs_skips_dispatch(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    second_run = UUID("d0000000-0000-4000-8000-0000000000aa")
+
+    first = service.start(_structured_request(harness))
+    assert first.status == "completed"
+    assert provider.call_count == 3
+
+    second = service.start(_structured_request(harness, run_id=second_run))
+    assert second.status == "completed"
+    assert provider.call_count == 3
+    usage = service.usage(second_run).to_dict()
+    assert [row["disposition"] for row in usage["stages"]] == [
+        "cache_hit",
+        "cache_hit",
+        "cache_hit",
+    ]
+    assert [row["estimated_cost_usd"] for row in usage["stages"]] == ["0", "0", "0"]
+    counts = harness.counts(second_run)
+    assert counts["script_parse"] == 1
+    assert counts["narrative_plan"] == 1
+    assert counts["continuity"] == 1
+
+
+def test_structured_with_approval_and_render_keeps_route_semantics(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    request = _structured_request(
+        harness,
+        mode="comfyui",
+        develop_concept=True,
+        require_concept_approval=True,
+    )
+
+    paused = service.start(request)
+    assert paused.status == "interrupted"
+    assert paused.approval is not None
+    assert provider.call_count == 3
+
+    completed = service.resume(
+        RUN_ID,
+        ApprovalResume(
+            interrupt_id=paused.approval.interrupt_id,
+            decision="approve",
+        ),
+    )
+    assert completed.status == "completed"
+    assert provider.call_count == 3
+    assert harness.counts(RUN_ID).get("render") == 1
+
+
+def test_structured_binding_and_progress_fail_closed(tmp_path: Path) -> None:
+    from nemu_graph.services.generation_gateway import GenerationPolicy
+    from nemu_graph.services.workflow_effects import GenerationBinding
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    request = _structured_request(harness)
+    with harness.repository.open(initialize=True) as session:
+        session.run_store.register(request)
+
+    service = open_workflow_service(harness.root)
+    with pytest.raises(StorageError):
+        service.status(RUN_ID)
+
+    policy = GenerationPolicy(
+        backend="fixture",
+        model="fixture-model",
+        input_token_ceiling=4096,
+        output_token_ceiling=256,
+        stage_timeout_seconds=30.0,
+        request_limit_per_minute=100,
+        token_limit_per_minute=1_000_000,
+        repair_credits=1,
+        throttle_credits=1,
+    )
+    binding = GenerationBinding(
+        run_id=RUN_ID,
+        generation_mode="structured",
+        source_kind="revision",
+        source_sha256="a" * 64,
+        policy_fingerprint=policy.fingerprint(),
+        policy_json=policy.to_json(),
+    )
+    with harness.repository.open(initialize=True) as session:
+        session.generation_store.bind(binding)
+
+    ready = service.status(RUN_ID)
+    assert ready.status == "ready"
+
+    with harness.repository.open(initialize=False) as session:
+        session.generation_store.reserve_attempt(
+            AttemptRecord(
+                effect_key="c" * 64,
+                attempt_number=1,
+                run_id=RUN_ID,
+                stage="script_parse",
+                variant="primary",
+                request_sha256="d" * 64,
+                reserved_input_tokens=10,
+                reserved_output_tokens=10,
+                started_at="2026-11-30T10:00:00+00:00",
+            )
+        )
+
+    with pytest.raises(StorageError):
+        service.status(RUN_ID)
+    with pytest.raises(StorageError):
+        service.resume(RUN_ID, ContinueRun())
+
+
+def test_completed_structured_run_replays_without_provider_or_settings(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    request = _structured_request(harness)
+    assert service.start(request).status == "completed"
+
+    def exploding():  # pragma: no cover - must not be called
+        raise AssertionError("completed replay must not build a provider")
+
+    replay = open_workflow_service(
+        harness.root, provider_factory=exploding, provider_backend="fixture"
+    )
+    assert replay.status(RUN_ID).status == "completed"
+    assert replay.start(request).status == "completed"
+    assert replay.usage(RUN_ID).generation_mode == "structured"
+
+
+def test_duplicate_structured_start_needs_no_settings_or_script(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    request = _structured_request(harness)
+    assert service.start(request).status == "completed"
+
+    # No provider factory, no env file, and the provider is disabled by default.
+    bare = open_workflow_service(harness.root)
+    assert bare.start(request).status == "completed"
+    assert provider.call_count == 3

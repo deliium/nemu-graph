@@ -232,6 +232,47 @@ def test_inherited_tracing_is_suppressed(tmp_path: Path, monkeypatch: pytest.Mon
     assert service.status(RUN_ID).status == "completed"
 
 
+def test_structured_start_suppresses_inherited_remote_tracing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+
+    root, revision_id = _published(tmp_path)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "sk-synthetic-test")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+
+    import langchain_core.tracers.langchain as tracer_module
+
+    def tripwire(*args: object, **kwargs: object) -> None:
+        raise AssertionError("structured runs must not attach a remote tracer")
+
+    monkeypatch.setattr(tracer_module.LangChainTracer, "__init__", tripwire)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    request = _request(
+        revision_id,
+        mode="comfyui",
+        develop_concept=True,
+        require_concept_approval=True,
+        generation_mode="structured",
+    )
+    paused = service.start(request)
+    assert paused.status == "interrupted"
+    assert paused.approval is not None
+    assert provider.call_count == 3
+    resumed = service.resume(
+        RUN_ID,
+        ApprovalResume(interrupt_id=paused.approval.interrupt_id, decision="approve"),
+    )
+    assert resumed.status == "completed"
+    assert provider.call_count == 3
+    assert service.usage(RUN_ID).generation_mode == "structured"
+
+
 def test_checkpoint_database_carries_no_effect_payloads(tmp_path: Path) -> None:
     root, revision_id = _published(tmp_path)
     service = open_workflow_service(root)
@@ -248,3 +289,32 @@ def test_checkpoint_database_carries_no_effect_payloads(tmp_path: Path) -> None:
     assert b'"marker"' not in checkpoint_bytes
     assert b"chapter_title" not in checkpoint_bytes
     assert payload
+
+
+def test_v1_runtime_database_remains_readable_and_resumable(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    request = _request(revision_id)
+    service = open_workflow_service(root)
+    assert service.start(request).status == "completed"
+
+    effects_path = root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects_path)
+    try:
+        for table in (
+            "workflow_generation_attempt",
+            "workflow_generation_result",
+            "workflow_generation_cache",
+            "workflow_generation_binding",
+        ):
+            connection.execute(f"DROP TABLE {table}")
+        connection.execute("PRAGMA user_version = 1")
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = open_workflow_service(root)
+    assert reopened.status(RUN_ID).status == "completed"
+    assert reopened.usage(RUN_ID).generation_mode is None
+    assert reopened.start(request).status == "completed"
+    assert reopened.status(RUN_ID).status == "completed"
+    assert reopened.usage(RUN_ID).generation_mode is None
