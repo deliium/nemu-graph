@@ -24,7 +24,13 @@ from nemu_graph.generation.stage_outputs import (
     PlanBeat,
 )
 
-StageName = Literal["script_parse", "narrative_plan", "continuity"]
+StageName = Literal[
+    "script_parse",
+    "narrative_plan",
+    "continuity",
+    "segment_unheaded_v1",
+    "plan_scene_v1",
+]
 
 FRAMING_TOKEN_ALLOWANCE = 64
 REPAIR_HINT_ALLOWANCE = 256
@@ -34,9 +40,16 @@ SPEC_VERSION = "1"
 class StageValidationError(ValueError):
     """A reply is well-formed JSON but violates the stage contract."""
 
-    def __init__(self, validation_class: str) -> None:
+    def __init__(
+        self,
+        validation_class: str,
+        *,
+        event_ids: tuple[int, ...] = (),
+    ) -> None:
         super().__init__(validation_class)
         self.validation_class = validation_class
+        # Local, unit-scoped event anchors for safe user-facing findings.
+        self.event_ids = event_ids
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +73,7 @@ class StageSpec:
     output_model: type[BaseModel]
     system_prompt: str
     normalize: Callable[[BaseModel, StageInput], BaseModel]
+    validate_normalized: Callable[[BaseModel, StageInput], None] | None = None
 
     def schema(self) -> bytes:
         return canonical_json_bytes(compact_schema(self.draft_model.model_json_schema()))

@@ -126,5 +126,14 @@ class ScriptSource:
     spans: tuple[ScriptSpan, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class MarkdownSource:
+    """The exact, validated bytes of one owned Markdown chapter."""
+
+    relative_path: str
+    sha256: str
+    data: bytes
+
+
 class RenderBackend(Protocol):
     def render(self, request: RenderRequest) -> RenderResult: ...

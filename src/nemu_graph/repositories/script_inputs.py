@@ -11,7 +11,7 @@ from pydantic import TypeAdapter, ValidationError
 from nemu_graph.domain.values import WorkspacePath
 from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
 from nemu_graph.repositories.workspace import Workspace, owned_path
-from nemu_graph.services.ports import ScriptSource, ScriptSpan
+from nemu_graph.services.ports import MarkdownSource, ScriptSource, ScriptSpan
 
 _LOGGER = logging.getLogger("nemu_graph.repositories.script_inputs")
 
@@ -86,4 +86,60 @@ def load_script_source(workspace: Workspace, relative_path: str) -> ScriptSource
     )
 
 
-__all__ = ["MAX_SCRIPT_BYTES", "MAX_SCRIPT_SPANS", "load_script_source"]
+__all__ = ["MAX_SCRIPT_BYTES", "MAX_SCRIPT_SPANS", "load_markdown_source", "load_script_source"]
+
+
+def load_markdown_source(workspace: Workspace, relative_path: str) -> MarkdownSource:
+    """Read one owned ``.md`` chapter without normalizing its bytes."""
+
+    relative, raw = _read_owned_text(workspace, relative_path, suffixes=frozenset({".md"}))
+    _LOGGER.debug(
+        "markdown input loaded",
+        extra={"event": "markdown_input_loaded", "operation": "load_markdown"},
+    )
+    return MarkdownSource(
+        relative_path=relative,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        data=raw,
+    )
+
+
+def _read_owned_text(
+    workspace: Workspace,
+    relative_path: str,
+    *,
+    suffixes: frozenset[str],
+) -> tuple[str, bytes]:
+    try:
+        relative = TypeAdapter(WorkspacePath).validate_python(relative_path)
+    except ValidationError:
+        raise InvalidDataError("script path is invalid") from None
+
+    pure = PurePosixPath(relative)
+    if pure.suffix not in suffixes or len(pure.parts) < 2 or pure.parts[0] != "scripts":
+        raise InvalidDataError("script path is not an allowed text file")
+    relative = pure.as_posix()
+
+    path = owned_path(workspace.root, relative)
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        raise NotFoundError("script file not found") from None
+    except OSError:
+        raise StorageError("script file could not be read") from None
+    if not path.is_file():
+        raise InvalidDataError("script file is not a regular file")
+    if status.st_size > MAX_SCRIPT_BYTES:
+        raise InvalidDataError("script file is too large")
+    try:
+        with path.open("rb") as script:
+            raw = script.read(MAX_SCRIPT_BYTES + 1)
+    except OSError:
+        raise StorageError("script file could not be read") from None
+    if len(raw) > MAX_SCRIPT_BYTES:
+        raise InvalidDataError("script file is too large")
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidDataError("script file is not UTF-8") from None
+    return relative, raw
