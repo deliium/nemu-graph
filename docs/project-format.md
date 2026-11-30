@@ -242,6 +242,42 @@ identical canonical bytes. Reading validates the artifact digest, provenance
 columns, and typed coverage/dialogue/page invariants before exposure. A corrupt
 or misbound row is a `storage_error`, never an empty plan or an older version.
 
+## Continuity artifact
+
+A visual-continuity artifact is also a runtime artifact. Authored evidence is a
+strict UTF-8 JSON document under `scripts/` (`schema_version: 1`) that names the
+exact published StoryPlan SHA-256, declares characters/traits, named costumes,
+recurring locations and props, then lists ordered observations and transitions
+anchored to `(event_id, event_sha256, ordinal)`. Optional `panel_bindings` map a
+real chapter panel UUID to one event; bindings are unique and nondecreasing along
+v2 page/reading order. Free-form prose, headings, and page geometry never become
+facts.
+
+Observations record authored values. Transitions record an explicit source or a
+decision UUID plus the same event anchor. Neither form claims that the engine
+interpreted prose. The engine accepts commands (`set`, `clear`) and typed slots:
+costume, presence, scene location, relative position, facing, prop custody, and
+location-scoped environment values. Immutable traits live only in declarations;
+changing one is a new document and a new run.
+
+The published `ContinuityArtifact` (schema `1`, recipe `1`) carries project,
+chapter, and base-revision IDs plus StoryPlan, storyboard, evidence, and catalog
+digests. It has no run ID, timestamp, renderer, configuration, or path. Scene
+entry/exit and bound-panel snapshots separate confirmed, missing, and disputed
+slots, scope subjects, inferred `UUID@version` candidates, and optional exact
+approved asset pins. Findings use fixed codes (for example
+`unexplained_costume_change`, `prop_custody_conflict`, `spatial_conflict`,
+`transition_precondition`, `panel_binding_missing`) with previous/current event
+anchors and a fixed remediation. A valid authored contradiction produces
+findings; malformed, stale, or oversized evidence never publishes.
+
+Approved Visual Bible pins are resolved only from the pinned revision: the latest
+entry per logical ID, status `approved`, an approved decision, and an exact
+subject version. A disputed costume suppresses its character's pins; absence of
+an approval is a valid text-only result; broken linkage is `storage_error`.
+`RenderRequest.continuity_references` is empty unless a caller explicitly opts
+in.
+
 ## Errors
 
 Stable categories:

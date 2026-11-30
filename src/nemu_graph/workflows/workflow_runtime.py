@@ -42,9 +42,11 @@ from nemu_graph.services.workflow_runs import (
     ArtifactPointer,
     CheckpointSummary,
     ContinueRun,
+    ContinuityResult,
     RunStatus,
     Stage,
     StageStatus,
+    StageUsage,
     StartWorkflow,
     StoryPlanResult,
     WorkflowRunService,
@@ -57,6 +59,7 @@ from nemu_graph.workflows.chapter_workflow import build_chapter_graph
 from nemu_graph.workflows.workflow_nodes import StageDeps, StubProducer
 from nemu_graph.workflows.workflow_state import (
     WorkflowState,
+    continuity_binding_digest,
     initialize_state,
     pointer_from_payload,
     validate_state_shape,
@@ -76,9 +79,15 @@ class SessionOpener(Protocol):
     ) -> AbstractContextManager[WorkflowSessionPort]: ...
 
 
-BindingFactory = Callable[[StartWorkflow, str | None], GenerationBinding]
+BindingFactory = Callable[[StartWorkflow, str | None], GenerationBinding | None]
 ProducerFactory = Callable[
-    [StartWorkflow, WorkflowSessionPort, str | None, CancellationToken | None],
+    [
+        StartWorkflow,
+        WorkflowSessionPort,
+        str | None,
+        str | None,
+        CancellationToken | None,
+    ],
     Mapping[Stage, StubProducer],
 ]
 
@@ -91,6 +100,7 @@ class WorkflowRuntime:
     binding_factory: BindingFactory | None = None
     producer_factory: ProducerFactory | None = None
     read_story_plan: Callable[..., StoryPlanResult] | None = None
+    read_continuity: Callable[..., ContinuityResult] | None = None
 
 
 def _config(run_id: UUID) -> dict[str, object]:
@@ -133,14 +143,19 @@ def _stage_names(names: object) -> tuple[str, ...]:
 
 
 def _binding_matches(values: Mapping[str, object], run: StartWorkflow) -> bool:
-    return (
+    if not (
         values.get("project_id") == str(run.project_id)
         and values.get("chapter_id") == str(run.chapter_id)
         and values.get("revision_id") == str(run.revision_id)
         and values.get("mode") == run.mode
         and values.get("develop_concept") == run.develop_concept
         and values.get("require_concept_approval") == run.require_concept_approval
-    )
+    ):
+        return False
+    expected = continuity_binding_digest(run)
+    if expected is None:
+        return True
+    return values.get("continuity_binding_sha256") == expected
 
 
 class LangGraphWorkflowRunService(WorkflowRunService):
@@ -154,6 +169,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         request: StartWorkflow,
         *,
         script_path: str | None = None,
+        continuity_input_path: str | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus:
         self._validate_project_binding(request)
@@ -174,12 +190,24 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             # settings or script bytes are needed.
             with self._runtime.open_session(initialize=False, migrate=True) as session:
                 self._require_generation_binding(session, request)
-                return self._start_with_session(session, request, script_path, cancellation)
+                return self._start_with_session(
+                    session,
+                    request,
+                    script_path,
+                    continuity_input_path,
+                    cancellation,
+                )
 
         binding = self._binding_for_start(request, script_path)
         with self._runtime.open_session(initialize=True, migrate=True) as session:
             session.run_store.register(request, binding=binding)
-            return self._start_with_session(session, request, script_path, cancellation)
+            return self._start_with_session(
+                session,
+                request,
+                script_path,
+                continuity_input_path,
+                cancellation,
+            )
 
     def _inspect_existing(self, run_id: UUID) -> StartWorkflow | None:
         try:
@@ -193,9 +221,10 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         session: WorkflowSessionPort,
         request: StartWorkflow,
         script_path: str | None,
+        continuity_input_path: str | None,
         cancellation: CancellationToken | None,
     ) -> WorkflowStatus:
-        graph = self._graph(session, request, script_path, cancellation)
+        graph = self._graph(session, request, script_path, continuity_input_path, cancellation)
         snapshot = _get_state(graph, _config(request.run_id))
         if _checkpoint_id(snapshot) is None and self._has_progress(session, request.run_id):
             raise StorageError("workflow progress exists without a checkpoint")
@@ -238,7 +267,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                     raise StorageError("workflow progress exists without a checkpoint")
                 return self._ready_status(run, history_limit)
 
-            graph = self._graph(session, run, None, None)
+            graph = self._graph(session, run, None, None, None)
             snapshot = _get_state(graph, _config(run_id))
             if _checkpoint_id(snapshot) is None and self._has_progress(session, run_id):
                 raise StorageError("workflow progress exists without a checkpoint")
@@ -250,6 +279,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         request: ApprovalResume | ContinueRun,
         *,
         script_path: str | None = None,
+        continuity_input_path: str | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus:
         run_id = canonical_uuid(run_id)
@@ -261,7 +291,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             if run.generation_mode == "story-plan" and isinstance(request, ApprovalResume):
                 raise WorkflowConflictError("story plan runs do not accept approvals")
             if session.checkpointer is not None:
-                graph = self._graph(session, run, script_path, cancellation)
+                graph = self._graph(session, run, script_path, continuity_input_path, cancellation)
                 return self._resume_with_graph(graph, run, request, session)
             if self._has_progress(session, run_id):
                 raise StorageError("workflow progress exists without a checkpoint")
@@ -271,7 +301,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         with self._runtime.open_session(initialize=True, migrate=True) as session:
             run = self._registered_run(session, run_id, descriptor)
             self._require_generation_binding(session, run)
-            graph = self._graph(session, run, script_path, cancellation)
+            graph = self._graph(session, run, script_path, continuity_input_path, cancellation)
             return self._resume_with_graph(graph, run, request, session)
 
     def usage(self, run_id: UUID) -> WorkflowUsage:
@@ -280,6 +310,20 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         with self._runtime.open_session(initialize=False, migrate=False) as session:
             run = self._registered_run(session, run_id, descriptor)
             self._require_generation_binding(session, run)
+            if run.generation_mode == "visual-continuity":
+                return WorkflowUsage(
+                    run_id=run_id,
+                    generation_mode="visual-continuity",
+                    stages=(
+                        StageUsage(
+                            stage="continuity",
+                            disposition="not_started",
+                            cache_hit=False,
+                            cache_lookup_ms=None,
+                            completeness="unavailable",
+                        ),
+                    ),
+                )
             binding = session.generation_store.get_binding(run_id)
             attempts = session.generation_store.attempts_for_run(run_id)
             results = session.generation_store.results_for_run(run_id)
@@ -312,6 +356,15 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if self._runtime.read_story_plan is None:
             raise StorageError("story plan reads are not configured")
         return self._runtime.read_story_plan(run_id=run_id, plan_id=plan_id)
+
+    def continuity(
+        self,
+        *,
+        run_id: UUID,
+    ) -> ContinuityResult:
+        if self._runtime.read_continuity is None:
+            raise StorageError("continuity reads are not configured")
+        return self._runtime.read_continuity(run_id=run_id)
 
     def _resume_with_graph(
         self,
@@ -403,11 +456,13 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         request: StartWorkflow,
         script_path: str | None,
     ) -> GenerationBinding | None:
+        if request.generation_mode == "visual-continuity":
+            return None
         factory = self._runtime.binding_factory
         if factory is None:
             raise StorageError("workflow generation binding is not configured")
         binding = factory(request, script_path)
-        if binding.generation_mode != request.generation_mode:
+        if binding is None or binding.generation_mode != request.generation_mode:
             raise StorageError("generation binding does not match the run")
         return binding
 
@@ -417,6 +472,12 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         run: StartWorkflow,
     ) -> GenerationBinding | None:
         binding = session.generation_store.get_binding(run.run_id)
+        if run.generation_mode == "visual-continuity":
+            if binding is not None:
+                raise StorageError("continuity runs do not use a generation binding")
+            if run.continuity is None:
+                raise StorageError("continuity inputs are missing")
+            return None
         if binding is not None and binding.generation_mode != run.generation_mode:
             raise StorageError("generation binding does not match the run")
         if run.generation_mode in ("structured", "story-plan"):
@@ -435,6 +496,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             or session.story_plan_store.has_plan(run_id)
             or session.story_plan_store.get_parse(run_id) is not None
             or session.story_plan_store.get_failure(run_id) is not None
+            or session.continuity_store.has_publication(run_id)
         )
 
     def _graph(
@@ -442,18 +504,21 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         session: WorkflowSessionPort,
         run: StartWorkflow,
         script_path: str | None,
+        continuity_input_path: str | None,
         cancellation: CancellationToken | None,
     ) -> object:
         if session.checkpointer is None:
             raise StorageError("workflow checkpoint storage is unavailable")
         producers: dict[Stage, StubProducer] = dict(self._runtime.producers)
         binding = None
-        if run.generation_mode in ("structured", "story-plan"):
+        if run.generation_mode in ("structured", "story-plan", "visual-continuity"):
             binding = self._require_generation_binding(session, run)
             factory = self._runtime.producer_factory
             if factory is None:
                 raise StorageError("structured generation is not configured")
-            producers.update(factory(run, session, script_path, cancellation))
+            producers.update(
+                factory(run, session, script_path, continuity_input_path, cancellation)
+            )
         deps = StageDeps(
             request=run,
             reader=self._runtime.open_reader(),
@@ -461,6 +526,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             producers=producers,
             generation_binding=binding,
             story_plan=session.story_plan_store,
+            continuity=session.continuity_store,
         )
         return build_chapter_graph(deps, session.checkpointer)
 
@@ -498,6 +564,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         }
         if session is not None:
             self._validate_story_plan_completion(session, run, values, artifact_refs)
+            self._validate_continuity_completion(session, run, values, artifact_refs)
         warning_codes = tuple(str(code) for code in values.get("warning_codes", []))
         outcome = str(values.get("outcome", "running"))
         interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
@@ -596,6 +663,34 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if plan_info.get("plan_id") != reference.plan_id:
             raise StorageError("story plan receipt does not match its association")
         session.story_plan_store.get_by_id(reference.plan_id)
+
+    def _validate_continuity_completion(
+        self,
+        session: WorkflowSessionPort,
+        run: StartWorkflow,
+        values: Mapping[str, object],
+        artifact_refs: Mapping[Stage, ArtifactPointer],
+    ) -> None:
+        if run.generation_mode != "visual-continuity":
+            return
+        if values.get("outcome") != "completed":
+            return
+        published = session.continuity_store.get_for_run(run.run_id)
+        if published is None:
+            raise StorageError("continuity publication is missing")
+        pointer = artifact_refs.get("continuity")
+        if pointer is None:
+            raise StorageError("continuity receipt is missing")
+        if pointer.revision_id != run.revision_id:
+            raise StorageError("continuity receipt revision does not match")
+        receipt = session.effect_store.get_by_artifact(
+            run.run_id, pointer.revision_id, pointer.artifact_id
+        )
+        if receipt.stage != "continuity" or receipt.effect_key != published.effect_key:
+            raise StorageError("continuity receipt does not match its publication")
+        marker = receipt.decoded()
+        if marker.get("continuity_id") != published.continuity_id:
+            raise StorageError("continuity marker does not match its publication")
 
     def _ready_status(
         self,

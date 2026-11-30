@@ -135,5 +135,14 @@ class MarkdownSource:
     data: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class ContinuitySource:
+    """The exact, validated bytes of one owned continuity evidence document."""
+
+    relative_path: str
+    sha256: str
+    data: bytes
+
+
 class RenderBackend(Protocol):
     def render(self, request: RenderRequest) -> RenderResult: ...

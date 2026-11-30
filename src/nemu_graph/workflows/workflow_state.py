@@ -6,8 +6,10 @@ status, reference pointers, bounded warnings, and a retry budget are stored.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Literal, TypedDict
 
+from nemu_graph.services.workflow_effects import canonical_json_bytes
 from nemu_graph.services.workflow_runs import (
     MAX_WARNING_CODES,
     STAGES,
@@ -52,6 +54,7 @@ class WorkflowState(TypedDict, total=False):
     retries_remaining: int
     outcome: WorkflowOutcome
     error_code: str | None
+    continuity_binding_sha256: str | None
 
 
 def pointer_payload(pointer: ArtifactPointer) -> ArtifactPointerDict:
@@ -70,8 +73,36 @@ def pointer_from_payload(payload: ArtifactPointerDict) -> ArtifactPointer:
     )
 
 
+def continuity_binding_digest(request: StartWorkflow) -> str | None:
+    """Derive the checkpoint-safe selector digest for a continuity run."""
+
+    inputs = request.continuity
+    if request.generation_mode != "visual-continuity" or inputs is None:
+        return None
+    payload = {
+        "schema_version": 1,
+        "run_id": str(request.run_id),
+        "project_id": str(request.project_id),
+        "chapter_id": str(request.chapter_id),
+        "revision_id": str(request.revision_id),
+        "story_plan_run_id": str(inputs.story_plan_run_id),
+        "story_plan_id": inputs.story_plan_id,
+        "input_sha256": inputs.input_sha256,
+        "storyboard_sha256": inputs.storyboard_sha256,
+        "catalog_sha256": inputs.catalog_sha256,
+        "recipe_version": inputs.recipe_version,
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
 def initial_stage_statuses(request: StartWorkflow) -> dict[Stage, StageStatus]:
     statuses: dict[Stage, StageStatus] = {stage: "pending" for stage in STAGES}
+    if request.generation_mode == "visual-continuity":
+        for stage in STAGES:
+            statuses[stage] = "skipped"
+        statuses["load"] = "pending"
+        statuses["continuity"] = "pending"
+        return statuses
     if not request.develop_concept:
         statuses["concept"] = "skipped"
     if not request.require_concept_approval:
@@ -96,7 +127,7 @@ def initial_warning_codes(request: StartWorkflow) -> list[str]:
 def initialize_state(request: StartWorkflow) -> WorkflowState:
     """Build the first checkpoint value for a registered run."""
 
-    return WorkflowState(
+    state = WorkflowState(
         schema_version=WORKFLOW_STATE_SCHEMA_VERSION,
         project_id=str(request.project_id),
         chapter_id=str(request.chapter_id),
@@ -111,6 +142,10 @@ def initialize_state(request: StartWorkflow) -> WorkflowState:
         outcome="running",
         error_code=None,
     )
+    digest = continuity_binding_digest(request)
+    if digest is not None:
+        state["continuity_binding_sha256"] = digest
+    return state
 
 
 def with_warning(existing: list[str], code: str) -> list[str]:

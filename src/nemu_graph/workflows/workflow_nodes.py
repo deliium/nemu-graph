@@ -26,6 +26,7 @@ from nemu_graph.errors import (
 )
 from nemu_graph.services.workflow_effects import (
     MAX_EFFECT_PAYLOAD_BYTES,
+    ContinuityStore,
     EffectReceipt,
     GenerationBinding,
     StoryPlanStore,
@@ -72,7 +73,11 @@ _STAGE_PREREQUISITES: dict[Stage, tuple[Stage, ...]] = {
 _NON_ARTIFACT_STAGES: frozenset[Stage] = frozenset({"load", "concept_approval"})
 
 
-def _prerequisites(stage: Stage, state: WorkflowState) -> tuple[Stage, ...]:
+def _prerequisites(
+    stage: Stage,
+    state: WorkflowState,
+    request: StartWorkflow,
+) -> tuple[Stage, ...]:
     """Return the declared upstream stages, including selected branches.
 
     ``direction`` consumes the optional concept (and requires a completed
@@ -81,6 +86,8 @@ def _prerequisites(stage: Stage, state: WorkflowState) -> tuple[Stage, ...]:
     effect key bind every artifact the stage actually reads.
     """
 
+    if request.generation_mode == "visual-continuity" and stage == "continuity":
+        return ("load",)
     if stage == "direction":
         required: list[Stage] = ["continuity"]
         if state.get("develop_concept"):
@@ -135,6 +142,7 @@ class StageDeps:
     producers: Mapping[Stage, StubProducer]
     generation_binding: GenerationBinding | None = None
     story_plan: StoryPlanStore | None = None
+    continuity: ContinuityStore | None = None
 
 
 def _marker(
@@ -280,6 +288,18 @@ def _validate_marker(
                 raise InvalidDataError("producer marker does not match its stage contract")
             if not isinstance(plan.get("plan_id"), str):
                 raise InvalidDataError("producer marker does not match its stage contract")
+        elif kind == "visual_continuity_v1":
+            if stage != "continuity" or request.generation_mode != "visual-continuity":
+                raise InvalidDataError("producer marker does not match its stage contract")
+            continuity_id = marker.get("continuity_id")
+            if (
+                not isinstance(continuity_id, str)
+                or len(continuity_id) != 64
+                or any(character not in "0123456789abcdef" for character in continuity_id)
+            ):
+                raise InvalidDataError("producer marker does not match its stage contract")
+            if marker.get("continuity_schema_version") != 1:
+                raise InvalidDataError("producer marker does not match its stage contract")
     else:
         raise InvalidDataError("producer marker does not match its stage contract")
     expected = {
@@ -346,7 +366,12 @@ class StageNodes:
 
     def _require_prerequisites(self, stage: Stage, state: WorkflowState) -> None:
         statuses = state.get("stage_statuses", {})
-        for prerequisite in _prerequisites(stage, state):
+        request = self._deps.request
+        if request.generation_mode == "visual-continuity" and stage == "continuity":
+            if statuses.get("load") != "done":
+                raise InvalidDataError("workflow prerequisite is not complete")
+            return
+        for prerequisite in _prerequisites(stage, state, request):
             status = statuses.get(prerequisite)
             if status not in ("done", "skipped"):
                 raise InvalidDataError("workflow prerequisite is not complete")
@@ -359,7 +384,7 @@ class StageNodes:
         statuses = state.get("stage_statuses", {})
         pointers = state.get("artifact_refs", {})
         receipts: list[EffectReceipt] = []
-        for prerequisite in _prerequisites(stage, state):
+        for prerequisite in _prerequisites(stage, state, self._deps.request):
             if prerequisite in _NON_ARTIFACT_STAGES or statuses.get(prerequisite) == "skipped":
                 continue
             pointer_payload_value = pointers.get(prerequisite)
@@ -428,35 +453,6 @@ class StageNodes:
             },
         )
 
-        try:
-            existing = self._deps.effects.get_by_key(effect_key)
-            if existing is not None:
-                _validate_marker(
-                    existing.decoded(),
-                    stage=stage,
-                    request=self._deps.request,
-                    storyboard_sha256=storyboard_sha256,
-                    upstream=upstream,
-                )
-                self._validate_story_plan_backing(stage, existing)
-        except NemuError as error:
-            return self._fail(state, stage, error.code)
-        if existing is not None:
-            _LOGGER.debug(
-                "workflow effect reused",
-                extra={
-                    "event": "workflow_effect_reused",
-                    "run_id": str(self._deps.request.run_id),
-                    "stage": stage,
-                    "artifact_id": str(existing.artifact_id),
-                },
-            )
-            return self._mark_done(state, stage, existing.pointer())
-
-        producer = self._deps.producers.get(stage)
-        if producer is None:
-            return self._fail(state, stage, "producer_registry_incomplete")
-
         context = StageContext(
             stage=stage,
             request=self._deps.request,
@@ -475,6 +471,44 @@ class StageNodes:
                 for receipt in receipts
             ),
         )
+
+        try:
+            existing = self._deps.effects.get_by_key(effect_key)
+            if existing is not None:
+                _validate_marker(
+                    existing.decoded(),
+                    stage=stage,
+                    request=self._deps.request,
+                    storyboard_sha256=storyboard_sha256,
+                    upstream=upstream,
+                )
+                self._validate_story_plan_backing(stage, existing)
+                self._validate_continuity_backing(stage, existing)
+        except NemuError as error:
+            return self._fail(state, stage, error.code)
+        if existing is not None:
+            _LOGGER.debug(
+                "workflow effect reused",
+                extra={
+                    "event": "workflow_effect_reused",
+                    "run_id": str(self._deps.request.run_id),
+                    "stage": stage,
+                    "artifact_id": str(existing.artifact_id),
+                },
+            )
+            return self._mark_done(state, stage, existing.pointer())
+
+        if stage == "continuity" and self._deps.request.generation_mode == "visual-continuity":
+            try:
+                recovered = self._recover_continuity_publication(state, context, effect_key)
+            except NemuError as error:
+                return self._fail(state, stage, error.code)
+            if recovered is not None:
+                return recovered
+
+        producer = self._deps.producers.get(stage)
+        if producer is None:
+            return self._fail(state, stage, "producer_registry_incomplete")
         try:
             payload = producer(context, tuple(receipt.decoded() for receipt in receipts))
             marker = _validate_marker(
@@ -515,6 +549,13 @@ class StageNodes:
             ):
                 # The artifact is committed; only its acknowledgment is missing.
                 # Surface recoverable uncertainty instead of a terminal failure.
+                self._raise_interrupted(stage)
+            if (
+                stage == "continuity"
+                and self._deps.request.generation_mode == "visual-continuity"
+                and self._deps.continuity is not None
+                and self._deps.continuity.has_publication(self._deps.request.run_id)
+            ):
                 self._raise_interrupted(stage)
             return self._fail(state, stage, error.code)
 
@@ -560,6 +601,76 @@ class StageNodes:
                 raise StorageError("story plan association does not match its receipt")
             store.get_by_id(reference.plan_id)
 
+    def _validate_continuity_backing(self, stage: Stage, receipt: EffectReceipt) -> None:
+        if self._deps.request.generation_mode != "visual-continuity" or stage != "continuity":
+            return
+        store = self._deps.continuity
+        if store is None:
+            raise StorageError("continuity storage is unavailable")
+        marker = receipt.decoded()
+        published = store.get_for_run(self._deps.request.run_id)
+        if published is None:
+            raise StorageError("continuity publication is missing")
+        if (
+            marker.get("continuity_id") != published.continuity_id
+            or marker.get("continuity_schema_version") != published.schema_version
+        ):
+            raise StorageError("continuity marker does not match its publication")
+
+    def _recover_continuity_publication(
+        self,
+        struct_state: WorkflowState,
+        context: StageContext,
+        effect_key: str,
+    ) -> WorkflowState | None:
+        store = self._deps.continuity
+        if store is None:
+            raise StorageError("continuity storage is unavailable")
+        published = store.get_for_run(context.request.run_id)
+        if published is None:
+            return None
+        if published.effect_key != effect_key:
+            raise StorageError("continuity publication does not match its effect key")
+        marker = _marker(
+            context,
+            kind="visual_continuity_v1",
+            extra={
+                "continuity_id": published.continuity_id,
+                "continuity_schema_version": published.schema_version,
+            },
+        )
+        _validate_marker(
+            marker,
+            stage="continuity",
+            request=context.request,
+            storyboard_sha256=context.storyboard_sha256,
+            upstream=context.upstream,
+        )
+        encoded = canonical_json_bytes(marker)
+        receipt = EffectReceipt(
+            effect_key=effect_key,
+            artifact_id=derive_artifact_id(effect_key),
+            run_id=context.request.run_id,
+            revision_id=context.request.revision_id,
+            stage="continuity",
+            payload_sha256=hashlib.sha256(encoded).hexdigest(),
+            payload=encoded,
+        )
+        try:
+            stored = self._deps.effects.put(receipt)
+        except NemuError:
+            self._raise_interrupted("continuity")
+        _LOGGER.debug(
+            "continuity publication recovered",
+            extra={
+                "event": "continuity_replayed",
+                "run_id": str(context.request.run_id),
+                "stage": "continuity",
+                "artifact_id": published.continuity_id,
+            },
+        )
+        return self._mark_done(struct_state, "continuity", stored.pointer())
+
     def _mark_done(
         self,
         state: WorkflowState,
@@ -574,6 +685,9 @@ class StageNodes:
             "stage_statuses": statuses,
             "artifact_refs": pointers,
         }
+        if stage == "continuity" and self._deps.request.generation_mode == "visual-continuity":
+            update["outcome"] = "completed"
+            return update
         if stage == "export" or (
             stage == "narrative_plan" and self._deps.request.generation_mode == "story-plan"
         ):

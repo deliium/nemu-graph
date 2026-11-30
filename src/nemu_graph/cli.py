@@ -34,7 +34,9 @@ from nemu_graph.transport.workflow_runtime import (
     StoryPlanOptions,
     WorkflowStatus,
     WorkflowUsage,
+    build_continuity_run_inputs,
     open_workflow_service,
+    read_continuity,
     read_story_plan,
 )
 
@@ -46,6 +48,8 @@ _VALIDATION_CODES = frozenset(
         "not_found",
         "workflow_conflict",
         "story_plan_not_ready",
+        "continuity_not_ready",
+        "continuity_output_limit",
         "generation_input_too_large",
     }
 )
@@ -103,9 +107,12 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     )
     start.add_argument(
         "--generation",
-        choices=("offline", "structured", "story-plan"),
+        choices=("offline", "structured", "story-plan", "visual-continuity"),
         default="offline",
-        help="offline stubs, bounded structured LLM stages, or a planning-only story plan",
+        help=(
+            "offline stubs, bounded structured LLM stages, a planning-only story plan, "
+            "or deterministic visual continuity over a published story plan"
+        ),
     )
     start.add_argument(
         "--script-path",
@@ -133,6 +140,18 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
         default=None,
         metavar="N",
         help="story-plan page budget 1-100 (default: 12)",
+    )
+    start.add_argument(
+        "--story-plan-run",
+        default=None,
+        metavar="UUID",
+        help="published story-planning run selected by visual continuity",
+    )
+    start.add_argument(
+        "--continuity-input",
+        default=None,
+        metavar="PATH",
+        help="explicit continuity evidence JSON under scripts/",
     )
     start.add_argument(
         "--env-file",
@@ -177,6 +196,12 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
         help="explicit script under scripts/ when parsing is still unresolved",
     )
     resume.add_argument(
+        "--continuity-input",
+        default=None,
+        metavar="PATH",
+        help="explicit continuity evidence JSON under scripts/ for uncommitted analysis",
+    )
+    resume.add_argument(
         "--env-file",
         type=Path,
         default=None,
@@ -196,6 +221,13 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     selection = story_plan.add_mutually_exclusive_group(required=True)
     selection.add_argument("--run-id", metavar="UUID")
     selection.add_argument("--plan-id", metavar="SHA256")
+
+    continuity = commands.add_parser(
+        "continuity",
+        help="read one published continuity artifact without a provider or saver",
+    )
+    continuity.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    continuity.add_argument("--run-id", required=True, metavar="UUID")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -254,6 +286,23 @@ def _emit_status(status: WorkflowStatus) -> None:
 
 def _emit_usage(usage: WorkflowUsage) -> None:
     print(json.dumps(usage.to_dict(), ensure_ascii=False, sort_keys=True))
+
+
+def _continuity_diagnostic(code: str, log_level: str) -> int:
+    configure_logging(log_level)
+    _LOGGER.warning(
+        "continuity command failed",
+        extra={
+            "event": "continuity_failed",
+            "command": "continuity",
+            "error_code": code,
+        },
+    )
+    print(
+        json.dumps({"error_code": code}, ensure_ascii=False, sort_keys=True),
+        file=sys.stderr,
+    )
+    return 2 if code in _VALIDATION_CODES else 1
 
 
 def _story_plan_diagnostic(
@@ -377,6 +426,20 @@ def _workflow(args: argparse.Namespace) -> int:
         if args.workflow_command == "start":
             if args.generation == "offline" and args.script_path is not None:
                 raise InvalidDataError("--script-path requires --generation structured")
+            if args.generation == "visual-continuity":
+                if args.story_plan_run is None or args.continuity_input is None:
+                    raise InvalidDataError("--story-plan-run and --continuity-input are required")
+                if (
+                    args.script_path is not None
+                    or args.concept
+                    or args.require_concept_approval
+                    or args.scene_boundaries is not None
+                    or args.scene_boundary_line is not None
+                    or args.max_pages is not None
+                ):
+                    raise InvalidDataError("continuity mode rejects other run selectors")
+            elif args.story_plan_run is not None or args.continuity_input is not None:
+                raise InvalidDataError("continuity flags require --generation visual-continuity")
             options: StoryPlanOptions | None = None
             if args.generation == "story-plan":
                 options = StoryPlanOptions(
@@ -394,6 +457,16 @@ def _workflow(args: argparse.Namespace) -> int:
                 args.project_root,
                 env_file=args.env_file,
             )
+            continuity = None
+            if args.generation == "visual-continuity":
+                story_plan_run = args.story_plan_run
+                continuity_input = args.continuity_input
+                assert story_plan_run is not None and continuity_input is not None
+                continuity = build_continuity_run_inputs(
+                    args.project_root,
+                    story_plan_run_id=_uuid(story_plan_run),
+                    continuity_input_path=continuity_input,
+                )
             start_request = StartWorkflow(
                 run_id=_uuid(args.run_id),
                 project_id=_uuid(args.project_id),
@@ -405,11 +478,13 @@ def _workflow(args: argparse.Namespace) -> int:
                 retry_budget=args.retry_budget,
                 generation_mode=args.generation,
                 story_options=options,
+                continuity=continuity,
             )
             try:
                 status = service.start(
                     start_request,
                     script_path=args.script_path,
+                    continuity_input_path=args.continuity_input,
                     cancellation=token,
                 )
             except NemuError as error:
@@ -442,9 +517,18 @@ def _workflow(args: argparse.Namespace) -> int:
                 return _story_plan_diagnostic(error.code, (), False, args.log_level)
             except NemuError as error:
                 return _story_plan_diagnostic(error.code, (), False, args.log_level)
-            print(
-                json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True)
-            )
+            print(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.workflow_command == "continuity":
+            try:
+                continuity_result = read_continuity(
+                    args.project_root,
+                    run_id=_uuid(args.run_id),
+                )
+            except NemuError as error:
+                return _continuity_diagnostic(error.code, args.log_level)
+            print(json.dumps(continuity_result.to_dict(), ensure_ascii=False, sort_keys=True))
             return 0
 
         if args.workflow_command == "status":
@@ -477,6 +561,7 @@ def _workflow(args: argparse.Namespace) -> int:
                 _uuid(args.run_id),
                 resume_request,
                 script_path=args.script_path,
+                continuity_input_path=args.continuity_input,
                 cancellation=token,
             )
             if token.is_cancelled():

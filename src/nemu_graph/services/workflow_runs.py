@@ -6,11 +6,17 @@ libraries so that a CLI or a future editor adapter can share them.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import UUID
 
+from nemu_graph.domain.continuity import (
+    CONTINUITY_RECIPE_VERSION,
+    CONTINUITY_SCHEMA_VERSION,
+    ContinuityArtifactV1,
+)
 from nemu_graph.domain.execution import CancellationToken
 from nemu_graph.domain.story_plan import StoryPlan, StoryPlanOptions
 from nemu_graph.errors import InvalidDataError
@@ -38,7 +44,8 @@ Stage = Literal[
 StageStatus = Literal["pending", "done", "skipped", "retry_pending", "failed", "rejected"]
 RunStatus = Literal["ready", "interrupted", "recoverable", "completed", "rejected", "failed"]
 WorkflowMode = Literal["structural", "comfyui"]
-GenerationMode = Literal["offline", "structured", "story-plan"]
+GenerationMode = Literal["offline", "structured", "story-plan", "visual-continuity"]
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 StoryPlanUnitKind = Literal["segmentation", "scene"]
 ApprovalDecision = Literal["approve", "reject"]
 UsageDisposition = Literal[
@@ -107,6 +114,32 @@ class ArtifactPointer:
 
 
 @dataclass(frozen=True, slots=True)
+class ContinuityRunInputs:
+    """Immutable selectors binding one continuity run to its pinned inputs."""
+
+    story_plan_run_id: UUID
+    story_plan_id: str
+    input_sha256: str
+    storyboard_sha256: str
+    catalog_sha256: str
+    recipe_version: int = CONTINUITY_RECIPE_VERSION
+
+    def __post_init__(self) -> None:
+        canonical_uuid(self.story_plan_run_id)
+        for name in (
+            "story_plan_id",
+            "input_sha256",
+            "storyboard_sha256",
+            "catalog_sha256",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not _SHA256.fullmatch(value):
+                raise InvalidDataError("continuity input digest is invalid")
+        if type(self.recipe_version) is not int or self.recipe_version != CONTINUITY_RECIPE_VERSION:
+            raise InvalidDataError("continuity recipe version is unsupported")
+
+
+@dataclass(frozen=True, slots=True)
 class StartWorkflow:
     """Immutable caller inputs for one chapter run."""
 
@@ -120,13 +153,19 @@ class StartWorkflow:
     retry_budget: int = 1
     generation_mode: GenerationMode = "offline"
     story_options: StoryPlanOptions | None = None
+    continuity: ContinuityRunInputs | None = None
 
     def __post_init__(self) -> None:
         for name in ("run_id", "project_id", "chapter_id", "revision_id"):
             canonical_uuid(getattr(self, name))
         if self.mode not in ("structural", "comfyui"):
             raise InvalidDataError("workflow mode is invalid")
-        if self.generation_mode not in ("offline", "structured", "story-plan"):
+        if self.generation_mode not in (
+            "offline",
+            "structured",
+            "story-plan",
+            "visual-continuity",
+        ):
             raise InvalidDataError("generation mode is invalid")
         if type(self.develop_concept) is not bool:
             raise InvalidDataError("concept selector is invalid")
@@ -143,8 +182,19 @@ class StartWorkflow:
                 raise InvalidDataError("story plan mode requires structural composition")
             if self.develop_concept or self.require_concept_approval:
                 raise InvalidDataError("story plan mode forbids concept selectors")
+            if self.continuity is not None:
+                raise InvalidDataError("continuity inputs require the continuity mode")
         elif self.story_options is not None:
             raise InvalidDataError("story plan options require the story-plan mode")
+        if self.generation_mode == "visual-continuity":
+            if self.mode != "structural":
+                raise InvalidDataError("continuity mode requires structural composition")
+            if self.develop_concept or self.require_concept_approval:
+                raise InvalidDataError("continuity mode forbids concept selectors")
+            if self.continuity is None:
+                raise InvalidDataError("continuity inputs are required")
+        elif self.continuity is not None:
+            raise InvalidDataError("continuity inputs require the continuity mode")
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,7 +343,9 @@ class WorkflowUsage:
         if self.units:
             payload["units"] = [
                 row.to_dict()
-                for row in sorted(self.units, key=lambda row: (order.get(row.stage, len(order)), row.slot))
+                for row in sorted(
+                    self.units, key=lambda row: (order.get(row.stage, len(order)), row.slot)
+                )
             ]
         return payload
 
@@ -396,6 +448,21 @@ class StoryPlanResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ContinuityResult:
+    """One independently readable published continuity artifact."""
+
+    continuity_id: str
+    schema_version: int = CONTINUITY_SCHEMA_VERSION
+    artifact: ContinuityArtifactV1 = field(kw_only=True)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "continuity_id": self.continuity_id,
+            "continuity": self.artifact.model_dump(mode="json"),
+        }
+
+
 class WorkflowRunService(Protocol):
     """Reusable in-process service surface for callers such as the CLI."""
 
@@ -404,6 +471,7 @@ class WorkflowRunService(Protocol):
         request: StartWorkflow,
         *,
         script_path: str | None = None,
+        continuity_input_path: str | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus: ...
 
@@ -415,6 +483,7 @@ class WorkflowRunService(Protocol):
         request: ApprovalResume | ContinueRun,
         *,
         script_path: str | None = None,
+        continuity_input_path: str | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus: ...
 
@@ -427,6 +496,12 @@ class WorkflowRunService(Protocol):
         plan_id: str | None = None,
     ) -> StoryPlanResult: ...
 
+    def continuity(
+        self,
+        *,
+        run_id: UUID,
+    ) -> ContinuityResult: ...
+
 
 __all__ = [
     "ApprovalDecision",
@@ -436,6 +511,8 @@ __all__ = [
     "AttemptUsage",
     "CheckpointSummary",
     "ContinueRun",
+    "ContinuityResult",
+    "ContinuityRunInputs",
     "ARTIFACT_STAGES",
     "GenerationMode",
     "MAX_HISTORY_LIMIT",

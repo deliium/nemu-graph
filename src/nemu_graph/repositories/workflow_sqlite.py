@@ -24,6 +24,12 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+from nemu_graph.domain.continuity import (
+    ContinuityArtifactV1,
+    continuity_artifact_digest,
+    decode_continuity_artifact,
+    encode_continuity_artifact,
+)
 from nemu_graph.domain.story_plan import (
     STORY_PLAN_SCHEMA_VERSION,
     StoryPlan,
@@ -42,6 +48,8 @@ from nemu_graph.errors import (
 )
 from nemu_graph.repositories.workspace import owned_path
 from nemu_graph.services.workflow_effects import (
+    CONTINUITY_RECIPE_REVISION,
+    GENERATION_CONTINUITY_STORAGE_VERSION,
     GENERATION_LEDGER_STORAGE_VERSION,
     GENERATION_METRICS_STORAGE_VERSION,
     GENERATION_STAGE_STORAGE_VERSION,
@@ -50,6 +58,7 @@ from nemu_graph.services.workflow_effects import (
     MAX_STORY_PLAN_ARTIFACT_BYTES,
     STORAGE_SCHEMA_VERSION,
     AttemptRecord,
+    ContinuityRunInputs,
     EffectReceipt,
     GenerationBinding,
     GenerationCache,
@@ -57,6 +66,7 @@ from nemu_graph.services.workflow_effects import (
     GenerationResult,
     GenerationStageStart,
     GenerationUnitRecord,
+    PublishedContinuity,
     RetryReason,
     Stage,
     StartWorkflow,
@@ -65,6 +75,7 @@ from nemu_graph.services.workflow_effects import (
     StoryPlanRef,
     canonical_json_bytes,
     canonical_uuid,
+    compute_effect_key,
     decode_payload,
 )
 
@@ -76,6 +87,7 @@ _DATABASE_TIMEOUT_MS = 5000
 _RUN_SCHEMA_VERSION = 1
 _RUN_SCHEMA_VERSION_STRUCTURED = 2
 _RUN_SCHEMA_VERSION_STORY_PLAN = 3
+_RUN_SCHEMA_VERSION_CONTINUITY = 4
 
 _EFFECTS_SCHEMA = (
     """
@@ -259,6 +271,26 @@ _STORY_PLAN_SCHEMA = (
 )
 
 
+_CONTINUITY_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_continuity_artifact (
+        continuity_id TEXT NOT NULL PRIMARY KEY,
+        schema_version INTEGER NOT NULL,
+        payload BLOB NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_continuity_publication (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        effect_key TEXT NOT NULL UNIQUE,
+        continuity_id TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id),
+        FOREIGN KEY (continuity_id) REFERENCES workflow_continuity_artifact(continuity_id)
+    )
+    """,
+)
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowPaths:
     gate: Path
@@ -348,13 +380,7 @@ def _validate_effects_schema(connection: sqlite3.Connection) -> int:
     if row is None:
         raise StorageError("workflow effects schema is missing")
     version = int(row[0])
-    if version not in (
-        1,
-        GENERATION_LEDGER_STORAGE_VERSION,
-        GENERATION_STAGE_STORAGE_VERSION,
-        GENERATION_METRICS_STORAGE_VERSION,
-        STORAGE_SCHEMA_VERSION,
-    ):
+    if version < 1 or version > STORAGE_SCHEMA_VERSION:
         raise StorageError("workflow effects schema version is unsupported")
     return version
 
@@ -368,6 +394,7 @@ def _initialize_effects(connection: sqlite3.Connection) -> None:
                 *_GENERATION_SCHEMA,
                 _STAGE_START_SCHEMA,
                 *_STORY_PLAN_SCHEMA,
+                *_CONTINUITY_SCHEMA,
             ):
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
@@ -404,11 +431,7 @@ def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
                     connection.execute(
                         "ALTER TABLE workflow_generation_result ADD COLUMN elapsed_ms INTEGER"
                     )
-            if (
-                GENERATION_STAGE_STORAGE_VERSION
-                <= version
-                < GENERATION_STORY_PLAN_STORAGE_VERSION
-            ):
+            if GENERATION_STAGE_STORAGE_VERSION <= version < GENERATION_STORY_PLAN_STORAGE_VERSION:
                 _rebuild_stage_start_for_units(connection)
             if not _has_column(connection, "workflow_generation_binding", "story_options_json"):
                 connection.execute(
@@ -422,6 +445,9 @@ def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
                 )
             if version < GENERATION_STORY_PLAN_STORAGE_VERSION:
                 for statement in _STORY_PLAN_SCHEMA:
+                    connection.execute(statement)
+            if version < GENERATION_CONTINUITY_STORAGE_VERSION:
+                for statement in _CONTINUITY_SCHEMA:
                     connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
@@ -443,8 +469,7 @@ def _rebuild_stage_start_for_units(connection: sqlite3.Connection) -> None:
     if _has_column(connection, "workflow_generation_stage_start", "unit_slot"):
         return
     connection.execute(
-        "ALTER TABLE workflow_generation_stage_start "
-        "RENAME TO workflow_generation_stage_start_v4"
+        "ALTER TABLE workflow_generation_stage_start RENAME TO workflow_generation_stage_start_v4"
     )
     connection.execute(_STAGE_START_SCHEMA)
     connection.execute(
@@ -485,6 +510,8 @@ def _has_any_progress(connection: sqlite3.Connection, schema_version: int) -> bo
             " UNION ALL SELECT 1 FROM workflow_story_plan_run"
             " UNION ALL SELECT 1 FROM workflow_story_plan_failure"
         )
+    if schema_version >= GENERATION_CONTINUITY_STORAGE_VERSION:
+        query += " UNION ALL SELECT 1 FROM workflow_continuity_publication"
     try:
         return connection.execute(query + " LIMIT 1").fetchone() is not None
     except sqlite3.Error:
@@ -1494,9 +1521,10 @@ class _StoryPlanStore:
                     (str(run_id),),
                 ).fetchone()
                 if existing_link is not None:
-                    if str(existing_link["effect_key"]) != effect_key or str(
-                        existing_link["plan_id"]
-                    ) != plan_id:
+                    if (
+                        str(existing_link["effect_key"]) != effect_key
+                        or str(existing_link["plan_id"]) != plan_id
+                    ):
                         raise StorageError("story plan run link conflicts with stored data")
                 else:
                     self._connection.execute(
@@ -1790,12 +1818,200 @@ def _optional_int(value: object) -> int | None:
     raise StorageError("generation attempt metric is invalid")
 
 
+class _ContinuityStore:
+    """Content-addressed continuity publication and its verified run link."""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        writable: bool,
+        enabled: bool = True,
+    ) -> None:
+        self._connection = connection
+        self._writable = writable
+        self._enabled = enabled
+
+    def publish(
+        self,
+        run_id: UUID,
+        effect_key: str,
+        artifact: ContinuityArtifactV1,
+    ) -> PublishedContinuity:
+        if not self._writable:
+            raise StorageError("continuity storage is read-only")
+        if not self._enabled:
+            raise StorageError("continuity storage schema is unsupported")
+        payload = encode_continuity_artifact(artifact)
+        continuity_id = continuity_artifact_digest(payload)
+        request = self.get_run_request(run_id)
+        self._verify_scope(request, artifact, effect_key)
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._fetch(
+                    "SELECT schema_version, payload FROM workflow_continuity_artifact "
+                    "WHERE continuity_id = ?",
+                    (continuity_id,),
+                )
+                if existing is not None:
+                    if int(existing["schema_version"]) != artifact.schema_version:
+                        raise StorageError("continuity artifact conflicts with stored data")
+                    if bytes(existing["payload"]) != payload:
+                        raise StorageError("continuity artifact conflicts with stored data")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO workflow_continuity_artifact "
+                        "(continuity_id, schema_version, payload) VALUES (?, ?, ?)",
+                        (continuity_id, artifact.schema_version, payload),
+                    )
+                link = self._fetch(
+                    "SELECT effect_key, continuity_id FROM workflow_continuity_publication "
+                    "WHERE run_id = ?",
+                    (str(run_id),),
+                )
+                if link is not None:
+                    if (
+                        str(link["effect_key"]) != effect_key
+                        or str(link["continuity_id"]) != continuity_id
+                    ):
+                        raise StorageError("continuity run link conflicts with stored data")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO workflow_continuity_publication "
+                        "(run_id, effect_key, continuity_id) VALUES (?, ?, ?)",
+                        (str(run_id), effect_key, continuity_id),
+                    )
+                self._connection.commit()
+            except BaseException:
+                try:
+                    self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        except sqlite3.Error:
+            raise StorageError("continuity artifact could not be published") from None
+        return PublishedContinuity(
+            continuity_id=continuity_id,
+            schema_version=artifact.schema_version,
+            effect_key=effect_key,
+            run_id=run_id,
+            payload=payload,
+            artifact=artifact,
+        )
+
+    def get_for_run(self, run_id: UUID) -> PublishedContinuity | None:
+        if not self._enabled:
+            return None
+        link = self._fetch(
+            "SELECT effect_key, continuity_id FROM workflow_continuity_publication "
+            "WHERE run_id = ?",
+            (str(run_id),),
+        )
+        if link is None:
+            return None
+        continuity_id = str(link["continuity_id"])
+        row = self._fetch(
+            "SELECT schema_version, payload FROM workflow_continuity_artifact "
+            "WHERE continuity_id = ?",
+            (continuity_id,),
+        )
+        if row is None:
+            raise StorageError("continuity publication is dangling")
+        payload = bytes(row["payload"])
+        if continuity_artifact_digest(payload) != continuity_id:
+            raise StorageError("continuity digest does not match its payload")
+        try:
+            artifact = decode_continuity_artifact(payload)
+        except ValueError:
+            raise StorageError("continuity artifact is corrupt") from None
+        request = self.get_run_request(run_id)
+        try:
+            self._verify_scope(request, artifact, str(link["effect_key"]))
+            return PublishedContinuity(
+                continuity_id=continuity_id,
+                schema_version=int(row["schema_version"]),
+                effect_key=str(link["effect_key"]),
+                run_id=run_id,
+                payload=payload,
+                artifact=artifact,
+            )
+        except (InvalidDataError, ValueError):
+            raise StorageError("continuity artifact provenance is invalid") from None
+
+    def has_publication(self, run_id: UUID) -> bool:
+        if not self._enabled:
+            return False
+        return (
+            self._fetch(
+                "SELECT 1 FROM workflow_continuity_publication WHERE run_id = ? LIMIT 1",
+                (str(run_id),),
+            )
+            is not None
+        )
+
+    def get_run_request(self, run_id: UUID) -> StartWorkflow:
+        row = self._fetch(
+            "SELECT request_json FROM workflow_run WHERE run_id = ?",
+            (str(run_id),),
+        )
+        if row is None:
+            raise NotFoundError("workflow run not found")
+        request = _decode_request(bytes(row["request_json"]))
+        if request.generation_mode == "visual-continuity" and not self._enabled:
+            raise StorageError("continuity run requires the continuity storage schema")
+        return request
+
+    def _verify_scope(
+        self,
+        request: StartWorkflow,
+        artifact: ContinuityArtifactV1,
+        effect_key: str,
+    ) -> None:
+        inputs = request.continuity
+        if request.generation_mode != "visual-continuity" or inputs is None:
+            raise StorageError("continuity run is not a continuity run")
+        if (
+            artifact.project_id != request.project_id
+            or artifact.chapter_id != request.chapter_id
+            or artifact.base_revision_id != request.revision_id
+            or artifact.story_plan_id != inputs.story_plan_id
+            or artifact.input_sha256 != inputs.input_sha256
+            or artifact.storyboard_sha256 != inputs.storyboard_sha256
+            or artifact.catalog_sha256 != inputs.catalog_sha256
+            or artifact.recipe_version != CONTINUITY_RECIPE_REVISION
+        ):
+            raise StorageError("continuity artifact provenance does not match the run")
+        expected = compute_effect_key(
+            request,
+            "continuity",
+            storyboard_sha256=inputs.storyboard_sha256,
+            upstream=(),
+        )
+        if expected != effect_key:
+            raise StorageError("continuity effect key does not match the run")
+
+    def _fetch(
+        self,
+        statement: str,
+        parameters: tuple[object, ...],
+    ) -> sqlite3.Row | None:
+        try:
+            return cast(
+                sqlite3.Row | None,
+                self._connection.execute(statement, parameters).fetchone(),
+            )
+        except sqlite3.Error:
+            raise StorageError("continuity storage could not be read") from None
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowSession:
     run_store: _RunStore
     effect_store: _EffectStore
     generation_store: _GenerationStore
     story_plan_store: _StoryPlanStore
+    continuity_store: _ContinuityStore
     checkpointer: Any
     state: WorkflowStorageState
 
@@ -1816,10 +2032,22 @@ def _request_payload(request: StartWorkflow) -> dict[str, object]:
         payload["schema_version"] = _RUN_SCHEMA_VERSION_STORY_PLAN
         payload["generation_mode"] = request.generation_mode
         payload["story_options"] = (
-            None
-            if request.story_options is None
-            else request.story_options.model_dump(mode="json")
+            None if request.story_options is None else request.story_options.model_dump(mode="json")
         )
+    elif request.generation_mode == "visual-continuity":
+        inputs = request.continuity
+        if inputs is None:
+            raise InvalidDataError("continuity inputs are missing")
+        payload["schema_version"] = _RUN_SCHEMA_VERSION_CONTINUITY
+        payload["generation_mode"] = request.generation_mode
+        payload["continuity"] = {
+            "story_plan_run_id": str(inputs.story_plan_run_id),
+            "story_plan_id": inputs.story_plan_id,
+            "input_sha256": inputs.input_sha256,
+            "storyboard_sha256": inputs.storyboard_sha256,
+            "catalog_sha256": inputs.catalog_sha256,
+            "recipe_version": inputs.recipe_version,
+        }
     elif request.generation_mode != "offline":
         payload["schema_version"] = _RUN_SCHEMA_VERSION_STRUCTURED
         payload["generation_mode"] = request.generation_mode
@@ -1833,6 +2061,7 @@ def _decode_request(data: bytes) -> StartWorkflow:
         _RUN_SCHEMA_VERSION,
         _RUN_SCHEMA_VERSION_STRUCTURED,
         _RUN_SCHEMA_VERSION_STORY_PLAN,
+        _RUN_SCHEMA_VERSION_CONTINUITY,
     ):
         raise StorageError("workflow run schema version is unsupported")
     try:
@@ -1842,6 +2071,19 @@ def _decode_request(data: bytes) -> StartWorkflow:
             if not isinstance(raw_options, dict):
                 raise StorageError("workflow story options are invalid")
             options = StoryPlanOptions.model_validate(raw_options)
+        continuity = None
+        if version == _RUN_SCHEMA_VERSION_CONTINUITY:
+            raw_continuity = payload.get("continuity")
+            if not isinstance(raw_continuity, dict):
+                raise StorageError("workflow continuity inputs are invalid")
+            continuity = ContinuityRunInputs(
+                story_plan_run_id=canonical_uuid(raw_continuity["story_plan_run_id"]),
+                story_plan_id=str(raw_continuity["story_plan_id"]),
+                input_sha256=str(raw_continuity["input_sha256"]),
+                storyboard_sha256=str(raw_continuity["storyboard_sha256"]),
+                catalog_sha256=str(raw_continuity["catalog_sha256"]),
+                recipe_version=int(raw_continuity["recipe_version"]),
+            )
         return StartWorkflow(
             run_id=canonical_uuid(payload["run_id"]),
             project_id=canonical_uuid(payload["project_id"]),
@@ -1855,6 +2097,7 @@ def _decode_request(data: bytes) -> StartWorkflow:
                 "offline" if version == _RUN_SCHEMA_VERSION else payload["generation_mode"]  # type: ignore[arg-type]
             ),
             story_options=options,
+            continuity=continuity,
         )
     except (KeyError, InvalidDataError, TypeError, ValueError):
         raise StorageError("workflow run inputs are invalid") from None
@@ -1948,6 +2191,11 @@ class WorkflowRuntimeRepository:
                     has_units=effects_schema_version >= GENERATION_STORY_PLAN_STORAGE_VERSION,
                 ),
                 story_plan_store=_StoryPlanStore(effects, writable=True),
+                continuity_store=_ContinuityStore(
+                    effects,
+                    writable=True,
+                    enabled=effects_schema_version >= GENERATION_CONTINUITY_STORAGE_VERSION,
+                ),
                 checkpointer=saver,
                 state=WorkflowStorageState(
                     has_effects=True,
@@ -1973,6 +2221,37 @@ class WorkflowRuntimeRepository:
                 except sqlite3.Error:
                     pass
             _release_gate(gate)
+
+    @contextmanager
+    def open_continuity_read(self) -> Iterator[_ContinuityStore]:
+        """Open continuity storage read-only; no gate, saver, or migration."""
+
+        effects_size = _file_size(self._paths.effects)
+        if effects_size is None or effects_size == 0:
+            raise NotFoundError("workflow run not found")
+        try:
+            connection = sqlite3.connect(
+                f"file:{self._paths.effects}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                timeout=_DATABASE_TIMEOUT_MS / 1000,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute(f"PRAGMA busy_timeout = {_DATABASE_TIMEOUT_MS}")
+        except sqlite3.Error:
+            raise StorageError("workflow storage could not be opened") from None
+        try:
+            version = _validate_effects_schema(connection)
+            yield _ContinuityStore(
+                connection,
+                writable=False,
+                enabled=version >= GENERATION_CONTINUITY_STORAGE_VERSION,
+            )
+        finally:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
 
     @contextmanager
     def open_story_plan_read(self) -> Iterator[_StoryPlanStore]:

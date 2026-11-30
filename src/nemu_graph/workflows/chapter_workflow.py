@@ -83,6 +83,13 @@ def _continuity_route(state: WorkflowState) -> str:
     return "concept" if state.get("develop_concept") else "direction"
 
 
+def _continuity_recipe_route(state: WorkflowState) -> str:
+    status = _stage_status(state, "continuity")
+    if status == "retry_pending":
+        return "continuity"
+    return END
+
+
 def _approval_route(state: WorkflowState) -> str:
     status = _stage_status(state, "concept_approval")
     if status == "retry_pending":
@@ -113,7 +120,12 @@ def _export_route(state: WorkflowState) -> str:
 
 # Destination maps stay explicit so conditional branches are inspectable.
 _ROUTE_MAPS: dict[str, dict[Hashable, str]] = {
-    "load": {"load": "load", "script_parse": "script_parse", END: END},
+    "load": {
+        "load": "load",
+        "script_parse": "script_parse",
+        "continuity": "continuity",
+        END: END,
+    },
     "script_parse": {
         "script_parse": "script_parse",
         "narrative_plan": "narrative_plan",
@@ -165,15 +177,18 @@ def build_chapter_graph(deps: StageDeps, checkpointer: object) -> object:
 
     graph.add_edge(START, "load")
 
+    visual_continuity = deps.request.generation_mode == "visual-continuity"
     routes: dict[str, Route] = {
-        "load": _simple_route("load", "script_parse"),
+        "load": _simple_route("load", "continuity" if visual_continuity else "script_parse"),
         "script_parse": _simple_route("script_parse", "narrative_plan"),
         "narrative_plan": (
             _guarded(_narrative_plan_route)
             if deps.request.generation_mode == "story-plan"
             else _simple_route("narrative_plan", "continuity")
         ),
-        "continuity": _guarded(_continuity_route),
+        "continuity": _guarded(
+            _continuity_recipe_route if visual_continuity else _continuity_route
+        ),
         "concept": _guarded(_concept_route),
         "concept_approval": _guarded(_approval_route),
         "direction": _simple_route("direction", "layout"),

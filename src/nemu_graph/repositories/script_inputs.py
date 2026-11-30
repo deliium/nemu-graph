@@ -8,10 +8,16 @@ from pathlib import PurePosixPath
 
 from pydantic import TypeAdapter, ValidationError
 
+from nemu_graph.domain.continuity import MAX_CONTINUITY_INPUT_BYTES
 from nemu_graph.domain.values import WorkspacePath
 from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
 from nemu_graph.repositories.workspace import Workspace, owned_path
-from nemu_graph.services.ports import MarkdownSource, ScriptSource, ScriptSpan
+from nemu_graph.services.ports import (
+    ContinuitySource,
+    MarkdownSource,
+    ScriptSource,
+    ScriptSpan,
+)
 
 _LOGGER = logging.getLogger("nemu_graph.repositories.script_inputs")
 
@@ -86,7 +92,13 @@ def load_script_source(workspace: Workspace, relative_path: str) -> ScriptSource
     )
 
 
-__all__ = ["MAX_SCRIPT_BYTES", "MAX_SCRIPT_SPANS", "load_markdown_source", "load_script_source"]
+__all__ = [
+    "MAX_SCRIPT_BYTES",
+    "MAX_SCRIPT_SPANS",
+    "load_continuity_source",
+    "load_markdown_source",
+    "load_script_source",
+]
 
 
 def load_markdown_source(workspace: Workspace, relative_path: str) -> MarkdownSource:
@@ -104,11 +116,35 @@ def load_markdown_source(workspace: Workspace, relative_path: str) -> MarkdownSo
     )
 
 
+def load_continuity_source(
+    workspace: Workspace,
+    relative_path: str,
+) -> ContinuitySource:
+    """Read one owned ``.json`` evidence document without normalizing bytes."""
+
+    relative, raw = _read_owned_text(
+        workspace,
+        relative_path,
+        suffixes=frozenset({".json"}),
+        max_bytes=MAX_CONTINUITY_INPUT_BYTES,
+    )
+    _LOGGER.debug(
+        "continuity input loaded",
+        extra={"event": "continuity_input_loaded", "operation": "load_continuity"},
+    )
+    return ContinuitySource(
+        relative_path=relative,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        data=raw,
+    )
+
+
 def _read_owned_text(
     workspace: Workspace,
     relative_path: str,
     *,
     suffixes: frozenset[str],
+    max_bytes: int = MAX_SCRIPT_BYTES,
 ) -> tuple[str, bytes]:
     try:
         relative = TypeAdapter(WorkspacePath).validate_python(relative_path)
@@ -129,14 +165,14 @@ def _read_owned_text(
         raise StorageError("script file could not be read") from None
     if not path.is_file():
         raise InvalidDataError("script file is not a regular file")
-    if status.st_size > MAX_SCRIPT_BYTES:
+    if status.st_size > max_bytes:
         raise InvalidDataError("script file is too large")
     try:
         with path.open("rb") as script:
-            raw = script.read(MAX_SCRIPT_BYTES + 1)
+            raw = script.read(max_bytes + 1)
     except OSError:
         raise StorageError("script file could not be read") from None
-    if len(raw) > MAX_SCRIPT_BYTES:
+    if len(raw) > max_bytes:
         raise InvalidDataError("script file is too large")
     try:
         raw.decode("utf-8")

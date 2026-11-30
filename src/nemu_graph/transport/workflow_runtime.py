@@ -19,6 +19,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel
 
+from nemu_graph.domain.continuity import decode_continuity_input
 from nemu_graph.domain.execution import CancellationToken, ExecutionControl
 from nemu_graph.domain.story_plan import (
     ScriptMarkdownError,
@@ -28,6 +29,7 @@ from nemu_graph.domain.story_plan import (
     remediation_for,
 )
 from nemu_graph.errors import (
+    ContinuityNotReadyError,
     GenerationConfigError,
     GenerationInputError,
     InvalidDataError,
@@ -49,10 +51,20 @@ from nemu_graph.generation.story_plan_stages import (
 )
 from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
-from nemu_graph.repositories.script_inputs import load_markdown_source, load_script_source
+from nemu_graph.repositories.script_inputs import (
+    load_continuity_source,
+    load_markdown_source,
+    load_script_source,
+)
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
 from nemu_graph.repositories.workspace import Workspace
+from nemu_graph.services.continuity import (
+    bind_continuity_inputs,
+    catalog_digest,
+    enrich_snapshot_pins,
+    evaluate_continuity,
+)
 from nemu_graph.services.generation_context import (
     build_continuity_input,
     build_narrative_plan_input,
@@ -63,7 +75,12 @@ from nemu_graph.services.generation_gateway import (
     GenerationPolicy,
     StructuredGenerationGateway,
 )
-from nemu_graph.services.ports import MarkdownSource, ScriptSource, StructuredLLMProvider
+from nemu_graph.services.ports import (
+    ContinuitySource,
+    MarkdownSource,
+    ScriptSource,
+    StructuredLLMProvider,
+)
 from nemu_graph.services.script_markdown import ParsedChapter, parse_chapter_markdown
 from nemu_graph.services.story_planning import (
     SceneDecisionResult,
@@ -81,6 +98,7 @@ from nemu_graph.services.workflow_effects import (
     STORY_PLAN_RECIPE_REVISION,
     STRUCTURED_EFFECT_BINDING_VERSION,
     STRUCTURED_STAGES,
+    ContinuityStore,
     GenerationBinding,
     GenerationStore,
     GenerationUnit,
@@ -95,6 +113,8 @@ from nemu_graph.services.workflow_effects import (
 from nemu_graph.services.workflow_runs import (
     ApprovalResume,
     ContinueRun,
+    ContinuityResult,
+    ContinuityRunInputs,
     Stage,
     StartWorkflow,
     StoryPlanResult,
@@ -511,9 +531,7 @@ class _StoryPlanProducerBase:
         for record in reversed(records):
             if record.outcome != "invalid":
                 continue
-            findings = self._generation_store.unit_findings(
-                effect_key, record.attempt_number
-            )
+            findings = self._generation_store.unit_findings(effect_key, record.attempt_number)
             if findings:
                 return findings
         return ()
@@ -627,6 +645,7 @@ class _StoryPlanProducerBase:
                 for segment in segments
             ],
         }
+
 
 class _StoryPlanParseProducer(_StoryPlanProducerBase):
     """Run deterministic scanning plus any eligible segmentation unit."""
@@ -866,9 +885,7 @@ class _StoryPlanNarrativeProducer(_StoryPlanProducerBase):
                 if recovered is not None
                 else self._run_unit(scene_unit, context, "narrative_plan", parsed)
             )
-            decisions.append(
-                SceneDecisionResult(segment, cast(SceneDecisionV1, decision))
-            )
+            decisions.append(SceneDecisionResult(segment, cast(SceneDecisionV1, decision)))
 
         from nemu_graph.services.story_planning import style_facts
 
@@ -888,9 +905,7 @@ class _StoryPlanNarrativeProducer(_StoryPlanProducerBase):
         except ValueError:
             self._record_failure("narrative_plan", "storage_error", ())
             raise StorageError("story plan assembly does not match the source") from None
-        reference = self._store.publish(
-            context.request.run_id, context.effect_key, plan
-        )
+        reference = self._store.publish(context.request.run_id, context.effect_key, plan)
         _LOGGER.debug(
             "story plan published",
             extra={
@@ -912,6 +927,103 @@ class _StoryPlanNarrativeProducer(_StoryPlanProducerBase):
                     "page_count": len(plan.pages),
                     "beat_count": len(plan.beats),
                 }
+            },
+        )
+
+
+class _ContinuityProducer:
+    """Reduce authored evidence over one already-published StoryPlan."""
+
+    def __init__(
+        self,
+        reader: SQLiteProjectStore,
+        store: ContinuityStore,
+        plan_store: StoryPlanStore,
+        source_loader: Callable[[], ContinuitySource | None],
+        *,
+        expected_plan_id: str,
+        expected_input_sha256: str,
+    ) -> None:
+        self._reader = reader
+        self._store = store
+        self._plan_store = plan_store
+        self._source_loader = source_loader
+        self._expected_plan_id = expected_plan_id
+        self._expected_input_sha256 = expected_input_sha256
+
+    def __call__(
+        self,
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        del inputs
+        existing = self._store.get_for_run(context.request.run_id)
+        if existing is not None:
+            _LOGGER.debug(
+                "continuity publication replayed",
+                extra={
+                    "event": "continuity_replayed",
+                    "run_id": str(context.request.run_id),
+                    "stage": "continuity",
+                    "artifact_id": existing.continuity_id,
+                },
+            )
+            return _story_marker(
+                context,
+                kind="visual_continuity_v1",
+                extra={
+                    "continuity_id": existing.continuity_id,
+                    "continuity_schema_version": existing.schema_version,
+                },
+            )
+        source = self._source_loader()
+        if source is None:
+            raise WorkflowConflictError("continuity input is required to resume")
+        if source.sha256 != self._expected_input_sha256:
+            raise WorkflowConflictError("continuity input does not match the run")
+        try:
+            document = decode_continuity_input(source.data)
+        except ValueError:
+            raise InvalidDataError("continuity input is invalid") from None
+        reference = self._plan_store.get_for_run(context.request.continuity.story_plan_run_id)  # type: ignore[union-attr]
+        if reference is None or reference.plan_id != self._expected_plan_id:
+            raise StorageError("continuity story plan is missing")
+        plan = self._plan_store.get_by_id(reference.plan_id)
+        if (
+            plan.project_id != context.request.project_id
+            or plan.chapter_id != context.chapter_id
+            or plan.base_revision_id != context.request.revision_id
+        ):
+            raise InvalidDataError("continuity story plan does not match the run")
+        revision = self._reader.load_project_revision(context.request.revision_id)
+        bound = bind_continuity_inputs(
+            plan,
+            reference.plan_id,
+            revision,
+            document,
+            source.sha256,
+        )
+        artifact = enrich_snapshot_pins(evaluate_continuity(bound), revision.assets)
+        published = self._store.publish(
+            context.request.run_id,
+            context.effect_key,
+            artifact,
+        )
+        _LOGGER.info(
+            "continuity completed",
+            extra={
+                "event": "continuity_completed",
+                "run_id": str(context.request.run_id),
+                "stage": "continuity",
+                "status": "completed",
+            },
+        )
+        return _story_marker(
+            context,
+            kind="visual_continuity_v1",
+            extra={
+                "continuity_id": published.continuity_id,
+                "continuity_schema_version": published.schema_version,
             },
         )
 
@@ -974,6 +1086,60 @@ def read_story_plan(
         raise StoryPlanNotReadyError()
 
 
+def read_continuity(
+    project_root: Path,
+    *,
+    run_id: UUID,
+) -> ContinuityResult:
+    """Read a published continuity artifact without a provider or saver."""
+
+    repository = WorkflowRuntimeRepository(project_root)
+    with repository.open_continuity_read() as store:
+        request = store.get_run_request(run_id)
+        if request.generation_mode != "visual-continuity":
+            raise NotFoundError("workflow run not found")
+        published = store.get_for_run(run_id)
+        if published is None:
+            raise ContinuityNotReadyError()
+        return ContinuityResult(
+            continuity_id=published.continuity_id,
+            artifact=published.artifact,
+        )
+
+
+def build_continuity_run_inputs(
+    project_root: Path,
+    *,
+    story_plan_run_id: UUID,
+    continuity_input_path: str,
+) -> ContinuityRunInputs:
+    """Resolve the exact pins required to register a continuity run."""
+
+    workspace = Workspace(project_root)
+    repository = WorkflowRuntimeRepository(workspace.root)
+    with repository.open_story_plan_read() as store:
+        reference = store.get_for_run(story_plan_run_id)
+        if reference is None:
+            raise ContinuityNotReadyError()
+    source = load_continuity_source(workspace, continuity_input_path)
+    try:
+        decode_continuity_input(source.data)
+    except ValueError:
+        raise InvalidDataError("continuity input is invalid") from None
+    reader = SQLiteProjectStore.open_existing(
+        workspace,
+        FilesystemArtifactStore(workspace),
+    )
+    revision = reader.load_project_revision(reference.revision_id)
+    return ContinuityRunInputs(
+        story_plan_run_id=story_plan_run_id,
+        story_plan_id=reference.plan_id,
+        input_sha256=source.sha256,
+        storyboard_sha256=revision.manifest.storyboard_sha256,
+        catalog_sha256=catalog_digest(revision.assets),
+    )
+
+
 def open_workflow_service(
     project_root: Path,
     *,
@@ -999,7 +1165,11 @@ def open_workflow_service(
     def binding_factory(
         request: StartWorkflow,
         script_path: str | None,
-    ) -> GenerationBinding:
+    ) -> GenerationBinding | None:
+        if request.generation_mode == "visual-continuity":
+            if script_path is not None or request.continuity is None:
+                raise InvalidDataError("continuity inputs are invalid")
+            return None
         if request.generation_mode == "offline":
             if script_path is not None:
                 raise InvalidDataError("a script path requires structured generation")
@@ -1059,8 +1229,29 @@ def open_workflow_service(
         request: StartWorkflow,
         session: WorkflowSessionPort,
         script_path: str | None,
+        continuity_input_path: str | None,
         cancellation: CancellationToken | None,
     ) -> Mapping[Stage, StubProducer]:
+        if request.generation_mode == "visual-continuity":
+            inputs = request.continuity
+            if inputs is None or script_path is not None:
+                raise InvalidDataError("continuity inputs are invalid")
+
+            def continuity_loader() -> ContinuitySource | None:
+                if continuity_input_path is None:
+                    return None
+                return load_continuity_source(workspace, continuity_input_path)
+
+            return {
+                "continuity": _ContinuityProducer(
+                    open_reader(),
+                    session.continuity_store,
+                    session.story_plan_store,
+                    continuity_loader,
+                    expected_plan_id=inputs.story_plan_id,
+                    expected_input_sha256=inputs.input_sha256,
+                )
+            }
         binding = session.generation_store.get_binding(request.run_id)
         if binding is None or not binding.policy_json:
             raise StorageError("structured generation binding is missing")
@@ -1125,6 +1316,7 @@ def open_workflow_service(
         binding_factory=binding_factory,
         producer_factory=producer_factory,
         read_story_plan=read_story_plan,
+        read_continuity=read_continuity,
     )
     _LOGGER.debug(
         "workflow service assembled",
@@ -1137,11 +1329,14 @@ __all__ = [
     "ApprovalResume",
     "CancellationToken",
     "ContinueRun",
+    "ContinuityRunInputs",
     "StartWorkflow",
     "StoryPlanOptions",
     "WorkflowStatus",
     "WorkflowUsage",
+    "build_continuity_run_inputs",
     "open_workflow_service",
     "policy_from_settings",
+    "read_continuity",
     "read_story_plan",
 ]

@@ -46,8 +46,10 @@ rows addressed by a deterministic `effect_key` and `uuid5` `artifact_id`.
 ```mermaid
 flowchart TD
   Start([START]) --> load --> script_parse --> narrative_plan --> continuity
+  load -. visual-continuity .-> continuity
   continuity -- concept off --> direction
   continuity -- concept on --> concept
+  continuity -. visual-continuity .-> Done2([END: completed])
   concept -- approval off --> direction
   concept -- approval on --> concept_approval
   concept_approval -- interrupt until explicit approve --> direction
@@ -525,7 +527,7 @@ its effect and cache keys on replay; a conflict, corrupt cache body, or wrong
 association is a storage error, never a repairable reply or a miss.
 
 Unit registration, attempts, parse metadata, the artifact, its run link, and
-terminal failures live in the v5 effect database. Parse metadata stores only
+terminal failures live in the v5 story-planning layout of the v6 effect database. Parse metadata stores only
 source digests, anchors, and canonical ranges — never raw chapter text. A
 terminal failure record stores the failed stage, safe code, and at most 32
 anchored findings; a run with a committed plan cannot also gain one. Restart
@@ -534,6 +536,62 @@ receipt write is lost, the run surfaces as interrupted/recoverable, and
 `resume --continue` reconstructs the receipt from the plan association before
 opening the source or a provider. Completed reads and duplicate starts need
 neither the source nor credentials.
+
+## Visual continuity (v1-06)
+
+`--generation visual-continuity` is a deterministic, renderer-free recipe over
+one already-published StoryPlan. It runs exactly `load → continuity → END`, then
+sets the run `completed`; all other stages are `skipped`. It starts no source
+plan run, re-parses no Markdown, and instantiates no provider or renderer.
+
+```sh
+nemu workflow start --project-root ./project --run-id <uuid> \
+  --project-id <uuid> --chapter-id <uuid> --revision-id <uuid> \
+  --generation visual-continuity --story-plan-run <uuid> \
+  --continuity-input scripts/chapter-continuity.json
+nemu workflow resume --project-root ./project --run-id <uuid> \
+  --continue [--continuity-input scripts/chapter-continuity.json]
+nemu workflow continuity --project-root ./project --run-id <uuid>
+```
+
+Both selectors are required on start, including an idempotent duplicate start.
+The CLI resolves the StoryPlan digest, evidence SHA-256, storyboard digest, and
+normalized `AssetManifest` digest before registration; syntactically invalid,
+oversized, or non-canonical evidence fails before a run is written. `status` and
+a committed artifact read need no input file. `resume --continue` needs
+matching evidence only while analysis is uncommitted; changed or missing bytes
+are a recoverable `workflow_conflict` that consumes no retry credit.
+
+The continuity stage is an independent artifact in `.nemu/workflow-effects.sqlite3`
+(effects schema v6). It pins the StoryPlan artifact digest, evidence digest,
+storyboard digest, catalog digest, and recipe version, and never changes the
+creative revision head or writes artist-owned files. A changed plan, evidence,
+revision, catalog, or recipe is a new run; reusing a run UUID with different pins
+is `workflow_conflict`. Identical inputs deduplicate by artifact content across
+runs, while older artifacts remain readable after later revisions.
+
+Publication and its run link commit in one transaction. A committed publication
+is durable progress even before its receipt exists: restart reconstructs the
+marker and receipt without opening evidence or the StoryPlan. A publication-only
+run with a missing checkpoint fails `status`/`resume` as `storage_error`, while
+`workflow continuity` still reads the artifact. Corrupt bytes, a dangling link,
+or a mismatched effect key are `storage_error`; a registered but unpublished
+continuity run is `continuity_not_ready`; unknown or other-mode runs are
+`not_found`.
+
+`workflow continuity` prints exactly one canonical JSON response
+`{"continuity_id": ..., "continuity": ...}`. Findings are data and do not change
+the exit status. `continuity_not_ready`, `not_found`, `workflow_conflict`, and
+`continuity_output_limit` exit `2`; malformed or oversized input exits `2`; a
+storage failure exits `1`.
+
+Continuity remains opt-in: offline, structured, story-plan, and legacy creative
+v1/v2 reads are unchanged. Panel-direction consumers call
+`build_panel_continuity_context(artifact, panel_id)` for bounded structured JSON
+(2,048 UTF-8 bytes, complete trailing records only) plus separate reference
+pins. Disputed or missing slots appear as fixed markers, not as canonical
+values. Render pins stay empty unless explicitly requested, and a future ComfyUI
+adapter must materialize them through verified asset reads.
 
 ## Version matrix
 

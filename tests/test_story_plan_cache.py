@@ -479,7 +479,7 @@ def test_v4_layout_is_inspected_read_only_then_migrated(tmp_path: Path) -> None:
         connection.close()
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 5
+        assert session.state.effects_schema_version == 6
         unit = session.generation_store.get_unit(
             uuid4(), "script_parse", 1
         )
@@ -493,6 +493,6 @@ def test_v4_layout_is_inspected_read_only_then_migrated(tmp_path: Path) -> None:
             )
         }
         assert "unit_slot" in columns
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 5
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 6
     finally:
         connection.close()

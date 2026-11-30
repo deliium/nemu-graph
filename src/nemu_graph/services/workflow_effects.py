@@ -16,6 +16,12 @@ from decimal import Decimal
 from typing import Literal, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from nemu_graph.domain.continuity import (
+    CONTINUITY_SCHEMA_VERSION,
+    MAX_CONTINUITY_ARTIFACT_BYTES,
+    ContinuityArtifactV1,
+    continuity_artifact_digest,
+)
 from nemu_graph.domain.revision_bundle import ProjectRevision
 from nemu_graph.domain.revisions import ProjectDescriptor
 from nemu_graph.domain.story_plan import (
@@ -27,6 +33,7 @@ from nemu_graph.errors import InvalidDataError
 from nemu_graph.services.workflow_runs import (
     STAGE_CONTRACT_VERSION,
     ArtifactPointer,
+    ContinuityRunInputs,
     Stage,
     StartWorkflow,
     canonical_uuid,
@@ -37,7 +44,8 @@ GENERATION_LEDGER_STORAGE_VERSION = 2
 GENERATION_STAGE_STORAGE_VERSION = 3
 GENERATION_METRICS_STORAGE_VERSION = 4
 GENERATION_STORY_PLAN_STORAGE_VERSION = 5
-STORAGE_SCHEMA_VERSION = GENERATION_STORY_PLAN_STORAGE_VERSION
+GENERATION_CONTINUITY_STORAGE_VERSION = 6
+STORAGE_SCHEMA_VERSION = GENERATION_CONTINUITY_STORAGE_VERSION
 MAX_EFFECT_PAYLOAD_BYTES = 64 * 1024
 MAX_STORY_PLAN_ARTIFACT_BYTES = 512 * 1024
 STRUCTURED_EFFECT_BINDING_VERSION = 3
@@ -45,18 +53,18 @@ STORY_PLAN_EFFECT_BINDING_VERSION = 4
 STRUCTURED_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan", "continuity"})
 STORY_PLAN_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan"})
 STORY_PLAN_RECIPE_REVISION = 1
+CONTINUITY_RECIPE_REVISION = 1
 STORY_PLAN_EFFECT_NAMESPACE = "nemu-graph/story-plan-effect/v1"
 STORY_PLAN_CACHE_NAMESPACE = "nemu-graph/story-plan-unit/v1"
 MAX_UNIT_COORDINATES = 512
 MAX_UNIT_FINDINGS = 32
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
-GenerationMode = Literal["offline", "structured", "story-plan"]
+GenerationMode = Literal["offline", "structured", "story-plan", "visual-continuity"]
 SourceKind = Literal["revision", "script", "markdown"]
 UnitKind = Literal["segmentation", "scene"]
 AttemptVariant = Literal["primary", "repair"]
 RetryReason = Literal["repair", "throttle"]
-
 
 
 def canonical_json_bytes(payload: Mapping[str, object]) -> bytes:
@@ -189,6 +197,20 @@ def compute_effect_key(
             "policy_fingerprint": binding.policy_fingerprint,
             "options_digest": binding.options_digest(),
             "recipe_revision": binding.recipe_revision,
+        }
+    if request.generation_mode == "visual-continuity" and stage == "continuity":
+        if request.continuity is None:
+            raise InvalidDataError("continuity inputs are missing")
+        inputs = request.continuity
+        if inputs.storyboard_sha256 != storyboard_sha256:
+            raise InvalidDataError("continuity storyboard digest does not match")
+        identity["visual_continuity"] = {
+            "version": 1,
+            "story_plan_run_id": str(inputs.story_plan_run_id),
+            "story_plan_id": inputs.story_plan_id,
+            "input_sha256": inputs.input_sha256,
+            "catalog_sha256": inputs.catalog_sha256,
+            "recipe_version": inputs.recipe_version,
         }
     return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
 
@@ -425,7 +447,6 @@ class StoryPlanParseRecord:
             raise InvalidDataError("story plan parse metadata is too large")
 
 
-
 @dataclass(frozen=True, slots=True)
 class AttemptRecord:
     """One durable, ordered provider attempt (never a blind retry)."""
@@ -638,7 +659,9 @@ class GenerationStore(Protocol):
 
     def progress(self, run_id: UUID) -> tuple[GenerationProgress, ...]: ...
 
-    def get_unit(self, run_id: UUID, graph_stage: Stage, slot: int) -> GenerationUnitRecord | None: ...
+    def get_unit(
+        self, run_id: UUID, graph_stage: Stage, slot: int
+    ) -> GenerationUnitRecord | None: ...
 
     def get_unit_by_effect_key(self, effect_key: str) -> GenerationUnitRecord | None: ...
 
@@ -678,6 +701,44 @@ class StoryPlanStore(Protocol):
     def get_failure(self, run_id: UUID) -> StoryPlanFailure | None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class PublishedContinuity:
+    """One immutable continuation artifact and its verified run link."""
+
+    continuity_id: str
+    schema_version: int
+    effect_key: str
+    run_id: UUID
+    payload: bytes
+    artifact: ContinuityArtifactV1
+
+    def __post_init__(self) -> None:
+        canonical_uuid(self.run_id)
+        if not _SHA256.fullmatch(self.effect_key):
+            raise InvalidDataError("continuity effect key is invalid")
+        if self.schema_version != CONTINUITY_SCHEMA_VERSION:
+            raise InvalidDataError("continuity schema version is unsupported")
+        if continuity_artifact_digest(self.payload) != self.continuity_id:
+            raise InvalidDataError("continuity digest does not match payload")
+        if len(self.payload) > MAX_CONTINUITY_ARTIFACT_BYTES:
+            raise InvalidDataError("continuity artifact is too large")
+
+
+class ContinuityStore(Protocol):
+    """Independent continuity publication and read path."""
+
+    def publish(
+        self,
+        run_id: UUID,
+        effect_key: str,
+        artifact: ContinuityArtifactV1,
+    ) -> PublishedContinuity: ...
+
+    def get_for_run(self, run_id: UUID) -> PublishedContinuity | None: ...
+
+    def has_publication(self, run_id: UUID) -> bool: ...
+
+
 class WorkflowSessionPort(Protocol):
     """The runtime session surface consumed by the workflow service."""
 
@@ -685,6 +746,7 @@ class WorkflowSessionPort(Protocol):
     effect_store: WorkflowEffectStore
     generation_store: GenerationStore
     story_plan_store: StoryPlanStore
+    continuity_store: ContinuityStore
     checkpointer: object
 
 
@@ -693,6 +755,8 @@ __all__ = [
     "AttemptVariant",
     "EFFECT_SCHEMA_VERSION",
     "EffectReceipt",
+    "CONTINUITY_RECIPE_REVISION",
+    "GENERATION_CONTINUITY_STORAGE_VERSION",
     "GENERATION_LEDGER_STORAGE_VERSION",
     "GENERATION_METRICS_STORAGE_VERSION",
     "GENERATION_STAGE_STORAGE_VERSION",
@@ -706,6 +770,9 @@ __all__ = [
     "GenerationStore",
     "GenerationUnit",
     "GenerationUnitRecord",
+    "ContinuityRunInputs",
+    "ContinuityStore",
+    "PublishedContinuity",
     "MAX_EFFECT_PAYLOAD_BYTES",
     "MAX_STORY_PLAN_ARTIFACT_BYTES",
     "MAX_UNIT_FINDINGS",
