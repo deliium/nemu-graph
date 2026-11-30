@@ -434,3 +434,172 @@ def test_unknown_labels_stay_labels_and_never_invent_ids(tmp_path: Path) -> None
     assert parsed.scenes[0].character_labels == ("Unknown person",)
     assert parsed.scenes[0].location_id is None
     assert parsed.scenes[0].character_ids == ()
+
+
+def test_reordered_and_duplicate_span_references_are_rejected(tmp_path: Path) -> None:
+    from nemu_graph.generation.stages import StageValidationError
+
+    _, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    stage_input = build_script_parse_input(revision, chapter.id, None, input_ceiling=8192)
+    first, second = stage_input.span_ids[:2]
+
+    reordered = SCRIPT_PARSE_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "scenes": [
+                {
+                    "intent": "x",
+                    "source_span_ids": [second, first],
+                    "beat_candidates": [],
+                }
+            ],
+        }
+    )
+    with pytest.raises(StageValidationError, match="unordered_span_reference"):
+        SCRIPT_PARSE_SPEC.normalize(reordered, stage_input)
+
+    duplicate = SCRIPT_PARSE_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "scenes": [
+                {
+                    "intent": "x",
+                    "source_span_ids": [first, first],
+                    "beat_candidates": [],
+                }
+            ],
+        }
+    )
+    with pytest.raises(StageValidationError, match="unordered_span_reference"):
+        SCRIPT_PARSE_SPEC.normalize(duplicate, stage_input)
+
+
+def test_ambiguous_catalog_label_resolves_to_no_id(tmp_path: Path) -> None:
+    _, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    stage_input = build_script_parse_input(revision, chapter.id, None, input_ceiling=8192)
+    characters = stage_input.payload["characters"]
+    assert isinstance(characters, list)
+    duplicate = dict(characters[0])
+    duplicate["id"] = str(support.APPEARANCE_ID)
+    characters.append(duplicate)
+
+    draft = SCRIPT_PARSE_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "scenes": [
+                {
+                    "intent": f"scene {span_id}",
+                    "source_span_ids": [span_id],
+                    "character_labels": ["Aoi"],
+                    "beat_candidates": [],
+                }
+                for span_id in stage_input.span_ids
+            ],
+        }
+    )
+    parsed = ParsedScriptV1.model_validate(
+        SCRIPT_PARSE_SPEC.normalize(draft, stage_input).model_dump(mode="json")
+    )
+    assert all(scene.character_ids == () for scene in parsed.scenes)
+
+
+def test_wrong_kind_catalog_reference_is_rejected(tmp_path: Path) -> None:
+    from nemu_graph.generation.stage_outputs import NarrativePlanDraftV1
+    from nemu_graph.generation.stages import (
+        NARRATIVE_PLAN_SPEC,
+        StageValidationError,
+    )
+
+    _, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    parse_input = build_script_parse_input(revision, chapter.id, None, input_ceiling=8192)
+    draft = SCRIPT_PARSE_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "scenes": [
+                {
+                    "intent": f"scene {span_id}",
+                    "source_span_ids": [span_id],
+                    "beat_candidates": [
+                        {"intent": f"beat {span_id}", "source_span_ids": [span_id]}
+                    ],
+                }
+                for span_id in parse_input.span_ids
+            ],
+        }
+    )
+    parsed = ParsedScriptV1.model_validate(
+        SCRIPT_PARSE_SPEC.normalize(draft, parse_input).model_dump(mode="json")
+    )
+    plan_input = build_narrative_plan_input(revision, chapter.id, parsed, input_ceiling=8192)
+    candidate = parsed.scenes[0].beat_candidates[0].candidate_key
+    plan_draft = NarrativePlanDraftV1.model_validate(
+        {
+            "schema_version": 1,
+            "beats": [
+                {
+                    "candidate_key": candidate,
+                    "objective": "x",
+                    "character_ids": [str(support.CHARACTER_ID)],
+                    "location_id": str(support.CHARACTER_ID),
+                }
+            ],
+        }
+    )
+    with pytest.raises(StageValidationError, match="unknown_location_reference"):
+        NARRATIVE_PLAN_SPEC.normalize(plan_draft, plan_input)
+
+
+def test_script_digest_changes_when_bytes_change(tmp_path: Path) -> None:
+    workspace, _ = _revision(tmp_path)
+    script_path = workspace.root / "scripts" / "chapter.txt"
+    script_path.parent.mkdir(parents=True, exist_ok=True)
+    script_path.write_bytes(b"Aoi waits at the bus stop.\n")
+    first = load_script_source(workspace, "scripts/chapter.txt")
+
+    script_path.write_bytes(b"Aoi boards the bus.\n")
+    second = load_script_source(workspace, "scripts/chapter.txt")
+
+    assert first.sha256 != second.sha256
+
+
+def test_reviews_outside_the_selected_chapter_are_not_projected(tmp_path: Path) -> None:
+    from uuid import UUID
+
+    from nemu_graph.domain.revision_bundle import PageReviewTarget, ReviewDecision
+
+    _, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    page_id = chapter.pages[0].id
+    outside = UUID("40000000-0000-4000-8000-0000000000ff")
+    manifest = revision.manifest
+    assert hasattr(manifest, "reviews")
+    reviews = (
+        ReviewDecision(
+            id=UUID("c0000000-0000-4000-8000-000000000011"),
+            reviewer_id=support.REVIEWER_ID,
+            target=PageReviewTarget(kind="page", page_id=page_id),
+            decision="approve",
+        ),
+        ReviewDecision(
+            id=UUID("c0000000-0000-4000-8000-000000000012"),
+            reviewer_id=support.REVIEWER_ID,
+            target=PageReviewTarget(kind="page", page_id=outside),
+            decision="request_changes",
+        ),
+    )
+    from dataclasses import replace
+
+    updated = replace(
+        revision,
+        manifest=manifest.model_copy(update={"reviews": reviews}),
+    )
+
+    stage_input = build_script_parse_input(updated, chapter.id, None, input_ceiling=8192)
+    constraints = stage_input.payload["constraints"]
+    assert isinstance(constraints, dict)
+    assert constraints["reviews"] == [
+        {"target": {"kind": "page", "id": str(page_id)}, "decision": "approve"}
+    ]

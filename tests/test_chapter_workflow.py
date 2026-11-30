@@ -17,7 +17,7 @@ from nemu_graph.errors import NemuError, StorageError, WorkflowInterruptedError
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
-from nemu_graph.services.workflow_effects import AttemptRecord
+from nemu_graph.services.workflow_effects import AttemptRecord, GenerationBinding
 from nemu_graph.services.workflow_runs import ApprovalResume, ContinueRun, Stage, StartWorkflow
 from nemu_graph.workflows.chapter_workflow import build_chapter_graph
 from nemu_graph.workflows.workflow_nodes import (
@@ -593,6 +593,84 @@ def test_structured_stages_run_through_the_normal_chapter_graph(tmp_path: Path) 
         assert payload["generation"]["contract_version"] == 1
         assert payload["output"]["schema_version"] == 1
         assert payload["run_id"] == str(RUN_ID)
+
+
+def test_structured_explicit_script_route_completes_end_to_end(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    script = harness.root / "scripts" / "chapter.txt"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_bytes(
+        (Path(__file__).resolve().parent / "fixtures" / "chapter-script.txt").read_bytes()
+    )
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+    request = _structured_request(harness)
+
+    status = service.start(request, script_path="scripts/chapter.txt")
+
+    assert status.status == "completed"
+    assert provider.call_count == 3
+    script_payload = harness.payload(RUN_ID, "script_parse")
+    scenes = script_payload["output"]["scenes"]
+    assert len(scenes) == 3
+    assert "Aoi" in scenes[0]["intent"]
+    usage = service.usage(RUN_ID).to_dict()
+    assert [row["disposition"] for row in usage["stages"]] == [
+        "completed",
+        "completed",
+        "completed",
+    ]
+
+
+def test_changed_script_is_rejected_before_dispatch(tmp_path: Path) -> None:
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.services.generation_gateway import GenerationPolicy
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    harness = _Harness(tmp_path)
+    script = harness.root / "scripts" / "chapter.txt"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    original = b"Aoi waits at the rain-soaked bus stop.\n"
+    script.write_bytes(original)
+    request = _structured_request(harness)
+    policy = GenerationPolicy(
+        backend="fixture",
+        model="fixture-model",
+        input_token_ceiling=4096,
+        output_token_ceiling=256,
+        stage_timeout_seconds=30.0,
+        request_limit_per_minute=100,
+        token_limit_per_minute=1_000_000,
+        repair_credits=1,
+        throttle_credits=1,
+    )
+    binding = GenerationBinding(
+        run_id=RUN_ID,
+        generation_mode="structured",
+        source_kind="script",
+        source_sha256=support.sha256(original),
+        policy_fingerprint=policy.fingerprint(),
+        policy_json=policy.to_json(),
+    )
+    with harness.repository.open(initialize=True, migrate=True) as session:
+        session.run_store.register(request, binding=binding)
+
+    script.write_bytes(b"Aoi boards the bus instead.\n")
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+    service = open_workflow_service(
+        harness.root, provider_factory=lambda: provider, provider_backend="fixture"
+    )
+
+    status = service.resume(RUN_ID, ContinueRun(), script_path="scripts/chapter.txt")
+
+    assert status.status == "failed"
+    assert status.error_code == "invalid_data"
+    assert provider.call_count == 0
 
 
 def test_structured_cache_reuse_across_runs_skips_dispatch(tmp_path: Path) -> None:

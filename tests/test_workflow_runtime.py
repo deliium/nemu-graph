@@ -356,6 +356,45 @@ def test_v2_prior_layout_database_resumes_without_rewriting_artifacts(tmp_path: 
     assert before == after
 
 
+def test_pending_v1_layout_resumes_after_approval_pause(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    request = _request(revision_id, develop_concept=True, require_concept_approval=True)
+    service = open_workflow_service(root)
+    paused = service.start(request)
+    assert paused.status == "interrupted"
+    assert paused.approval is not None
+
+    effects_path = root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects_path)
+    try:
+        for table in (
+            "workflow_generation_stage_start",
+            "workflow_generation_attempt",
+            "workflow_generation_result",
+            "workflow_generation_cache",
+            "workflow_generation_binding",
+        ):
+            connection.execute(f"DROP TABLE {table}")
+        connection.execute("PRAGMA user_version = 1")
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = open_workflow_service(root)
+    assert reopened.status(RUN_ID).status == "interrupted"
+    assert reopened.usage(RUN_ID).generation_mode is None
+
+    completed = reopened.resume(
+        RUN_ID,
+        ApprovalResume(
+            interrupt_id=paused.approval.interrupt_id,
+            decision="approve",
+        ),
+    )
+    assert completed.status == "completed"
+    assert reopened.usage(RUN_ID).generation_mode is None
+
+
 def test_cold_resume_rejects_provider_policy_drift_before_dispatch(tmp_path: Path) -> None:
     from nemu_graph.domain.execution import ExecutionControl
     from nemu_graph.errors import GenerationConfigError

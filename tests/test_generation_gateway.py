@@ -758,3 +758,42 @@ def test_success_and_cache_hit_persist_lookup_and_elapsed_metrics() -> None:
     assert hit is not None
     assert hit.cache_lookup_ms is not None
     assert hit.elapsed_ms == hit.cache_lookup_ms
+
+
+def test_receipt_bytes_are_newline_terminated_and_bounded() -> None:
+    from nemu_graph.services.workflow_effects import (
+        MAX_EFFECT_PAYLOAD_BYTES,
+        canonical_json_bytes,
+    )
+
+    store = MemoryGenerationStore()
+    provider = FixtureLLMProvider([_valid_script()])
+    outcome = _gateway(store, provider).generate(_context())
+
+    encoded = canonical_json_bytes(outcome.marker)
+    assert encoded.endswith(b"\n")
+    assert len(encoded) <= MAX_EFFECT_PAYLOAD_BYTES
+
+
+def test_committed_success_is_authoritative_after_cancellation() -> None:
+    token = CancellationToken()
+
+    class _CancellingStore(MemoryGenerationStore):
+        def commit_generation(
+            self,
+            attempt: AttemptRecord,
+            cache: GenerationCache,
+            result: GenerationResult,
+        ) -> None:
+            super().commit_generation(attempt, cache, result)
+            token.cancel()
+
+    store = _CancellingStore()
+    provider = FixtureLLMProvider([_valid_script()])
+
+    outcome = _gateway(store, provider).generate(_context(), ExecutionControl(cancellation=token))
+
+    assert token.is_cancelled()
+    assert outcome.disposition == "completed"
+    assert store.attempts("e" * 64)[0].outcome == "completed"
+    assert store.get_result("e" * 64) is not None

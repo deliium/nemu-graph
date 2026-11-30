@@ -577,6 +577,33 @@ def test_structured_cancellation_interrupts_a_blocked_read() -> None:
     assert closed == [True]
 
 
+def test_structured_deadline_interrupts_a_blocked_read() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    closed: list[bool] = []
+
+    class _Blocked(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[override]
+            import asyncio
+
+            await asyncio.Event().wait()
+            yield b""  # pragma: no cover - cancelled before this point
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    provider, client = _structured_provider(lambda request: httpx.Response(200, stream=_Blocked()))
+    try:
+        with pytest.raises(ProviderAmbiguousError):
+            provider.generate_structured(  # type: ignore[attr-defined]
+                _structured_request(),
+                ExecutionControl(deadline=time.monotonic() + 0.2),
+            )
+    finally:
+        client.close()
+    assert closed == [True]
+
+
 def test_structured_logging_is_safe() -> None:
     from nemu_graph.domain.execution import ExecutionControl
 
