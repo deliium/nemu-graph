@@ -515,6 +515,31 @@ def test_structured_response_overflow_and_encoding_are_refused() -> None:
     client.close()
 
 
+def test_incomplete_rate_limit_response_cannot_authorize_retry() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    class IncompleteBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):  # type: ignore[override]
+            yield b'{"error":'
+            raise httpx.ReadError("injected incomplete response")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    body = IncompleteBody()
+    provider, client = _structured_provider(
+        lambda request: httpx.Response(429, headers={"retry-after": "1"}, stream=body)
+    )
+    try:
+        with pytest.raises(ProviderAmbiguousError):
+            provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    finally:
+        client.close()
+    assert body.closed
+
+
 def test_structured_cancellation_interrupts_a_blocked_read() -> None:
     from nemu_graph.domain.execution import CancellationToken, ExecutionControl
 
@@ -567,3 +592,127 @@ def test_structured_logging_is_safe() -> None:
     assert "model-secret-output" not in output
     assert "api.example.invalid" not in output
     assert "sk-synthetic-test" not in output
+
+
+def test_structured_calls_suppress_inherited_transport_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from nemu_graph.domain.execution import ExecutionControl
+
+    httpx_logger = logging.getLogger("httpx")
+    original_level = httpx_logger.level
+    original_disabled = httpx_logger.disabled
+    caplog.set_level(logging.DEBUG)
+    provider, client = _structured_provider(lambda request: _structured_success())
+    try:
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    finally:
+        client.close()
+
+    assert "api.example.invalid" not in caplog.text
+    assert "chat/completions" not in caplog.text
+    assert httpx_logger.level == original_level
+    assert httpx_logger.disabled is original_disabled
+
+
+def test_structured_options_cannot_override_wire_fields() -> None:
+    from nemu_graph.generation.models import ChatMessage, StructuredLLMRequest
+
+    request = StructuredLLMRequest(
+        messages=(ChatMessage(role="user", content="ctx"),),
+        model="deepseek-chat",
+        max_output_tokens=64,
+        options={"temperature": 0.2},
+    )
+    captured: dict[str, object] = {}
+    provider, client = _structured_provider(
+        lambda raw: captured.update(body=json.loads(raw.content)) or _structured_success()
+    )
+    from nemu_graph.domain.execution import ExecutionControl
+
+    provider.generate_structured(request, ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["temperature"] == 0.2
+    assert body["model"] == "deepseek-chat"
+    assert body["stream"] is False
+    assert body["response_format"] == {"type": "json_object"}
+    assert "tools" not in body
+
+    with pytest.raises(ValueError):
+        StructuredLLMRequest(
+            messages=(ChatMessage(role="user", content="ctx"),),
+            model="deepseek-chat",
+            max_output_tokens=64,
+            options={"model": "override"},
+        )
+
+
+def test_null_content_length_envelope_is_truncated_not_a_success() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    response = httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": None}, "finish_reason": "length"}]},
+    )
+    provider, client = _structured_provider(lambda request: response)
+    result = provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+    assert result.finish_reason == "length"
+    assert result.text == ""
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("Wed, 21 Oct 2099 07:28:00 GMT", True),
+        ("not-a-date", False),
+        ("", False),
+    ],
+)
+def test_structured_retry_after_date_and_invalid_values(value: str, expected: bool) -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+
+    provider, client = _structured_provider(
+        lambda request: httpx.Response(429, headers={"retry-after": value})
+    )
+    with pytest.raises(ProviderRateLimitedError) as excinfo:
+        provider.generate_structured(  # type: ignore[attr-defined]
+            _structured_request(), ExecutionControl()
+        )
+    client.close()
+    if expected:
+        assert excinfo.value.retry_after_seconds is not None
+        assert excinfo.value.retry_after_seconds > 0
+    else:
+        assert excinfo.value.retry_after_seconds is None
+
+
+def test_incomplete_429_encoding_or_oversize_is_ambiguous() -> None:
+    import gzip
+
+    from nemu_graph.domain.execution import ExecutionControl
+
+    provider, client = _structured_provider(
+        lambda request: httpx.Response(
+            429,
+            content=gzip.compress(b'{"error":"slow down"}'),
+            headers={"content-encoding": "gzip"},
+        )
+    )
+    with pytest.raises(ProviderAmbiguousError):
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+    class _Chunked(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[override]
+            yield b"x" * 40_000
+            yield b"y" * 30_000
+
+    provider, client = _structured_provider(lambda request: httpx.Response(429, stream=_Chunked()))
+    with pytest.raises(ProviderAmbiguousError):
+        provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()

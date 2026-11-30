@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Literal
 
 StructuredMode = Literal["json_object"]
@@ -78,9 +79,16 @@ class StructuredLLMRequest:
             raise ValueError("max_output_tokens must be positive")
         if self.structured_mode != "json_object":
             raise ValueError("structured mode is unsupported")
-        for key in self.options:
-            if not isinstance(key, str) or not key:
-                raise ValueError("option key is invalid")
+        options = dict(self.options)
+        for key, value in options.items():
+            if key not in ("temperature", "top_p"):
+                raise ValueError("structured generation option is unsupported")
+            maximum = 2 if key == "temperature" else 1
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise ValueError("structured generation option must be numeric")
+            if not 0 <= value <= maximum:
+                raise ValueError("structured generation option is out of range")
+        object.__setattr__(self, "options", MappingProxyType(options))
 
 
 @dataclass(frozen=True, slots=True)

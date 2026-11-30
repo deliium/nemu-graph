@@ -12,7 +12,8 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from email.utils import parsedate_to_datetime
 from typing import Any, cast
 
 import httpx
@@ -45,6 +46,30 @@ _LOGGER = logging.getLogger("nemu_graph.integrations.deepseek")
 _PHASE_TIMEOUT_SECONDS = 30.0
 _CANCEL_POLL_SECONDS = 0.05
 _ALLOWED_CONTENT_ENCODING = ("", "identity")
+_TRANSPORT_LOGGERS = ("httpx", "httpcore")
+
+
+@contextlib.contextmanager
+def _isolated_transport_logging() -> Iterator[None]:
+    """Suppress inherited HTTPX/HTTP Core request logging for one call.
+
+    Their request logs include the endpoint URL and can be enabled by the host
+    application or an inherited configuration. NemuGraph owns only its own
+    logger, so isolation is scoped to the structured call and restored exactly.
+    """
+
+    saved: list[tuple[logging.Logger, int, bool]] = []
+    for name in _TRANSPORT_LOGGERS:
+        logger = logging.getLogger(name)
+        saved.append((logger, logger.level, logger.disabled))
+        logger.setLevel(max(logging.CRITICAL, logger.level))
+        logger.disabled = True
+    try:
+        yield None
+    finally:
+        for logger, level, disabled in saved:
+            logger.setLevel(level)
+            logger.disabled = disabled
 
 
 class DeepSeekProvider:
@@ -136,6 +161,7 @@ class DeepSeekProvider:
             "Accept-Encoding": "identity",
         }
         payload: dict[str, object] = {
+            **request.options,
             "model": request.model,
             "messages": [
                 {"role": message.role, "content": message.content} for message in request.messages
@@ -144,7 +170,6 @@ class DeepSeekProvider:
             "response_format": {"type": request.structured_mode},
             "max_tokens": request.max_output_tokens,
         }
-        payload.update(request.options)
         body = _encode_body(payload)
         if len(body) > MAX_PROMPT_BYTES:
             raise ProviderResponseError("provider request is too large")
@@ -162,15 +187,16 @@ class DeepSeekProvider:
             },
         )
         try:
-            result = asyncio.run(
-                self._attempt_once(
-                    url,
-                    headers,
-                    body,
-                    timeout_seconds,
-                    execution,
+            with _isolated_transport_logging():
+                result = asyncio.run(
+                    self._attempt_once(
+                        url,
+                        headers,
+                        body,
+                        timeout_seconds,
+                        execution,
+                    )
                 )
-            )
         except NemuError as error:
             self._failed(type(error), started, "generate_structured")
             raise
@@ -183,9 +209,6 @@ class DeepSeekProvider:
         except httpx.TimeoutException:
             if execution.cancelled():
                 raise ProviderCancelledError(possibly_sent=True) from None
-            if execution.expired(time.monotonic()):
-                self._failed(ProviderDeadlineError, started, "generate_structured")
-                raise ProviderDeadlineError("provider deadline elapsed") from None
             self._failed(ProviderAmbiguousError, started, "generate_structured")
             raise ProviderAmbiguousError("provider outcome is ambiguous") from None
         except httpx.RequestError:
@@ -197,8 +220,8 @@ class DeepSeekProvider:
         if execution.cancelled():
             raise ProviderCancelledError(possibly_sent=True)
         if execution.expired(time.monotonic()):
-            self._failed(ProviderDeadlineError, started, "generate_structured")
-            raise ProviderDeadlineError("provider deadline elapsed")
+            self._failed(ProviderAmbiguousError, started, "generate_structured")
+            raise ProviderAmbiguousError("provider outcome is ambiguous")
 
         _LOGGER.debug(
             "provider structured response",
@@ -235,7 +258,7 @@ class DeepSeekProvider:
             if execution.cancelled():
                 raise ProviderCancelledError(possibly_sent=True) from None
             if execution.expired(time.monotonic()):
-                raise ProviderDeadlineError("provider deadline elapsed") from None
+                raise ProviderAmbiguousError("provider outcome is ambiguous") from None
             raise
         finally:
             watcher.cancel()
@@ -270,16 +293,16 @@ class DeepSeekProvider:
             timeout=httpx.Timeout(timeout_seconds),
         ) as response:
             status = response.status_code
-            if status == 429:
-                raise ProviderRateLimitedError(_retry_after(response.headers))
             if status in (401, 403):
                 raise ProviderAuthError("provider rejected the credentials")
             if status >= 500:
                 raise ProviderAmbiguousError("provider outcome is ambiguous")
-            if not 200 <= status < 300:
+            if status != 429 and not 200 <= status < 300:
                 raise ProviderRejectedError("provider rejected the request")
             encoding = response.headers.get("content-encoding", "").lower()
             if encoding not in _ALLOWED_CONTENT_ENCODING:
+                if status == 429:
+                    raise ProviderAmbiguousError("provider outcome is ambiguous")
                 raise ProviderResponseError("provider response encoding is unsupported")
 
             buffer = bytearray()
@@ -287,10 +310,18 @@ class DeepSeekProvider:
                 if execution.cancelled():
                     raise ProviderCancelledError(possibly_sent=True)
                 if execution.expired(time.monotonic()):
-                    raise ProviderDeadlineError("provider deadline elapsed")
-                buffer.extend(chunk)
-                if len(buffer) > MAX_RESPONSE_BYTES:
+                    raise ProviderAmbiguousError("provider outcome is ambiguous")
+                if len(buffer) + len(chunk) > MAX_RESPONSE_BYTES:
+                    if status == 429:
+                        raise ProviderAmbiguousError("provider outcome is ambiguous")
                     raise ProviderResponseError("provider response is too large")
+                buffer.extend(chunk)
+            if status == 429:
+                try:
+                    buffer.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ProviderAmbiguousError("provider outcome is ambiguous") from None
+                raise ProviderRateLimitedError(_retry_after(response.headers))
         return _decode_response(bytes(buffer))
 
     def _extract_content(self, response: httpx.Response) -> LLMResult:
@@ -356,13 +387,17 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
     value = headers.get("retry-after")
     if value is None:
         return None
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        # Values larger than this already exceed every supported stage deadline.
+        return float(min(int(value.lstrip("0")[:10] or "0"), 1_000_000_000))
     try:
-        seconds = float(value)
-    except ValueError:
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is not None:
+            return max(0.0, deadline.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
         return None
-    if seconds < 0 or seconds > 3600:
-        return None
-    return seconds
+    return None
 
 
 async def _watch_execution(
@@ -381,7 +416,7 @@ async def _watch_execution(
 def _decode_response(raw: bytes) -> StructuredLLMResult:
     try:
         body: Any = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise ProviderResponseError("provider response was not JSON") from None
     if not isinstance(body, dict):
         raise ProviderResponseError("provider response was malformed")
@@ -395,11 +430,14 @@ def _decode_response(raw: bytes) -> StructuredLLMResult:
     if not isinstance(message, dict):
         raise ProviderResponseError("provider response was malformed")
     content = message.get("content")
-    if not isinstance(content, str):
+    finish_reason = _finish_reason(choice.get("finish_reason"))
+    if content is None and finish_reason in {"length", "content_filter", "tool_calls"}:
+        content = ""
+    elif not isinstance(content, str):
         raise ProviderResponseError("provider response was malformed")
     return StructuredLLMResult(
         text=content,
-        finish_reason=_finish_reason(choice.get("finish_reason")),
+        finish_reason=finish_reason,
         usage=_usage(body.get("usage")),
     )
 
@@ -427,7 +465,7 @@ def _usage(value: object) -> TokenUsage:
 
 
 def _count(value: object) -> int | None:
-    if type(value) is int and value >= 0:
+    if type(value) is int and 0 <= value <= 2**63 - 1:
         return value
     return None
 

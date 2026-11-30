@@ -49,7 +49,8 @@ def load_script_source(workspace: Workspace, relative_path: str) -> ScriptSource
     if status.st_size > MAX_SCRIPT_BYTES:
         raise InvalidDataError("script file is too large")
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as script:
+            raw = script.read(MAX_SCRIPT_BYTES + 1)
     except OSError:
         raise StorageError("script file could not be read") from None
     if len(raw) > MAX_SCRIPT_BYTES:

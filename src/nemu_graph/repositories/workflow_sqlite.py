@@ -14,10 +14,12 @@ from __future__ import annotations
 import logging
 import sqlite3
 import stat
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from decimal import Decimal
+from dataclasses import dataclass, replace
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -25,12 +27,16 @@ from uuid import UUID
 from nemu_graph.errors import (
     InvalidDataError,
     NotFoundError,
+    ProviderRateLimitedError,
     StorageError,
     WorkflowBusyError,
     WorkflowConflictError,
 )
 from nemu_graph.repositories.workspace import owned_path
 from nemu_graph.services.workflow_effects import (
+    GENERATION_LEDGER_STORAGE_VERSION,
+    GENERATION_METRICS_STORAGE_VERSION,
+    GENERATION_STAGE_STORAGE_VERSION,
     MAX_EFFECT_PAYLOAD_BYTES,
     STORAGE_SCHEMA_VERSION,
     AttemptRecord,
@@ -39,6 +45,7 @@ from nemu_graph.services.workflow_effects import (
     GenerationCache,
     GenerationProgress,
     GenerationResult,
+    GenerationStageStart,
     RetryReason,
     Stage,
     StartWorkflow,
@@ -116,6 +123,8 @@ _GENERATION_SCHEMA = (
         output_sha256 TEXT NOT NULL,
         artifact_id TEXT,
         revision_id TEXT,
+        cache_lookup_ms INTEGER,
+        elapsed_ms INTEGER,
         FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
     )
     """,
@@ -151,6 +160,18 @@ _GENERATION_SCHEMA = (
     "CREATE INDEX workflow_generation_attempt_started_idx "
     "ON workflow_generation_attempt (started_at)",
 )
+
+_STAGE_START_SCHEMA = """
+    CREATE TABLE workflow_generation_stage_start (
+        effect_key TEXT NOT NULL PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        deadline_at TEXT NOT NULL,
+        UNIQUE (run_id, stage),
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
+    )
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,7 +263,12 @@ def _validate_effects_schema(connection: sqlite3.Connection) -> int:
     if row is None:
         raise StorageError("workflow effects schema is missing")
     version = int(row[0])
-    if version not in (1, STORAGE_SCHEMA_VERSION):
+    if version not in (
+        1,
+        GENERATION_LEDGER_STORAGE_VERSION,
+        GENERATION_STAGE_STORAGE_VERSION,
+        STORAGE_SCHEMA_VERSION,
+    ):
         raise StorageError("workflow effects schema version is unsupported")
     return version
 
@@ -251,7 +277,7 @@ def _initialize_effects(connection: sqlite3.Connection) -> None:
     try:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            for statement in (*_EFFECTS_SCHEMA, *_GENERATION_SCHEMA):
+            for statement in (*_EFFECTS_SCHEMA, *_GENERATION_SCHEMA, _STAGE_START_SCHEMA):
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
@@ -263,15 +289,28 @@ def _initialize_effects(connection: sqlite3.Connection) -> None:
 
 
 def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
-    """Add the generation ledger to a v1 database under the project gate."""
+    """Upgrade the generation ledger additively under the project gate."""
 
     if version >= STORAGE_SCHEMA_VERSION:
         return version
     try:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            for statement in _GENERATION_SCHEMA:
-                connection.execute(statement)
+            if version < GENERATION_LEDGER_STORAGE_VERSION:
+                for statement in _GENERATION_SCHEMA:
+                    connection.execute(statement)
+            if version < GENERATION_STAGE_STORAGE_VERSION:
+                connection.execute(_STAGE_START_SCHEMA)
+            if version in (
+                GENERATION_LEDGER_STORAGE_VERSION,
+                GENERATION_STAGE_STORAGE_VERSION,
+            ):
+                connection.execute(
+                    "ALTER TABLE workflow_generation_result ADD COLUMN cache_lookup_ms INTEGER"
+                )
+                connection.execute(
+                    "ALTER TABLE workflow_generation_result ADD COLUMN elapsed_ms INTEGER"
+                )
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -291,9 +330,19 @@ def _registry_count(connection: sqlite3.Connection) -> int:
     return 0 if row is None else int(row[0])
 
 
-def _has_any_receipt(connection: sqlite3.Connection) -> bool:
-    row = connection.execute("SELECT 1 FROM workflow_effect LIMIT 1").fetchone()
-    return row is not None
+def _has_any_progress(connection: sqlite3.Connection, schema_version: int) -> bool:
+    query = "SELECT 1 FROM workflow_effect"
+    if schema_version >= GENERATION_LEDGER_STORAGE_VERSION:
+        query += (
+            " UNION ALL SELECT 1 FROM workflow_generation_attempt"
+            " UNION ALL SELECT 1 FROM workflow_generation_result"
+        )
+    if schema_version >= GENERATION_STAGE_STORAGE_VERSION:
+        query += " UNION ALL SELECT 1 FROM workflow_generation_stage_start"
+    try:
+        return connection.execute(query + " LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        raise StorageError("workflow progress could not be read") from None
 
 
 def _validate_checkpoint_identity(path: Path) -> None:
@@ -324,7 +373,11 @@ class _RunStore:
             return None
         return _decode_request(bytes(row["request_json"]))
 
-    def register(self, request: StartWorkflow) -> None:
+    def register(self, request: StartWorkflow, *, binding: GenerationBinding | None = None) -> None:
+        if binding is not None and (
+            binding.run_id != request.run_id or binding.generation_mode != request.generation_mode
+        ):
+            raise StorageError("generation binding does not match the run")
         encoded = canonical_json_bytes(_request_payload(request))
         try:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -335,8 +388,13 @@ class _RunStore:
                 ).fetchone()
                 if row is not None:
                     if bytes(row["request_json"]) != encoded:
-                        self._connection.rollback()
                         raise WorkflowConflictError("workflow run inputs conflict")
+                    if binding is not None:
+                        existing = _GenerationStore(self._connection, enabled=True).get_binding(
+                            request.run_id
+                        )
+                        if existing != binding:
+                            raise WorkflowConflictError("workflow generation inputs conflict")
                     self._connection.rollback()
                     return
                 self._connection.execute(
@@ -357,6 +415,8 @@ class _RunStore:
                         encoded,
                     ),
                 )
+                if binding is not None:
+                    _GenerationStore(self._connection, enabled=True)._bind(binding)
                 self._connection.commit()
             except BaseException:
                 try:
@@ -491,9 +551,55 @@ class _EffectStore:
 class _GenerationStore:
     """Durable attempt ledger, cross-run cache, and run-scoped associations."""
 
-    def __init__(self, connection: sqlite3.Connection, *, enabled: bool) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        enabled: bool,
+        has_stage_start: bool = False,
+        has_metrics: bool = False,
+    ) -> None:
         self._connection = connection
         self._enabled = enabled
+        self._has_stage_start = has_stage_start
+        self._has_metrics = has_metrics
+
+    def get_stage_start(self, effect_key: str) -> GenerationStageStart | None:
+        if not self._has_stage_start:
+            return None
+        row = self._fetch(
+            "SELECT effect_key, run_id, stage, started_at, deadline_at "
+            "FROM workflow_generation_stage_start WHERE effect_key = ?",
+            (effect_key,),
+        )
+        if row is None:
+            return None
+        try:
+            return GenerationStageStart(
+                effect_key=str(row["effect_key"]),
+                run_id=canonical_uuid(str(row["run_id"])),
+                stage=cast(Stage, row["stage"]),
+                started_at=str(row["started_at"]),
+                deadline_at=str(row["deadline_at"]),
+            )
+        except (InvalidDataError, ValueError):
+            raise StorageError("generation stage start is corrupt") from None
+
+    def start_stage(self, record: GenerationStageStart) -> None:
+        if not self._has_stage_start:
+            raise StorageError("generation stage storage is unavailable")
+        with self._generation_transaction():
+            self._connection.execute(
+                "INSERT INTO workflow_generation_stage_start "
+                "(effect_key, run_id, stage, started_at, deadline_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    record.effect_key,
+                    str(record.run_id),
+                    record.stage,
+                    record.started_at,
+                    record.deadline_at,
+                ),
+            )
 
     def get_binding(self, run_id: UUID) -> GenerationBinding | None:
         if not self._enabled:
@@ -509,52 +615,32 @@ class _GenerationStore:
         return self._binding(row)
 
     def bind(self, binding: GenerationBinding) -> GenerationBinding:
-        self._require_enabled()
-        try:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._fetch(
-                    "SELECT run_id, schema_version, generation_mode, source_kind, "
-                    "source_sha256, policy_fingerprint, policy_json FROM workflow_generation_binding "
-                    "WHERE run_id = ?",
-                    (str(binding.run_id),),
-                )
-                if row is not None:
-                    existing = self._binding(row)
-                    self._connection.rollback()
-                    if existing != binding:
-                        raise StorageError("generation binding conflicts with stored data")
-                    return existing
-                run_row = self._fetch(
-                    "SELECT revision_id FROM workflow_run WHERE run_id = ?",
-                    (str(binding.run_id),),
-                )
-                if run_row is None:
-                    raise StorageError("generation run is not registered")
-                self._connection.execute(
-                    "INSERT INTO workflow_generation_binding (run_id, schema_version, "
-                    "generation_mode, source_kind, source_sha256, policy_fingerprint, "
-                    "policy_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        str(binding.run_id),
-                        binding.schema_version,
-                        binding.generation_mode,
-                        binding.source_kind,
-                        binding.source_sha256,
-                        binding.policy_fingerprint,
-                        binding.policy_json.encode("utf-8"),
-                    ),
-                )
-                self._connection.commit()
-                return binding
-            except BaseException:
-                try:
-                    self._connection.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-        except sqlite3.Error:
-            raise StorageError("generation binding could not be committed") from None
+        with self._generation_transaction():
+            return self._bind(binding)
+
+    def _bind(self, binding: GenerationBinding) -> GenerationBinding:
+        existing = self.get_binding(binding.run_id)
+        if existing is not None:
+            if existing != binding:
+                raise StorageError("generation binding conflicts with stored data")
+            return existing
+        if _RunStore(self._connection).get(binding.run_id) is None:
+            raise StorageError("generation run is not registered")
+        self._connection.execute(
+            "INSERT INTO workflow_generation_binding (run_id, schema_version, "
+            "generation_mode, source_kind, source_sha256, policy_fingerprint, "
+            "policy_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(binding.run_id),
+                binding.schema_version,
+                binding.generation_mode,
+                binding.source_kind,
+                binding.source_sha256,
+                binding.policy_fingerprint,
+                binding.policy_json.encode("utf-8"),
+            ),
+        )
+        return binding
 
     def get_cache(self, cache_key: str) -> GenerationCache | None:
         if not self._enabled:
@@ -578,49 +664,35 @@ class _GenerationStore:
             raise StorageError("generation cache is corrupt") from None
 
     def put_cache(self, record: GenerationCache) -> GenerationCache:
-        self._require_enabled()
-        try:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._fetch(
-                    "SELECT cache_key, schema_version, contract_version, output_sha256, "
-                    "payload FROM workflow_generation_cache WHERE cache_key = ?",
-                    (record.cache_key,),
-                )
-                if row is not None:
-                    existing = self.get_cache(record.cache_key)
-                    self._connection.rollback()
-                    if existing is None or existing != record:
-                        raise StorageError("generation cache conflicts with stored data")
-                    return existing
-                self._connection.execute(
-                    "INSERT INTO workflow_generation_cache (cache_key, schema_version, "
-                    "contract_version, output_sha256, payload) VALUES (?, ?, ?, ?, ?)",
-                    (
-                        record.cache_key,
-                        record.schema_version,
-                        record.contract_version,
-                        record.output_sha256,
-                        record.payload,
-                    ),
-                )
-                self._connection.commit()
-                return record
-            except BaseException:
-                try:
-                    self._connection.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-        except sqlite3.Error:
-            raise StorageError("generation cache could not be committed") from None
+        with self._generation_transaction():
+            return self._put_cache(record)
+
+    def _put_cache(self, record: GenerationCache) -> GenerationCache:
+        existing = self.get_cache(record.cache_key)
+        if existing is not None:
+            if existing != record:
+                raise StorageError("generation cache conflicts with stored data")
+            return existing
+        self._connection.execute(
+            "INSERT INTO workflow_generation_cache (cache_key, schema_version, "
+            "contract_version, output_sha256, payload) VALUES (?, ?, ?, ?, ?)",
+            (
+                record.cache_key,
+                record.schema_version,
+                record.contract_version,
+                record.output_sha256,
+                record.payload,
+            ),
+        )
+        return record
 
     def get_result(self, effect_key: str) -> GenerationResult | None:
         if not self._enabled:
             return None
         row = self._fetch(
             "SELECT effect_key, run_id, stage, cache_key, output_sha256, artifact_id, "
-            "revision_id FROM workflow_generation_result WHERE effect_key = ?",
+            f"revision_id, {self._metric_columns()} FROM workflow_generation_result "
+            "WHERE effect_key = ?",
             (effect_key,),
         )
         if row is None:
@@ -628,46 +700,48 @@ class _GenerationStore:
         return self._result(row)
 
     def put_result(self, result: GenerationResult) -> GenerationResult:
-        self._require_enabled()
-        try:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._fetch(
-                    "SELECT effect_key, run_id, stage, cache_key, output_sha256, "
-                    "artifact_id, revision_id FROM workflow_generation_result "
-                    "WHERE effect_key = ?",
-                    (result.effect_key,),
-                )
-                if row is not None:
-                    existing = self._result(row)
-                    self._connection.rollback()
-                    if existing != result:
-                        raise StorageError("generation result conflicts with stored data")
-                    return existing
-                self._connection.execute(
-                    "INSERT INTO workflow_generation_result (effect_key, run_id, stage, "
-                    "cache_key, output_sha256, artifact_id, revision_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        result.effect_key,
-                        str(result.run_id),
-                        result.stage,
-                        result.cache_key,
-                        result.output_sha256,
-                        None if result.artifact_id is None else str(result.artifact_id),
-                        None if result.revision_id is None else str(result.revision_id),
-                    ),
-                )
-                self._connection.commit()
-                return result
-            except BaseException:
-                try:
-                    self._connection.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-        except sqlite3.Error:
-            raise StorageError("generation result could not be committed") from None
+        with self._generation_transaction():
+            return self._put_result(result)
+
+    def _put_result(self, result: GenerationResult) -> GenerationResult:
+        existing = self.get_result(result.effect_key)
+        if existing is not None:
+            if existing != result:
+                raise StorageError("generation result conflicts with stored data")
+            return existing
+        if self._has_metrics:
+            self._connection.execute(
+                "INSERT INTO workflow_generation_result (effect_key, run_id, stage, "
+                "cache_key, output_sha256, artifact_id, revision_id, cache_lookup_ms, "
+                "elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    result.effect_key,
+                    str(result.run_id),
+                    result.stage,
+                    result.cache_key,
+                    result.output_sha256,
+                    None if result.artifact_id is None else str(result.artifact_id),
+                    None if result.revision_id is None else str(result.revision_id),
+                    result.cache_lookup_ms,
+                    result.elapsed_ms,
+                ),
+            )
+        else:
+            self._connection.execute(
+                "INSERT INTO workflow_generation_result (effect_key, run_id, stage, "
+                "cache_key, output_sha256, artifact_id, revision_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    result.effect_key,
+                    str(result.run_id),
+                    result.stage,
+                    result.cache_key,
+                    result.output_sha256,
+                    None if result.artifact_id is None else str(result.artifact_id),
+                    None if result.revision_id is None else str(result.revision_id),
+                ),
+            )
+        return result
 
     def get_attempt(self, effect_key: str, attempt_number: int) -> AttemptRecord | None:
         if not self._enabled:
@@ -711,23 +785,56 @@ class _GenerationStore:
             return ()
         rows = self._fetch_all(
             "SELECT effect_key, run_id, stage, cache_key, output_sha256, artifact_id, "
-            "revision_id FROM workflow_generation_result WHERE run_id = ? "
-            "ORDER BY stage, effect_key",
+            f"revision_id, {self._metric_columns()} FROM workflow_generation_result "
+            "WHERE run_id = ? ORDER BY stage, effect_key",
             (str(run_id),),
         )
         return tuple(self._result(row) for row in rows)
 
-    def reserve_attempt(self, record: AttemptRecord) -> AttemptRecord:
+    def reserve_attempt(
+        self,
+        record: AttemptRecord,
+        *,
+        request_limit: int | None = None,
+        token_limit: int | None = None,
+        window_start: str | None = None,
+        window_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> AttemptRecord:
+        if record.outcome != "intent":
+            raise StorageError("generation attempt reservation must be an intent")
         self._require_enabled()
         try:
             self._connection.execute("BEGIN IMMEDIATE")
             try:
-                existing = self.get_attempt(record.effect_key, record.attempt_number)
-                if existing is not None:
-                    self._connection.rollback()
-                    if existing != record:
-                        raise StorageError("generation attempt conflicts with stored data")
-                    return existing
+                if request_limit is not None and token_limit is not None and window_start:
+                    rows = self._fetch_all(
+                        "SELECT started_at, reserved_input_tokens, reserved_output_tokens "
+                        "FROM workflow_generation_attempt WHERE started_at >= ? "
+                        "ORDER BY started_at",
+                        (window_start,),
+                    )
+                    self._check_quota_locked(
+                        rows, record, request_limit, token_limit, window_seconds, now
+                    )
+                previous = self.attempts(record.effect_key)
+                if record.attempt_number != len(previous) + 1:
+                    raise StorageError("generation attempt is not the next ordinal")
+                if previous:
+                    last = previous[-1]
+                    if (
+                        (record.run_id, record.stage) != (last.run_id, last.stage)
+                        or (last.outcome, record.retry_reason)
+                        not in {("invalid", "repair"), ("rate_limited", "throttle")}
+                        or (
+                            record.retry_reason == "throttle"
+                            and (record.variant, record.request_sha256)
+                            != (last.variant, last.request_sha256)
+                        )
+                    ):
+                        raise StorageError("generation retry does not match its predecessor")
+                elif record.retry_reason is not None or record.variant != "primary":
+                    raise StorageError("generation first attempt must be primary")
                 self._connection.execute(
                     "INSERT INTO workflow_generation_attempt (effect_key, attempt_number, "
                     "run_id, stage, variant, retry_reason, request_sha256, "
@@ -759,55 +866,123 @@ class _GenerationStore:
                 except sqlite3.Error:
                     pass
                 raise
+        except ProviderRateLimitedError:
+            raise
         except sqlite3.Error:
             raise StorageError("generation attempt could not be reserved") from None
 
+    def _check_quota_locked(
+        self,
+        rows: list[sqlite3.Row],
+        record: AttemptRecord,
+        request_limit: int,
+        token_limit: int,
+        window_seconds: float,
+        now: float | None,
+    ) -> None:
+        """Reject an over-limit reservation without writing an intent.
+
+        The check runs inside the same transaction as the insert, so two writers
+        cannot both admit the last slot. When the window is full, report the
+        earliest time at which this reservation would fit.
+        """
+
+        requests = len(rows) + 1
+        tokens = (
+            sum(
+                int(row["reserved_input_tokens"]) + int(row["reserved_output_tokens"])
+                for row in rows
+            )
+            + record.reserved_input_tokens
+            + record.reserved_output_tokens
+        )
+        if requests <= request_limit and tokens <= token_limit:
+            return
+        current = time.time() if now is None else now
+        for row in rows:
+            requests -= 1
+            tokens -= int(row["reserved_input_tokens"]) + int(row["reserved_output_tokens"])
+            if requests <= request_limit and tokens <= token_limit:
+                try:
+                    started = datetime.fromisoformat(str(row["started_at"])).timestamp()
+                except (ValueError, OSError, OverflowError):
+                    raise StorageError("generation attempt timestamp is invalid") from None
+                raise ProviderRateLimitedError(max(0.0, started + window_seconds - current))
+        raise ProviderRateLimitedError(float(window_seconds))
+
     def finish_attempt(self, record: AttemptRecord) -> AttemptRecord:
+        with self._generation_transaction():
+            return self._finish_attempt(record)
+
+    def commit_generation(
+        self, attempt: AttemptRecord, cache: GenerationCache, result: GenerationResult
+    ) -> None:
+        if (
+            attempt.outcome != "completed"
+            or (attempt.effect_key, attempt.run_id, attempt.stage)
+            != (result.effect_key, result.run_id, result.stage)
+            or (cache.cache_key, cache.output_sha256) != (result.cache_key, result.output_sha256)
+        ):
+            raise StorageError("generation success records do not match")
+        with self._generation_transaction():
+            self._put_cache(cache)
+            self._put_result(result)
+            self._finish_attempt(attempt)
+
+    @contextmanager
+    def _generation_transaction(self) -> Iterator[None]:
         self._require_enabled()
+        try:
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                yield
+        except sqlite3.Error:
+            raise StorageError("generation records could not be committed") from None
+
+    def _finish_attempt(self, record: AttemptRecord) -> AttemptRecord:
         if record.outcome == "intent":
             raise StorageError("generation attempt has no final outcome")
-        try:
-            self._connection.execute("BEGIN IMMEDIATE")
-            try:
-                existing = self.get_attempt(record.effect_key, record.attempt_number)
-                if existing is None:
-                    raise StorageError("generation attempt is not reserved")
-                if existing.outcome != "intent":
-                    self._connection.rollback()
-                    if existing != record:
-                        raise StorageError("generation attempt is already final")
-                    return existing
-                self._connection.execute(
-                    "UPDATE workflow_generation_attempt SET outcome = ?, latency_ms = ?, "
-                    "input_tokens = ?, output_tokens = ?, total_tokens = ?, "
-                    "estimated_cost_usd = ?, finished_at = ?, error_code = ?, "
-                    "not_before = ? WHERE effect_key = ? AND attempt_number = ?",
-                    (
-                        record.outcome,
-                        record.latency_ms,
-                        record.input_tokens,
-                        record.output_tokens,
-                        record.total_tokens,
-                        None
-                        if record.estimated_cost_usd is None
-                        else str(record.estimated_cost_usd),
-                        record.finished_at,
-                        record.error_code,
-                        record.not_before,
-                        record.effect_key,
-                        record.attempt_number,
-                    ),
-                )
-                self._connection.commit()
-                return record
-            except BaseException:
-                try:
-                    self._connection.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-        except sqlite3.Error:
-            raise StorageError("generation attempt could not be finalized") from None
+        existing = self.get_attempt(record.effect_key, record.attempt_number)
+        if existing is None:
+            raise StorageError("generation attempt is not reserved")
+        if existing.outcome != "intent":
+            if existing != record:
+                raise StorageError("generation attempt is already final")
+            return existing
+        finalized = replace(
+            existing,
+            outcome=record.outcome,
+            latency_ms=record.latency_ms,
+            input_tokens=record.input_tokens,
+            output_tokens=record.output_tokens,
+            total_tokens=record.total_tokens,
+            estimated_cost_usd=record.estimated_cost_usd,
+            finished_at=record.finished_at,
+            error_code=record.error_code,
+            not_before=record.not_before,
+        )
+        if finalized != record:
+            raise StorageError("generation attempt finalization changes its reservation")
+        self._connection.execute(
+            "UPDATE workflow_generation_attempt SET outcome = ?, latency_ms = ?, "
+            "input_tokens = ?, output_tokens = ?, total_tokens = ?, "
+            "estimated_cost_usd = ?, finished_at = ?, error_code = ?, "
+            "not_before = ? WHERE effect_key = ? AND attempt_number = ?",
+            (
+                record.outcome,
+                record.latency_ms,
+                record.input_tokens,
+                record.output_tokens,
+                record.total_tokens,
+                None if record.estimated_cost_usd is None else str(record.estimated_cost_usd),
+                record.finished_at,
+                record.error_code,
+                record.not_before,
+                record.effect_key,
+                record.attempt_number,
+            ),
+        )
+        return record
 
     def recent_attempts(self, since: str) -> tuple[AttemptRecord, ...]:
         if not self._enabled:
@@ -821,28 +996,36 @@ class _GenerationStore:
     def has_generation_progress(self, run_id: UUID) -> bool:
         if not self._enabled:
             return False
-        row = self._fetch(
-            "SELECT 1 FROM workflow_generation_attempt WHERE run_id = ? "
-            "UNION ALL SELECT 1 FROM workflow_generation_result WHERE run_id = ? "
-            "LIMIT 1",
-            (str(run_id), str(run_id)),
+        query = (
+            "SELECT 1 FROM workflow_generation_attempt WHERE run_id = :run_id "
+            "UNION ALL SELECT 1 FROM workflow_generation_result WHERE run_id = :run_id"
         )
+        if self._has_stage_start:
+            query += (
+                " UNION ALL SELECT 1 FROM workflow_generation_stage_start WHERE run_id = :run_id"
+            )
+        row = self._fetch(query + " LIMIT 1", {"run_id": str(run_id)})
         return row is not None
 
     def progress(self, run_id: UUID) -> tuple[GenerationProgress, ...]:
         if not self._enabled:
             return ()
-        rows = self._fetch_all(
-            "SELECT stage, COUNT(*) AS attempts, 0 AS results, 0 AS receipts "
-            "FROM workflow_generation_attempt WHERE run_id = ? GROUP BY stage "
+        query = (
+            "SELECT stage, COUNT(*) AS attempts, 0 AS results, 0 AS receipts, 0 AS started "
+            "FROM workflow_generation_attempt WHERE run_id = :run_id GROUP BY stage "
             "UNION ALL "
-            "SELECT stage, 0, COUNT(*), 0 FROM workflow_generation_result "
-            "WHERE run_id = ? GROUP BY stage "
+            "SELECT stage, 0, COUNT(*), 0, 0 FROM workflow_generation_result "
+            "WHERE run_id = :run_id GROUP BY stage "
             "UNION ALL "
-            "SELECT stage, 0, 0, COUNT(*) FROM workflow_effect "
-            "WHERE run_id = ? GROUP BY stage",
-            (str(run_id), str(run_id), str(run_id)),
+            "SELECT stage, 0, 0, COUNT(*), 0 FROM workflow_effect "
+            "WHERE run_id = :run_id GROUP BY stage"
         )
+        if self._has_stage_start:
+            query += (
+                " UNION ALL SELECT stage, 0, 0, 0, 1 FROM workflow_generation_stage_start "
+                "WHERE run_id = :run_id"
+            )
+        rows = self._fetch_all(query, {"run_id": str(run_id)})
         merged: dict[str, GenerationProgress] = {}
         for row in rows:
             stage = str(row["stage"])
@@ -853,6 +1036,7 @@ class _GenerationStore:
                 attempts=current.attempts + int(row["attempts"]),
                 results=current.results + int(row["results"]),
                 receipts=current.receipts + int(row["receipts"]),
+                started_before_dispatch=current.started_before_dispatch or bool(row["started"]),
             )
         return tuple(merged[stage] for stage in sorted(merged))
 
@@ -874,6 +1058,11 @@ class _GenerationStore:
         except (InvalidDataError, ValueError):
             raise StorageError("generation binding is corrupt") from None
 
+    def _metric_columns(self) -> str:
+        if self._has_metrics:
+            return "cache_lookup_ms, elapsed_ms"
+        return "NULL AS cache_lookup_ms, NULL AS elapsed_ms"
+
     def _result(self, row: sqlite3.Row) -> GenerationResult:
         try:
             artifact = row["artifact_id"]
@@ -886,6 +1075,8 @@ class _GenerationStore:
                 output_sha256=str(row["output_sha256"]),
                 artifact_id=None if artifact is None else canonical_uuid(str(artifact)),
                 revision_id=None if revision is None else canonical_uuid(str(revision)),
+                cache_lookup_ms=_optional_int(row["cache_lookup_ms"]),
+                elapsed_ms=_optional_int(row["elapsed_ms"]),
             )
         except (InvalidDataError, ValueError):
             raise StorageError("generation result is corrupt") from None
@@ -916,13 +1107,13 @@ class _GenerationStore:
                 error_code=_optional_str(row["error_code"]),
                 input_token_ceiling=_optional_int(row["input_token_ceiling"]),
             )
-        except (InvalidDataError, ValueError):
+        except (InvalidDataError, ValueError, InvalidOperation):
             raise StorageError("generation attempt is corrupt") from None
 
     def _fetch(
         self,
         statement: str,
-        parameters: tuple[object, ...],
+        parameters: tuple[object, ...] | dict[str, object],
     ) -> sqlite3.Row | None:
         try:
             return cast(
@@ -935,7 +1126,7 @@ class _GenerationStore:
     def _fetch_all(
         self,
         statement: str,
-        parameters: tuple[object, ...],
+        parameters: tuple[object, ...] | dict[str, object],
     ) -> list[sqlite3.Row]:
         try:
             return list(self._connection.execute(statement, parameters).fetchall())
@@ -1074,8 +1265,6 @@ class WorkflowRuntimeRepository:
                     _initialize_effects(effects)
                 else:
                     effects_schema_version = _validate_effects_schema(effects)
-                    if migrate:
-                        effects_schema_version = _migrate_effects(effects, effects_schema_version)
 
             assert effects is not None
             registry_empty = _registry_count(effects) == 0
@@ -1085,21 +1274,25 @@ class WorkflowRuntimeRepository:
                 _validate_checkpoint_identity(self._paths.checkpoints)
                 checkpoints = _connect(self._paths.checkpoints)
             else:
-                if not registry_empty and _has_any_receipt(effects):
-                    raise StorageError("workflow receipts exist without checkpoint progress")
+                if _has_any_progress(effects, effects_schema_version):
+                    raise StorageError("workflow effects exist without checkpoint progress")
                 if initialize:
                     checkpoints = _connect(self._paths.checkpoints)
                     checkpoints.execute(f"PRAGMA application_id = {_CHECKPOINT_APPLICATION_ID}")
                 elif registry_empty:
                     raise NotFoundError("workflow run not found")
 
+            if migrate:
+                effects_schema_version = _migrate_effects(effects, effects_schema_version)
             saver = None if checkpoints is None else self._checkpointer_factory(checkpoints)
             session = WorkflowSession(
                 run_store=_RunStore(effects),
                 effect_store=_EffectStore(effects),
                 generation_store=_GenerationStore(
                     effects,
-                    enabled=effects_schema_version >= STORAGE_SCHEMA_VERSION,
+                    enabled=effects_schema_version >= GENERATION_LEDGER_STORAGE_VERSION,
+                    has_stage_start=effects_schema_version >= GENERATION_STAGE_STORAGE_VERSION,
+                    has_metrics=effects_schema_version >= GENERATION_METRICS_STORAGE_VERSION,
                 ),
                 checkpointer=saver,
                 state=WorkflowStorageState(

@@ -8,6 +8,7 @@ review notes never cross the gateway boundary.
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from uuid import UUID
@@ -20,6 +21,7 @@ from nemu_graph.generation.stage_outputs import NarrativePlanV1, ParsedScriptV1
 from nemu_graph.generation.stages import (
     CONTINUITY_SPEC,
     NARRATIVE_PLAN_SPEC,
+    REPAIR_HINT_ALLOWANCE,
     SCRIPT_PARSE_SPEC,
     StageInput,
     StageSpec,
@@ -49,18 +51,6 @@ def _chapter(revision: ProjectRevision, chapter_id: UUID) -> Chapter:
     raise ValueError("chapter is not part of the pinned revision")
 
 
-def _strings(chapter: Chapter) -> Iterable[str]:
-    for scene in chapter.scenes:
-        yield scene.intent
-        for beat in scene.beats:
-            yield beat.intent
-    for page in chapter.pages:
-        for panel in page.panels:
-            yield panel.intent
-            for line in panel.dialogue:
-                yield line.text
-
-
 def _referenced_ids(chapter: Chapter) -> set[UUID]:
     referenced: set[UUID] = set()
     for scene in chapter.scenes:
@@ -86,22 +76,43 @@ def select_catalog(
     revision: ProjectRevision,
     chapter: Chapter,
     extra_text: Iterable[str] = (),
+    *,
+    include_chapter_refs: bool = True,
+    required_ids: frozenset[UUID] = frozenset(),
 ) -> CatalogSelection:
     catalog = revision.assets.visual_bible
-    referenced = _referenced_ids(chapter)
-    haystack = "\n".join((*_strings(chapter), *extra_text))
-    characters = [
-        record
-        for record in catalog.characters
-        if record.id in referenced or record.name in haystack
-    ]
-    locations = [
-        record for record in catalog.locations if record.id in referenced or record.name in haystack
-    ]
+    referenced = (_referenced_ids(chapter) if include_chapter_refs else set()) | required_ids
+    haystack = "\n".join(extra_text)
     return CatalogSelection(
-        characters=tuple(sorted(characters, key=lambda item: str(item.id))[:MAX_CATALOG_FACTS]),
-        locations=tuple(sorted(locations, key=lambda item: str(item.id))[:MAX_CATALOG_FACTS]),
+        characters=_catalog_records(catalog.characters, referenced, haystack),
+        locations=_catalog_records(catalog.locations, referenced, haystack),
     )
+
+
+def _catalog_records[RecordT: (Character, Location)](
+    records: Iterable[RecordT], referenced: set[UUID], text: str
+) -> tuple[RecordT, ...]:
+    latest: dict[UUID, RecordT] = {}
+    for record in records:
+        previous = latest.get(record.id)
+        if previous is None or previous.version < record.version:
+            latest[record.id] = record
+
+    by_name: dict[str, list[RecordT]] = {}
+    for record in latest.values():
+        by_name.setdefault(record.name, []).append(record)
+    matches = {
+        entries[0].id
+        for name, entries in by_name.items()
+        if text and len(entries) == 1 and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text)
+    }
+    selected = sorted(
+        (record for record in latest.values() if record.id in referenced or record.id in matches),
+        key=lambda item: (item.id not in referenced, str(item.id)),
+    )
+    if sum(record.id in referenced for record in selected) > MAX_CATALOG_FACTS:
+        raise GenerationInputError("required catalog facts exceed the generation budget")
+    return tuple(selected[:MAX_CATALOG_FACTS])
 
 
 def _character_payload(record: Character) -> dict[str, object]:
@@ -126,13 +137,21 @@ def _constraints(revision: ProjectRevision, chapter: Chapter) -> dict[str, objec
     reviews: list[dict[str, object]] = []
     manifest = revision.manifest
     if isinstance(manifest, Revision):
-        for review in manifest.reviews[:MAX_CONSTRAINTS]:
+        page_ids = {page.id for page in chapter.pages}
+        panel_ids = {panel.id for page in chapter.pages for panel in page.panels}
+        for review in manifest.reviews:
             target = review.target
             if hasattr(target, "page_id"):
+                if target.page_id not in page_ids:
+                    continue
                 target_payload = {"kind": "page", "id": str(target.page_id)}
             else:
+                if target.panel_id not in panel_ids:
+                    continue
                 target_payload = {"kind": "panel", "id": str(target.panel_id)}
             reviews.append({"target": target_payload, "decision": review.decision})
+            if len(reviews) == MAX_CONSTRAINTS:
+                break
     reading_order = [
         {
             "page_id": str(page.id),
@@ -194,7 +213,12 @@ class _Draft:
     catalog_ids: tuple[UUID, ...]
 
 
-def _reduced_drafts(payload: dict[str, object], selection: CatalogSelection) -> list[_Draft]:
+def _reduced_drafts(
+    payload: dict[str, object],
+    selection: CatalogSelection,
+    *,
+    required: frozenset[UUID] = frozenset(),
+) -> list[_Draft]:
     """Return deterministic payload variants from richest to smallest.
 
     Optional facts are dropped in a fixed order so the same inputs always
@@ -227,9 +251,17 @@ def _reduced_drafts(payload: dict[str, object], selection: CatalogSelection) -> 
         current.pop("constraints", None)
         keep()
 
-    current["characters"] = []
-    current["locations"] = []
-    drafts.append(_Draft(current, ()))
+    current["characters"] = [
+        {"id": str(record.id), "version": record.version}
+        for record in selection.characters
+        if record.id in required
+    ]
+    current["locations"] = [
+        {"id": str(record.id), "version": record.version}
+        for record in selection.locations
+        if record.id in required
+    ]
+    drafts.append(_Draft(current, tuple(value for value in selection.ids if value in required)))
     return drafts
 
 
@@ -241,13 +273,18 @@ def _fit_stage_input(
     span_ids: tuple[str, ...] = (),
     upstream_keys: tuple[str, ...] = (),
 ) -> StageInput:
+    # Every stage must leave room for the fixed repair hint so a bounded repair
+    # can be sent without exceeding the same default ceiling.
+    effective_ceiling = input_ceiling - REPAIR_HINT_ALLOWANCE
+    if effective_ceiling <= 0:
+        raise GenerationInputError("stage input exceeds the configured token budget")
     last_error: Exception | None = None
     for draft in drafts:
         try:
             return build_stage_input(
                 spec,
                 draft.payload,
-                input_ceiling=input_ceiling,
+                input_ceiling=effective_ceiling,
                 span_ids=span_ids,
                 catalog_ids=draft.catalog_ids,
                 upstream_keys=upstream_keys,
@@ -267,7 +304,12 @@ def build_script_parse_input(
 ) -> StageInput:
     chapter = _chapter(revision, chapter_id)
     extra = [span.text for span in script.spans] if script is not None else ()
-    selection = select_catalog(revision, chapter, extra)
+    selection = select_catalog(
+        revision,
+        chapter,
+        extra,
+        include_chapter_refs=script is None,
+    )
     payload = _base_payload(revision, chapter, selection)
     if script is not None:
         payload["source"] = {
@@ -300,7 +342,19 @@ def build_narrative_plan_input(
     input_ceiling: int,
 ) -> StageInput:
     chapter = _chapter(revision, chapter_id)
-    selection = select_catalog(revision, chapter)
+    labels = [
+        label
+        for scene in parsed.scenes
+        for label in (scene.location_label, *scene.character_labels)
+        if label is not None
+    ]
+    resolved = frozenset(
+        value
+        for scene in parsed.scenes
+        for value in (scene.location_id, *scene.character_ids)
+        if value is not None
+    )
+    selection = select_catalog(revision, chapter, labels, required_ids=resolved)
     payload = _base_payload(revision, chapter, selection)
     candidates = [
         {"candidate_key": candidate.candidate_key, "intent": candidate.intent}
@@ -313,6 +367,8 @@ def build_narrative_plan_input(
                 "scene_key": scene.scene_key,
                 "intent": scene.intent,
                 "candidate_keys": [candidate.candidate_key for candidate in scene.beat_candidates],
+                "location_id": None if scene.location_id is None else str(scene.location_id),
+                "character_ids": [str(value) for value in scene.character_ids],
             }
             for scene in parsed.scenes
         ]
@@ -320,7 +376,7 @@ def build_narrative_plan_input(
     payload["candidates"] = candidates
     return _fit_stage_input(
         NARRATIVE_PLAN_SPEC,
-        _reduced_drafts(payload, selection),
+        _reduced_drafts(payload, selection, required=resolved),
         input_ceiling=input_ceiling,
         upstream_keys=tuple(candidate["candidate_key"] for candidate in candidates),
     )
@@ -334,7 +390,17 @@ def build_continuity_input(
     input_ceiling: int,
 ) -> StageInput:
     chapter = _chapter(revision, chapter_id)
-    selection = select_catalog(revision, chapter)
+    required = frozenset(
+        value
+        for beat in plan.beats
+        for value in (
+            *beat.character_ids,
+            beat.location_id,
+            *(fact.subject_id for fact in (*beat.state_before, *beat.state_after)),
+        )
+        if value is not None
+    )
+    selection = select_catalog(revision, chapter, include_chapter_refs=False, required_ids=required)
     payload = _base_payload(revision, chapter, selection)
     payload["beats"] = [
         {
@@ -349,7 +415,7 @@ def build_continuity_input(
     ]
     return _fit_stage_input(
         CONTINUITY_SPEC,
-        _reduced_drafts(payload, selection),
+        _reduced_drafts(payload, selection, required=required),
         input_ceiling=input_ceiling,
         upstream_keys=tuple(beat.beat_key for beat in plan.beats),
     )

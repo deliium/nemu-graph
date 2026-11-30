@@ -28,8 +28,13 @@ from nemu_graph.services.workflow_runs import (
 )
 
 EFFECT_SCHEMA_VERSION = 1
-STORAGE_SCHEMA_VERSION = 2
+GENERATION_LEDGER_STORAGE_VERSION = 2
+GENERATION_STAGE_STORAGE_VERSION = 3
+GENERATION_METRICS_STORAGE_VERSION = 4
+STORAGE_SCHEMA_VERSION = GENERATION_METRICS_STORAGE_VERSION
 MAX_EFFECT_PAYLOAD_BYTES = 64 * 1024
+STRUCTURED_EFFECT_BINDING_VERSION = 3
+STRUCTURED_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan", "continuity"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 GenerationMode = Literal["offline", "structured"]
@@ -127,20 +132,33 @@ def compute_effect_key(
     *,
     storyboard_sha256: str,
     upstream: Sequence[UpstreamRef],
+    binding: GenerationBinding | None = None,
 ) -> str:
     """Derive the stable logical identity for one effect."""
 
     if not _SHA256.fullmatch(storyboard_sha256):
         raise InvalidDataError("storyboard digest is invalid")
-    encoded = canonical_json_bytes(
-        identity_payload(
-            request,
-            stage,
-            storyboard_sha256=storyboard_sha256,
-            upstream=upstream,
-        )
+    identity = identity_payload(
+        request,
+        stage,
+        storyboard_sha256=storyboard_sha256,
+        upstream=upstream,
     )
-    return hashlib.sha256(encoded).hexdigest()
+    if (
+        stage in STRUCTURED_STAGES
+        and binding is not None
+        and binding.generation_mode == "structured"
+        and binding.schema_version == STRUCTURED_EFFECT_BINDING_VERSION
+    ):
+        if binding.run_id != request.run_id or request.generation_mode != "structured":
+            raise InvalidDataError("structured effect binding does not match the run")
+        identity["structured_generation"] = {
+            "version": 1,
+            "source_kind": binding.source_kind,
+            "source_sha256": binding.source_sha256,
+            "policy_fingerprint": binding.policy_fingerprint,
+        }
+    return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
 
 
 def derive_artifact_id(effect_key: str) -> UUID:
@@ -176,7 +194,7 @@ class GenerationBinding:
                 raise InvalidDataError("generation policy payload is invalid") from None
             if not isinstance(decoded, dict):
                 raise InvalidDataError("generation policy payload is invalid")
-        if self.schema_version != 2:
+        if self.schema_version not in (2, STRUCTURED_EFFECT_BINDING_VERSION):
             raise InvalidDataError("generation binding version is unsupported")
 
 
@@ -263,12 +281,17 @@ class GenerationResult:
     output_sha256: str
     artifact_id: UUID | None = None
     revision_id: UUID | None = None
+    cache_lookup_ms: int | None = None
+    elapsed_ms: int | None = None
 
     def __post_init__(self) -> None:
         for value in (self.effect_key, self.cache_key, self.output_sha256):
             if not _SHA256.fullmatch(value):
                 raise InvalidDataError("generation result identity is invalid")
         canonical_uuid(self.run_id)
+        for metric in (self.cache_lookup_ms, self.elapsed_ms):
+            if metric is not None and (type(metric) is not int or metric < 0):
+                raise InvalidDataError("generation result metric is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,16 +303,33 @@ class GenerationProgress:
     attempts: int = 0
     results: int = 0
     receipts: int = 0
+    started_before_dispatch: bool = False
 
     @property
     def started(self) -> bool:
-        return self.attempts > 0 or self.results > 0 or self.receipts > 0
+        return self.started_before_dispatch or any((self.attempts, self.results, self.receipts))
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationStageStart:
+    effect_key: str
+    run_id: UUID
+    stage: Stage
+    started_at: str
+    deadline_at: str
+
+    def __post_init__(self) -> None:
+        if not _SHA256.fullmatch(self.effect_key) or self.stage not in STRUCTURED_STAGES:
+            raise InvalidDataError("generation stage identity is invalid")
+        canonical_uuid(self.run_id)
 
 
 class WorkflowRunStore(Protocol):
     def get(self, run_id: UUID) -> StartWorkflow | None: ...
 
-    def register(self, request: StartWorkflow) -> None: ...
+    def register(
+        self, request: StartWorkflow, *, binding: GenerationBinding | None = None
+    ) -> None: ...
 
 
 class WorkflowEffectStore(Protocol):
@@ -322,6 +362,10 @@ class GenerationStore(Protocol):
 
     def bind(self, binding: GenerationBinding) -> GenerationBinding: ...
 
+    def get_stage_start(self, effect_key: str) -> GenerationStageStart | None: ...
+
+    def start_stage(self, record: GenerationStageStart) -> None: ...
+
     def get_cache(self, cache_key: str) -> GenerationCache | None: ...
 
     def put_cache(self, record: GenerationCache) -> GenerationCache: ...
@@ -340,9 +384,22 @@ class GenerationStore(Protocol):
 
     def results_for_run(self, run_id: UUID) -> tuple[GenerationResult, ...]: ...
 
-    def reserve_attempt(self, record: AttemptRecord) -> AttemptRecord: ...
+    def reserve_attempt(
+        self,
+        record: AttemptRecord,
+        *,
+        request_limit: int | None = None,
+        token_limit: int | None = None,
+        window_start: str | None = None,
+        window_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> AttemptRecord: ...
 
     def finish_attempt(self, record: AttemptRecord) -> AttemptRecord: ...
+
+    def commit_generation(
+        self, attempt: AttemptRecord, cache: GenerationCache, result: GenerationResult
+    ) -> None: ...
 
     def recent_attempts(self, since: str) -> tuple[AttemptRecord, ...]: ...
 

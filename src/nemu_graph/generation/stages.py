@@ -27,6 +27,7 @@ from nemu_graph.generation.stage_outputs import (
 StageName = Literal["script_parse", "narrative_plan", "continuity"]
 
 FRAMING_TOKEN_ALLOWANCE = 64
+REPAIR_HINT_ALLOWANCE = 256
 SPEC_VERSION = "1"
 
 
@@ -124,7 +125,10 @@ def build_stage_input(
     catalog_ids: tuple[UUID, ...] = (),
     upstream_keys: tuple[str, ...] = (),
 ) -> StageInput:
-    messages = render_messages(spec, payload)
+    try:
+        messages = render_messages(spec, payload)
+    except ValueError:
+        raise GenerationInputError("stage input exceeds the configured token budget") from None
     estimate = estimate_input_tokens(messages)
     if estimate > input_ceiling:
         raise GenerationInputError("stage input exceeds the configured token budget")
@@ -142,19 +146,21 @@ def build_stage_input(
 def _normalize_script_parse(draft: BaseModel, stage_input: StageInput) -> BaseModel:
     parsed = cast(ParsedScriptDraftV1, draft)
     allowed = set(stage_input.span_ids)
+    span_order = {span_id: index for index, span_id in enumerate(stage_input.span_ids)}
     seen: set[str] = set()
     scenes: list[ParsedScene] = []
+    previous_scene = -1
     for scene_index, scene in enumerate(parsed.scenes, start=1):
-        for span_id in scene.source_span_ids:
-            if span_id not in allowed:
-                raise StageValidationError("unknown_span_reference")
-            seen.add(span_id)
+        scene_positions = _span_positions(scene.source_span_ids, span_order, seen)
         candidates: list[BeatCandidate] = []
+        previous_candidate = -1
         for candidate_index, candidate in enumerate(scene.beat_candidates, start=1):
-            for span_id in candidate.source_span_ids:
-                if span_id not in allowed:
-                    raise StageValidationError("unknown_span_reference")
-                seen.add(span_id)
+            positions = _span_positions(candidate.source_span_ids, span_order, seen)
+            if positions:
+                if positions[0] < previous_candidate:
+                    raise StageValidationError("unordered_span_reference")
+                previous_candidate = positions[0]
+                scene_positions.extend(positions)
             candidates.append(
                 BeatCandidate(
                     candidate_key=f"s{scene_index:03d}b{candidate_index:03d}",
@@ -162,13 +168,20 @@ def _normalize_script_parse(draft: BaseModel, stage_input: StageInput) -> BaseMo
                     source_span_ids=candidate.source_span_ids,
                 )
             )
+        if scene_positions:
+            first_position = min(scene_positions)
+            if first_position < previous_scene:
+                raise StageValidationError("unordered_span_reference")
+            previous_scene = first_position
         scenes.append(
             ParsedScene(
                 scene_key=f"s{scene_index:03d}",
                 intent=scene.intent,
                 source_span_ids=scene.source_span_ids,
                 location_label=scene.location_label,
+                location_id=_resolve_label(stage_input, "locations", scene.location_label),
                 character_labels=scene.character_labels,
+                character_ids=_resolve_labels(stage_input, "characters", scene.character_labels),
                 beat_candidates=tuple(candidates),
             )
         )
@@ -177,20 +190,85 @@ def _normalize_script_parse(draft: BaseModel, stage_input: StageInput) -> BaseMo
     return ParsedScriptV1(schema_version=1, scenes=tuple(scenes))
 
 
+def _span_positions(
+    references: tuple[str, ...], span_order: Mapping[str, int], seen: set[str]
+) -> list[int]:
+    try:
+        positions = [span_order[reference] for reference in references]
+    except KeyError:
+        raise StageValidationError("unknown_span_reference") from None
+    if positions != sorted(set(positions)):
+        raise StageValidationError("unordered_span_reference")
+    seen.update(references)
+    return positions
+
+
+def _catalog_group(stage_input: StageInput, group: str) -> set[str]:
+    records = stage_input.payload.get(group)
+    if not isinstance(records, list):
+        return set()
+    return {str(record["id"]) for record in records if isinstance(record, dict) and "id" in record}
+
+
+def _catalog_names(stage_input: StageInput, group: str) -> Mapping[str, UUID | None]:
+    """Map an exact catalog name to its ID, or to ``None`` when ambiguous."""
+
+    records = stage_input.payload.get(group)
+    if not isinstance(records, list):
+        return {}
+    names: dict[str, UUID | None] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        name = record.get("name")
+        identifier = record.get("id")
+        if not isinstance(name, str) or not isinstance(identifier, str):
+            continue
+        try:
+            parsed = UUID(identifier)
+        except ValueError:
+            continue
+        names[name] = None if name in names and names[name] != parsed else parsed
+    return names
+
+
+def _resolve_label(stage_input: StageInput, group: str, label: str | None) -> UUID | None:
+    if label is None:
+        return None
+    return _catalog_names(stage_input, group).get(label)
+
+
+def _resolve_labels(
+    stage_input: StageInput,
+    group: str,
+    labels: tuple[str, ...],
+) -> tuple[UUID, ...]:
+    names = _catalog_names(stage_input, group)
+    resolved: list[UUID] = []
+    for label in labels:
+        value = names.get(label)
+        if value is not None and value not in resolved:
+            resolved.append(value)
+    return tuple(resolved)
+
+
 def _normalize_narrative_plan(draft: BaseModel, stage_input: StageInput) -> BaseModel:
     plan = cast(NarrativePlanDraftV1, draft)
     candidates = set(stage_input.upstream_keys)
     catalog = set(stage_input.catalog_ids)
+    characters = _catalog_group(stage_input, "characters")
+    locations = _catalog_group(stage_input, "locations")
     seen: set[str] = set()
     beats: list[PlanBeat] = []
     for index, beat in enumerate(plan.beats, start=1):
         if beat.candidate_key not in candidates or beat.candidate_key in seen:
             raise StageValidationError("unknown_or_duplicate_candidate")
         seen.add(beat.candidate_key)
-        for character_id in beat.character_ids:
-            if character_id not in catalog:
-                raise StageValidationError("unknown_character_reference")
-        if beat.location_id is not None and beat.location_id not in catalog:
+        if len(set(beat.character_ids)) != len(beat.character_ids) or any(
+            str(character_id) not in characters for character_id in beat.character_ids
+        ):
+            raise StageValidationError("unknown_character_reference")
+        if beat.location_id is not None and str(beat.location_id) not in locations:
             raise StageValidationError("unknown_location_reference")
         for fact in (*beat.state_before, *beat.state_after):
             if fact.subject_id is not None and fact.subject_id not in catalog:
@@ -208,15 +286,25 @@ def _normalize_narrative_plan(draft: BaseModel, stage_input: StageInput) -> Base
         )
     if candidates and seen != candidates:
         raise StageValidationError("incomplete_candidate_coverage")
+    if tuple(beat.candidate_key for beat in beats) != stage_input.upstream_keys:
+        raise StageValidationError("unordered_candidate_reference")
     return NarrativePlanV1(schema_version=1, beats=tuple(beats))
 
 
 def _normalize_continuity(draft: BaseModel, stage_input: StageInput) -> BaseModel:
     report = cast(ContinuityReportV1, draft)
-    known = set(stage_input.upstream_keys)
+    order = {key: index for index, key in enumerate(stage_input.upstream_keys)}
+    last = -1
+    seen: set[tuple[str, str, str, str]] = set()
     for issue in report.issues:
-        if issue.beat_key not in known:
+        position = order.get(issue.beat_key)
+        if position is None:
             raise StageValidationError("unknown_beat_reference")
+        identity = (issue.beat_key, issue.severity, issue.kind, issue.suggestion)
+        if position < last or identity in seen:
+            raise StageValidationError("unordered_or_duplicate_issue")
+        seen.add(identity)
+        last = position
     return ContinuityReportV1(schema_version=1, issues=report.issues)
 
 
@@ -287,6 +375,7 @@ __all__ = [
     "CONTINUITY_SPEC",
     "FRAMING_TOKEN_ALLOWANCE",
     "NARRATIVE_PLAN_SPEC",
+    "REPAIR_HINT_ALLOWANCE",
     "SCRIPT_PARSE_SPEC",
     "SPEC_VERSION",
     "STAGE_SPECS",

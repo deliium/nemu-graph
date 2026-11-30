@@ -21,6 +21,11 @@ Severity = Literal["info", "warning", "error"]
 IssueKind = Literal["missing_state", "contradiction", "unresolved_reference", "other"]
 StateAttribute = Literal["location", "possession", "knowledge", "condition"]
 
+IntentText = Annotated[NonBlankText, Field(max_length=500)]
+LabelText = Annotated[NonBlankText, Field(max_length=120)]
+StateValueText = Annotated[NonBlankText, Field(max_length=200)]
+SuggestionText = Annotated[NonBlankText, Field(max_length=500)]
+
 MAX_SCENES = 32
 MAX_CANDIDATES = 16
 MAX_BEATS = 64
@@ -30,15 +35,15 @@ MAX_STATE_FACTS = 8
 
 
 class BeatCandidateDraft(DomainModel):
-    intent: NonBlankText
+    intent: IntentText
     source_span_ids: tuple[SpanId, ...] = Field(default=(), max_length=8)
 
 
 class SceneDraft(DomainModel):
-    intent: NonBlankText
+    intent: IntentText
     source_span_ids: tuple[SpanId, ...] = Field(default=(), max_length=8)
-    location_label: NonBlankText | None = None
-    character_labels: tuple[NonBlankText, ...] = Field(default=(), max_length=MAX_LABELS)
+    location_label: LabelText | None = None
+    character_labels: tuple[LabelText, ...] = Field(default=(), max_length=MAX_LABELS)
     beat_candidates: tuple[BeatCandidateDraft, ...] = Field(default=(), max_length=MAX_CANDIDATES)
 
 
@@ -49,16 +54,18 @@ class ParsedScriptDraftV1(DomainModel):
 
 class BeatCandidate(DomainModel):
     candidate_key: CandidateKey
-    intent: NonBlankText
+    intent: IntentText
     source_span_ids: tuple[SpanId, ...] = ()
 
 
 class ParsedScene(DomainModel):
     scene_key: SceneKey
-    intent: NonBlankText
+    intent: IntentText
     source_span_ids: tuple[SpanId, ...] = ()
-    location_label: NonBlankText | None = None
-    character_labels: tuple[NonBlankText, ...] = ()
+    location_label: LabelText | None = None
+    location_id: UUID | None = None
+    character_labels: tuple[LabelText, ...] = ()
+    character_ids: tuple[UUID, ...] = ()
     beat_candidates: tuple[BeatCandidate, ...] = ()
 
 
@@ -70,12 +77,12 @@ class ParsedScriptV1(DomainModel):
 class StateFact(DomainModel):
     subject_id: UUID | None = None
     attribute: StateAttribute
-    value: NonBlankText
+    value: StateValueText
 
 
 class PlanBeatDraft(DomainModel):
     candidate_key: CandidateKey
-    objective: NonBlankText
+    objective: IntentText
     character_ids: tuple[UUID, ...] = Field(default=(), max_length=MAX_LABELS)
     location_id: UUID | None = None
     state_before: tuple[StateFact, ...] = Field(default=(), max_length=MAX_STATE_FACTS)
@@ -90,7 +97,7 @@ class NarrativePlanDraftV1(DomainModel):
 class PlanBeat(DomainModel):
     beat_key: PlanBeatKey
     candidate_key: CandidateKey
-    objective: NonBlankText
+    objective: IntentText
     character_ids: tuple[UUID, ...] = ()
     location_id: UUID | None = None
     state_before: tuple[StateFact, ...] = ()
@@ -106,7 +113,7 @@ class ContinuityIssue(DomainModel):
     beat_key: PlanBeatKey
     severity: Severity
     kind: IssueKind
-    suggestion: NonBlankText
+    suggestion: SuggestionText
 
 
 class ContinuityReportV1(DomainModel):

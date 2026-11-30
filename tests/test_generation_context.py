@@ -151,7 +151,7 @@ def test_optional_facts_are_dropped_deterministically_before_rejecting(tmp_path:
     _, revision = _revision(tmp_path)
     chapter = revision.project.chapters[0]
 
-    reduced = build_script_parse_input(revision, chapter.id, None, input_ceiling=3000)
+    reduced = build_script_parse_input(revision, chapter.id, None, input_ceiling=3100)
     assert "description" not in reduced.payload["characters"][0]
     assert reduced.payload["characters"][0]["id"] == str(support.CHARACTER_ID)
     assert "constraints" in reduced.payload
@@ -159,14 +159,14 @@ def test_optional_facts_are_dropped_deterministically_before_rejecting(tmp_path:
     assert reduced.span_ids == ("sp0001", "sp0002", "sp0003", "sp0004", "sp0005")
     assert [span["span_id"] for span in reduced.payload["spans"]] == list(reduced.span_ids)
 
-    no_catalog = build_script_parse_input(revision, chapter.id, None, input_ceiling=2500)
+    no_catalog = build_script_parse_input(revision, chapter.id, None, input_ceiling=2800)
     assert no_catalog.payload["characters"] == []
     assert no_catalog.payload["locations"] == []
     assert "constraints" not in no_catalog.payload
     assert no_catalog.span_ids == reduced.span_ids
 
     with pytest.raises(GenerationInputError):
-        build_script_parse_input(revision, chapter.id, None, input_ceiling=2000)
+        build_script_parse_input(revision, chapter.id, None, input_ceiling=2600)
 
 
 def _parsed_script(revision) -> ParsedScriptV1:
@@ -197,7 +197,11 @@ def _parsed_script(revision) -> ParsedScriptV1:
         }
     )
     normalized = SCRIPT_PARSE_SPEC.normalize(draft, stage_input)
-    return ParsedScriptV1.model_validate(normalized.model_dump(mode="json"))
+    parsed = ParsedScriptV1.model_validate(normalized.model_dump(mode="json"))
+    assert parsed.scenes[0].location_id == support.LOCATION_ID
+    assert parsed.scenes[0].character_ids == (support.CHARACTER_ID,)
+    assert parsed.scenes[1].location_id is None
+    return parsed
 
 
 def test_narrative_and_continuity_inputs_use_typed_upstream_only(tmp_path: Path) -> None:
@@ -236,6 +240,13 @@ def test_narrative_and_continuity_inputs_use_typed_upstream_only(tmp_path: Path)
     normalized = NARRATIVE_PLAN_SPEC.normalize(plan_draft, plan_input)
     plan = NarrativePlanV1.model_validate(normalized.model_dump(mode="json"))
     assert plan.beats[0].beat_key == "p001"
+
+    wrong_kind = plan_draft.model_dump(mode="json")
+    wrong_kind["beats"][0]["character_ids"] = [str(support.LOCATION_ID)]
+    with pytest.raises(ValueError, match="unknown_character_reference"):
+        NARRATIVE_PLAN_SPEC.normalize(
+            NARRATIVE_PLAN_SPEC.draft_model.model_validate(wrong_kind), plan_input
+        )
 
     continuity_input = build_continuity_input(revision, chapter.id, plan, input_ceiling=8192)
     assert continuity_input.upstream_keys == ("p001",)
@@ -276,3 +287,150 @@ def test_catalog_selection_omits_unreferenced_entries(tmp_path: Path) -> None:
     assert set(selection.ids) == {support.CHARACTER_ID, support.LOCATION_ID}
     assert CONTINUITY_SPEC.stage == "continuity"
     assert canonical_json_bytes({"b": 1, "a": 2}) == b'{"a":2,"b":1}'
+
+
+def _repair_hint():
+    from nemu_graph.generation.models import ChatMessage
+
+    return ChatMessage(
+        role="user",
+        content=(
+            '{"repair":{"validation_class":"schema_mismatch"},'
+            '"instruction":"Return exactly one JSON object that satisfies the supplied '
+            'JSON Schema. Do not include prose."}'
+        ),
+    )
+
+
+@pytest.mark.parametrize("use_script", [False, True])
+def test_all_stages_fit_default_budget_for_both_real_routes(
+    tmp_path: Path, use_script: bool
+) -> None:
+    from nemu_graph.generation.stages import NARRATIVE_PLAN_SPEC, spec_for
+
+    workspace, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    source = None
+    if use_script:
+        script_path = workspace.root / "scripts" / "chapter.txt"
+        script_path.write_bytes(FIXTURE_SCRIPT.read_bytes())
+        source = load_script_source(workspace, "scripts/chapter.txt")
+    parse_input = build_script_parse_input(revision, chapter.id, source, input_ceiling=4096)
+    spans = [span["span_id"] for span in parse_input.payload["spans"]]
+    draft = SCRIPT_PARSE_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "scenes": [
+                {
+                    "intent": f"scene {span_id}",
+                    "source_span_ids": [span_id],
+                    "character_labels": ["Aoi"],
+                    "location_label": "雨のバス停",
+                    "beat_candidates": [
+                        {"intent": f"beat {span_id}", "source_span_ids": [span_id]}
+                    ],
+                }
+                for span_id in spans
+            ],
+        }
+    )
+    parsed = ParsedScriptV1.model_validate(
+        SCRIPT_PARSE_SPEC.normalize(draft, parse_input).model_dump(mode="json")
+    )
+    plan_input = build_narrative_plan_input(revision, chapter.id, parsed, input_ceiling=4096)
+    all_candidates = [candidate for scene in parsed.scenes for candidate in scene.beat_candidates]
+    character_ids = parsed.scenes[0].character_ids
+    location_id = parsed.scenes[0].location_id
+    plan_draft = NARRATIVE_PLAN_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "beats": [
+                {
+                    "candidate_key": candidate.candidate_key,
+                    "objective": candidate.intent,
+                    "character_ids": [str(value) for value in character_ids],
+                    "location_id": None if location_id is None else str(location_id),
+                    "state_before": [],
+                    "state_after": [],
+                }
+                for candidate in all_candidates
+            ],
+        }
+    )
+    plan = NarrativePlanV1.model_validate(
+        NARRATIVE_PLAN_SPEC.normalize(plan_draft, plan_input).model_dump(mode="json")
+    )
+    continuity_input = build_continuity_input(revision, chapter.id, plan, input_ceiling=4096)
+
+    hint = _repair_hint()
+    for stage_input in (parse_input, plan_input, continuity_input):
+        assert stage_input.estimated_input_tokens <= 4096
+        assert estimate_input_tokens((*stage_input.messages, hint)) <= 4096
+    assert spec_for("continuity") is CONTINUITY_SPEC
+
+
+def test_required_references_survive_reduction_ladder(tmp_path: Path) -> None:
+    from nemu_graph.generation.stages import NARRATIVE_PLAN_SPEC
+
+    _, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    parsed = _parsed_script(revision)
+    plan_input = build_narrative_plan_input(revision, chapter.id, parsed, input_ceiling=3500)
+    assert support.CHARACTER_ID in plan_input.catalog_ids
+    assert support.LOCATION_ID in plan_input.catalog_ids
+
+    plan_draft = NARRATIVE_PLAN_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "beats": [
+                {
+                    "candidate_key": "s001b001",
+                    "objective": "再会を描く。",
+                    "character_ids": [str(support.CHARACTER_ID)],
+                    "location_id": str(support.LOCATION_ID),
+                    "state_before": [],
+                    "state_after": [],
+                }
+            ],
+        }
+    )
+    plan = NarrativePlanV1.model_validate(
+        NARRATIVE_PLAN_SPEC.normalize(plan_draft, plan_input).model_dump(mode="json")
+    )
+    continuity_input = build_continuity_input(revision, chapter.id, plan, input_ceiling=2700)
+    exposed = {
+        record["id"]
+        for group in ("characters", "locations")
+        for record in continuity_input.payload.get(group, [])
+    }
+    assert str(support.CHARACTER_ID) in exposed
+    assert str(support.LOCATION_ID) in exposed
+
+
+def test_unknown_labels_stay_labels_and_never_invent_ids(tmp_path: Path) -> None:
+    _, revision = _revision(tmp_path)
+    chapter = revision.project.chapters[0]
+    stage_input = build_script_parse_input(revision, chapter.id, None, input_ceiling=8192)
+    spans = list(stage_input.span_ids)
+    draft = SCRIPT_PARSE_SPEC.draft_model.model_validate(
+        {
+            "schema_version": 1,
+            "scenes": [
+                {
+                    "intent": f"x {span_id}",
+                    "source_span_ids": [span_id],
+                    "location_label": "Unknown place",
+                    "character_labels": ["Unknown person"],
+                    "beat_candidates": [],
+                }
+                for span_id in spans
+            ],
+        }
+    )
+    parsed = ParsedScriptV1.model_validate(
+        SCRIPT_PARSE_SPEC.normalize(draft, stage_input).model_dump(mode="json")
+    )
+    assert parsed.scenes[0].location_label == "Unknown place"
+    assert parsed.scenes[0].character_labels == ("Unknown person",)
+    assert parsed.scenes[0].location_id is None
+    assert parsed.scenes[0].character_ids == ()

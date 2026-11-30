@@ -20,6 +20,10 @@ class CancellationToken:
     def is_cancelled(self) -> bool:
         return self._event.is_set()
 
+    def wait(self, seconds: float) -> bool:
+        """Wait for cancellation or until the supplied interval elapses."""
+        return self._event.wait(seconds)
+
 
 @dataclass(frozen=True, slots=True)
 class ExecutionControl:

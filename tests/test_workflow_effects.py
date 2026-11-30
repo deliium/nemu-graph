@@ -199,7 +199,7 @@ def test_runtime_bootstrap_branches(tmp_path: Path) -> None:
 
     connection = sqlite3.connect(paths.effects)
     try:
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 2
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 4
     finally:
         connection.close()
     connection = sqlite3.connect(paths.checkpoints)
@@ -285,6 +285,27 @@ def _binding(**overrides: object):
     }
     values.update(overrides)
     return GenerationBinding(**values)  # type: ignore[arg-type]
+
+
+def test_structured_effect_key_binds_source_and_policy_without_changing_legacy_keys() -> None:
+    from dataclasses import replace
+
+    from nemu_graph.services.workflow_effects import STRUCTURED_EFFECT_BINDING_VERSION
+
+    request = replace(_request(), generation_mode="structured")
+    legacy = _binding()
+    current = replace(legacy, schema_version=STRUCTURED_EFFECT_BINDING_VERSION)
+
+    def effect_key(binding, stage="script_parse"):
+        return compute_effect_key(
+            request, stage, storyboard_sha256=DIGEST, upstream=(), binding=binding
+        )
+
+    assert effect_key(None) == effect_key(legacy)
+    assert effect_key(current) != effect_key(legacy)
+    assert effect_key(current) != effect_key(replace(current, source_sha256="d" * 64))
+    assert effect_key(current) != effect_key(replace(current, policy_fingerprint="e" * 64))
+    assert effect_key(current, "concept") == effect_key(legacy, "concept")
 
 
 def _attempt(**overrides: object):
@@ -394,6 +415,84 @@ def test_corrupt_generation_cache_is_refused(tmp_path: Path) -> None:
             session.generation_store.get_cache(key)
 
 
+def test_generation_success_rolls_back_when_accounting_cannot_commit(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        reserved = session.generation_store.reserve_attempt(_attempt())
+
+    connection = sqlite3.connect(root / ".nemu" / "workflow-effects.sqlite3")
+    try:
+        connection.execute(
+            "CREATE TRIGGER refuse_finalization BEFORE UPDATE ON workflow_generation_attempt "
+            "BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    cache = _cache(canonical_json_bytes({"schema_version": 1, "ok": True}))
+    result = _result()
+    with repository.open(initialize=False) as session:
+        store = session.generation_store
+        with pytest.raises(StorageError):
+            store.commit_generation(_attempt(outcome="completed"), cache, result)
+        assert store.get_cache(cache.cache_key) is None
+        assert store.get_result(result.effect_key) is None
+        assert store.open_attempt(reserved.effect_key) == reserved
+
+
+def test_structured_registration_rolls_back_when_binding_fails(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    root = _root(tmp_path)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True):
+        pass
+    connection = sqlite3.connect(root / ".nemu" / "workflow-effects.sqlite3")
+    try:
+        connection.execute(
+            "CREATE TRIGGER refuse_binding BEFORE INSERT ON workflow_generation_binding "
+            "BEGIN SELECT RAISE(ABORT, 'injected write failure'); END"
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    request = replace(_request(), generation_mode="structured")
+    with repository.open(initialize=False) as session:
+        with pytest.raises(StorageError):
+            session.run_store.register(request, binding=_binding())
+        assert session.run_store.get(request.run_id) is None
+        assert session.generation_store.get_binding(request.run_id) is None
+
+
+def test_missing_saver_with_only_pre_dispatch_progress_is_not_recreated(tmp_path: Path) -> None:
+    from nemu_graph.services.workflow_effects import GenerationStageStart
+
+    repository = WorkflowRuntimeRepository(_root(tmp_path))
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        session.generation_store.start_stage(
+            GenerationStageStart(
+                effect_key="c" * 64,
+                run_id=RUN_ID,
+                stage="script_parse",
+                started_at="2026-11-30T10:00:00+00:00",
+                deadline_at="2026-11-30T10:00:30+00:00",
+            )
+        )
+        assert session.generation_store.has_generation_progress(RUN_ID)
+        assert session.generation_store.progress(RUN_ID)[0].started
+
+    repository.paths.checkpoints.unlink()
+    with pytest.raises(StorageError, match="without checkpoint"):
+        with repository.open(initialize=True, migrate=True):
+            pytest.fail("must refuse lost shared checkpoint storage")
+    assert not repository.paths.checkpoints.exists()
+
+
 def test_v1_database_migrates_on_write_and_not_on_read(tmp_path: Path) -> None:
     root = _root(tmp_path)
     repository = WorkflowRuntimeRepository(root)
@@ -404,6 +503,7 @@ def test_v1_database_migrates_on_write_and_not_on_read(tmp_path: Path) -> None:
     connection = sqlite3.connect(effects)
     try:
         for table in (
+            "workflow_generation_stage_start",
             "workflow_generation_attempt",
             "workflow_generation_result",
             "workflow_generation_cache",
@@ -422,12 +522,12 @@ def test_v1_database_migrates_on_write_and_not_on_read(tmp_path: Path) -> None:
             session.generation_store.bind(_binding())
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 2
+        assert session.state.effects_schema_version == 4
         session.generation_store.bind(_binding())
 
     connection = sqlite3.connect(effects)
     try:
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 2
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 4
     finally:
         connection.close()
 
@@ -528,3 +628,136 @@ def test_structured_result_survives_reconnect_without_redispatch(tmp_path: Path)
 
 def replace_context(context: object):
     return replace(context, stage_input=None)  # type: ignore[arg-type]
+
+
+def test_reservation_quota_is_enforced_inside_the_write_transaction(tmp_path: Path) -> None:
+    from nemu_graph.errors import ProviderRateLimitedError
+
+    repository = WorkflowRuntimeRepository(_root(tmp_path))
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        first = session.generation_store.reserve_attempt(
+            _attempt(),
+            request_limit=1,
+            token_limit=1_000_000,
+            window_start="2026-11-30T09:59:00+00:00",
+            now=1_000_000.0,
+        )
+        assert session.generation_store.get_attempt("c" * 64, 1) == first
+        with pytest.raises(ProviderRateLimitedError):
+            session.generation_store.reserve_attempt(
+                _attempt(effect_key="d" * 64),
+                request_limit=1,
+                token_limit=1_000_000,
+                window_start="2026-11-30T09:59:00+00:00",
+                now=1_000_000.0,
+            )
+        assert session.generation_store.get_attempt("d" * 64, 1) is None
+        with pytest.raises(ProviderRateLimitedError):
+            session.generation_store.reserve_attempt(
+                _attempt(effect_key="e" * 64, reserved_input_tokens=2_000_000),
+                request_limit=100,
+                token_limit=1_000_000,
+                window_start="2026-11-30T09:59:00+00:00",
+                now=1_000_000.0,
+            )
+        assert session.generation_store.get_attempt("e" * 64, 1) is None
+
+
+def test_v3_database_adds_metrics_without_losing_rows(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        session.generation_store.put_result(_result())
+
+    effects = root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects)
+    try:
+        connection.execute("ALTER TABLE workflow_generation_result DROP COLUMN cache_lookup_ms")
+        connection.execute("ALTER TABLE workflow_generation_result DROP COLUMN elapsed_ms")
+        connection.execute("PRAGMA user_version = 3")
+        connection.commit()
+    finally:
+        connection.close()
+
+    with repository.open(initialize=False, migrate=True) as session:
+        assert session.state.effects_schema_version == 4
+        result = session.generation_store.get_result("c" * 64)
+        assert result is not None
+        assert result.cache_lookup_ms is None
+        assert result.elapsed_ms is None
+
+
+@pytest.mark.parametrize("progress", ["intent", "result", "receipt"])
+def test_missing_saver_with_run_progress_fails_closed(tmp_path: Path, progress: str) -> None:
+    repository = WorkflowRuntimeRepository(_root(tmp_path))
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        if progress == "intent":
+            session.generation_store.reserve_attempt(_attempt())
+        elif progress == "result":
+            session.generation_store.put_result(_result())
+        else:
+            session.effect_store.put(_receipt(_request()))
+
+    repository.paths.checkpoints.unlink()
+    with pytest.raises(StorageError, match="without checkpoint"):
+        with repository.open(initialize=True, migrate=True):
+            pytest.fail("progress without the shared saver must fail closed")
+    assert not repository.paths.checkpoints.exists()
+
+
+def test_cache_only_rows_do_not_require_a_checkpoint(tmp_path: Path) -> None:
+    repository = WorkflowRuntimeRepository(_root(tmp_path))
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        session.generation_store.put_cache(
+            _cache(canonical_json_bytes({"schema_version": 1, "ok": True}))
+        )
+
+    repository.paths.checkpoints.unlink()
+    with repository.open(initialize=True, migrate=True) as session:
+        assert session.checkpointer is not None
+        assert session.generation_store.get_cache("f" * 64) is not None
+    assert repository.paths.checkpoints.exists()
+
+
+def test_reservation_rejects_noncontiguous_ordinals_and_conflicting_finalization(
+    tmp_path: Path,
+) -> None:
+    repository = WorkflowRuntimeRepository(_root(tmp_path))
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        with pytest.raises(StorageError):
+            session.generation_store.reserve_attempt(_attempt(attempt_number=2))
+        reserved = session.generation_store.reserve_attempt(_attempt())
+        session.generation_store.finish_attempt(
+            replace(reserved, outcome="completed", finished_at="2026-11-30T10:00:01+00:00")
+        )
+        with pytest.raises(StorageError):
+            session.generation_store.finish_attempt(
+                replace(reserved, outcome="failed", finished_at="2026-11-30T10:00:02+00:00")
+            )
+
+
+def test_corrupt_attempt_cost_is_a_storage_error(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open(initialize=True) as session:
+        session.run_store.register(_request())
+        session.generation_store.reserve_attempt(_attempt())
+
+    connection = sqlite3.connect(root / ".nemu" / "workflow-effects.sqlite3")
+    try:
+        connection.execute(
+            "UPDATE workflow_generation_attempt SET estimated_cost_usd = ? WHERE effect_key = ?",
+            ("not-a-decimal", "c" * 64),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with repository.open(initialize=False) as session:
+        with pytest.raises(StorageError):
+            session.generation_store.get_attempt("c" * 64, 1)
