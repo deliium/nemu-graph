@@ -41,6 +41,7 @@ GenerationMode = Literal["offline", "structured"]
 ApprovalDecision = Literal["approve", "reject"]
 UsageDisposition = Literal[
     "unavailable",
+    "offline",
     "not_started",
     "cache_hit",
     "completed",

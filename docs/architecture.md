@@ -216,7 +216,8 @@ independent.
   explicit version, a pure sequential migration with validated inputs, and a
   reader-first rollout. V1 bytes are never rewritten on read.
 - SQLite: `user_version = 1`; unknown versions are rejected.
-- Workflow runtime: effect storage `user_version = 1` and checkpoint storage
+- Workflow runtime: effect storage `user_version = 4` (older `1`–`3` remain
+  readable and migrate additively on the next write) and checkpoint storage
   `application_id = 0x4E475743`; unknown identities or versions fail closed.
   LangGraph and its official SQLite saver are direct pinned dependencies.
 - Future HTTP API: major 1; additive fields tolerated; breaking changes require

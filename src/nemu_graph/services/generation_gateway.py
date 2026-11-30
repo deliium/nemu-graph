@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Literal, cast
@@ -20,12 +21,17 @@ from pydantic import BaseModel
 
 from nemu_graph.domain.execution import ExecutionControl
 from nemu_graph.errors import (
+    GenerationConfigError,
     GenerationInputError,
     NemuError,
     ProviderAmbiguousError,
+    ProviderAuthError,
     ProviderCancelledError,
     ProviderDeadlineError,
     ProviderRateLimitedError,
+    ProviderRejectedError,
+    ProviderResponseError,
+    ProviderUnavailableError,
     StorageError,
     StructuredOutputExhaustedError,
 )
@@ -50,10 +56,14 @@ from nemu_graph.services.workflow_effects import (
     GenerationBinding,
     GenerationCache,
     GenerationResult,
+    GenerationStageStart,
     GenerationStore,
     Stage,
     StartWorkflow,
     UpstreamRef,
+)
+from nemu_graph.services.workflow_effects import (
+    canonical_json_bytes as encode_effect_payload,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.services.generation_gateway")
@@ -182,9 +192,10 @@ class GenerationPolicy:
             ) / Decimal(1_000_000)
         except InvalidOperation:
             return None
-        if not cost.is_finite():
+        exponent = cost.as_tuple().exponent
+        if not isinstance(exponent, int):
             return None
-        return cost.quantize(Decimal("0.000001"))
+        return cost.quantize(Decimal("0.000001")) if exponent >= -6 else cost
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,9 +282,17 @@ def strict_json_object(text: str) -> dict[str, object]:
     def constant(value: str) -> object:
         raise ValueError(f"non-finite JSON constant: {value}")
 
+    def number(value: str) -> float:
+        decoded = float(value)
+        if not math.isfinite(decoded):
+            raise ValueError("non-finite JSON number")
+        return decoded
+
     try:
-        decoded = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
-    except (TypeError, ValueError):
+        decoded = json.loads(
+            text, object_pairs_hook=pairs, parse_constant=constant, parse_float=number
+        )
+    except (TypeError, ValueError, RecursionError):
         raise StageValidationError("invalid_json") from None
     if not isinstance(decoded, dict):
         raise StageValidationError("invalid_json_object")
@@ -291,7 +310,7 @@ class StructuredGenerationGateway:
         *,
         wall_clock: Callable[[], float] = time.time,
         monotonic_clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._store = store
         self._provider = provider
@@ -314,22 +333,20 @@ class StructuredGenerationGateway:
         if existing is not None:
             return self._recover(context, existing, cache_key)
 
-        lookup_started = self._monotonic()
-        cached = self._store.get_cache(cache_key)
-        if cached is not None:
-            lookup_ms = int(round((self._monotonic() - lookup_started) * 1000))
-            return self._from_cache(context, cached, cache_key, lookup_ms=lookup_ms)
+        records = self._resumable_attempts(context.effect_key)
+        if not records:
+            lookup_started = self._monotonic()
+            cached = self._store.get_cache(cache_key)
+            if cached is not None:
+                lookup_ms = int(round((self._monotonic() - lookup_started) * 1000))
+                return self._from_cache(context, cached, cache_key, lookup_ms=lookup_ms)
 
         if context.stage_input is None:
             raise GenerationInputError("generation context has no stage input")
 
-        records = self._store.attempts(context.effect_key)
-        open_record = next((row for row in records if row.outcome == "intent"), None)
-        if open_record is not None:
-            raise ProviderAmbiguousError("a dispatched generation attempt has no durable result")
-
         control = execution if execution is not None else ExecutionControl()
         deadline = self._deadline(context, records, control)
+        control = replace(control, deadline=deadline)
         attempt_number = len(records) + 1
         last = records[-1] if records else None
         repair_used = sum(1 for row in records if row.retry_reason == "repair")
@@ -355,7 +372,7 @@ class StructuredGenerationGateway:
 
         hint = self._last_hint(records) if variant == "repair" else None
         if last is not None and last.not_before is not None:
-            self._wait_until(last.not_before, deadline)
+            self._sleep_until(last.not_before, control)
 
         while True:
             if attempt_number > self._policy.max_attempts():
@@ -379,7 +396,23 @@ class StructuredGenerationGateway:
                 deadline_at=_iso(self._wall() + max(0.0, deadline - self._monotonic())),
                 input_token_ceiling=self._policy.input_token_ceiling,
             )
-            reserved = self._store.reserve_attempt(record)
+            try:
+                reserved = self._store.reserve_attempt(
+                    record,
+                    request_limit=self._policy.request_limit_per_minute,
+                    token_limit=self._policy.token_limit_per_minute,
+                    window_start=_iso(self._wall() - RATE_WINDOW_SECONDS),
+                    window_seconds=RATE_WINDOW_SECONDS,
+                    now=self._wall(),
+                )
+            except ProviderRateLimitedError as error:
+                # A concurrent writer won the last slot between admission and
+                # reservation. Re-evaluate rather than overbooking.
+                wait = 0.05 if error.retry_after_seconds is None else error.retry_after_seconds
+                if wait >= max(0.0, deadline - self._monotonic()):
+                    raise
+                self._wait(wait, control)
+                continue
             if control.cancelled():
                 self._store.finish_attempt(
                     _finish(
@@ -408,6 +441,10 @@ class StructuredGenerationGateway:
             )
             try:
                 result = self._provider.generate_structured(request, control)
+                if control.cancelled():
+                    raise ProviderCancelledError(possibly_sent=True)
+                if control.expired(self._monotonic()):
+                    raise ProviderAmbiguousError("provider outcome is ambiguous")
             except ProviderRateLimitedError as error:
                 retry_at = self._retry_time(error)
                 self._store.finish_attempt(
@@ -475,6 +512,33 @@ class StructuredGenerationGateway:
                 )
                 raise
 
+            if (
+                result.usage.input_tokens is not None
+                and result.usage.input_tokens > self._policy.input_token_ceiling
+            ) or (
+                result.usage.output_tokens is not None
+                and result.usage.output_tokens > self._policy.output_token_ceiling
+            ):
+                _LOGGER.warning(
+                    "provider usage exceeded a configured ceiling",
+                    extra={
+                        "event": "generation_usage_exceeded",
+                        "run_id": str(context.request.run_id),
+                        "stage": context.stage,
+                    },
+                )
+            if result.finish_reason in {"content_filter", "tool_calls"}:
+                self._store.finish_attempt(
+                    _finish(
+                        reserved,
+                        "failed",
+                        policy=self._policy,
+                        now=self._wall(),
+                        error_code=ProviderRejectedError.code,
+                        result=result,
+                    )
+                )
+                raise ProviderRejectedError("provider returned an unsupported finish reason")
             try:
                 output = self._validate(context, result, messages)
                 marker = self._marker(context, output, cache_key, disposition="completed")
@@ -509,15 +573,34 @@ class StructuredGenerationGateway:
                 attempt_number += 1
                 continue
 
-            self._commit_success(context, output, cache_key)
-            self._store.finish_attempt(
+            if control.cancelled() or control.expired(self._monotonic()):
+                cancelled = control.cancelled()
+                interruption = (
+                    ProviderCancelledError(possibly_sent=True)
+                    if cancelled
+                    else ProviderAmbiguousError("provider outcome is ambiguous")
+                )
+                self._store.finish_attempt(
+                    _finish(
+                        reserved,
+                        "ambiguous",
+                        policy=self._policy,
+                        now=self._wall(),
+                        error_code=interruption.code,
+                    )
+                )
+                raise interruption
+            self._commit_success(
+                context,
+                output,
+                cache_key,
                 _finish(
                     reserved,
                     "completed",
                     policy=self._policy,
                     now=self._wall(),
                     result=result,
-                )
+                ),
             )
             _LOGGER.info(
                 "generation stage completed",
@@ -542,8 +625,29 @@ class StructuredGenerationGateway:
 
         existing = self._store.get_result(context.effect_key)
         if existing is None:
+            self._resumable_attempts(context.effect_key)
             return None
         return self._recover(context, existing, existing.cache_key)
+
+    def _resumable_attempts(self, effect_key: str) -> tuple[AttemptRecord, ...]:
+        records = self._store.attempts(effect_key)
+        if any(row.outcome in {"intent", "ambiguous"} for row in records):
+            raise ProviderAmbiguousError("a dispatched generation attempt has no durable result")
+        if not records or records[-1].outcome in {"invalid", "rate_limited"}:
+            return records
+        last = records[-1]
+        if last.outcome == "cancelled":
+            raise ProviderCancelledError(possibly_sent=False)
+        error_type = {
+            ProviderDeadlineError.code: ProviderDeadlineError,
+            ProviderAuthError.code: ProviderAuthError,
+            ProviderRejectedError.code: ProviderRejectedError,
+            ProviderResponseError.code: ProviderResponseError,
+            ProviderUnavailableError.code: ProviderUnavailableError,
+            GenerationConfigError.code: GenerationConfigError,
+            GenerationInputError.code: GenerationInputError,
+        }.get(last.error_code or "", StorageError)
+        raise error_type("generation attempt has a terminal outcome")
 
     def _recover(
         self,
@@ -554,17 +658,28 @@ class StructuredGenerationGateway:
         cache = self._store.get_cache(existing.cache_key)
         if cache is None:
             raise StorageError("generation result has no cache payload")
-        if cache.output_sha256 != existing.output_sha256:
+        if (
+            cache.output_sha256 != existing.output_sha256
+            or cache.schema_version != CONTRACT_VERSION
+            or cache.contract_version != CONTRACT_VERSION
+        ):
             raise StorageError("generation result digest does not match its cache")
         try:
             output = context.spec.output_model.model_validate(cache.decoded())
         except Exception:
             raise StorageError("generation cache record is corrupt") from None
-        if existing.cache_key != cache_key:
+        if (
+            existing.cache_key != cache_key
+            or existing.run_id != context.request.run_id
+            or existing.stage != context.stage
+        ):
             raise StorageError("generation result does not match its identity")
         # The reconstructed envelope must be byte-identical to a first success so
         # the recovered receipt matches the one a non-crash run would commit.
-        marker = self._marker(context, output, cache_key, disposition="completed")
+        records = self._store.attempts(context.effect_key)
+        marker = self._marker(
+            context, output, cache_key, disposition="completed" if records else "cache_hit"
+        )
         _LOGGER.debug(
             "generation result recovered",
             extra={
@@ -579,7 +694,7 @@ class StructuredGenerationGateway:
             disposition="recovered",
             attempts=0,
             cache_key=cache_key,
-            records=self._store.attempts(context.effect_key),
+            records=records,
         )
 
     def _from_cache(
@@ -604,6 +719,8 @@ class StructuredGenerationGateway:
                 stage=context.stage,
                 cache_key=cache_key,
                 output_sha256=cached.output_sha256,
+                cache_lookup_ms=lookup_ms,
+                elapsed_ms=lookup_ms,
             )
         )
         _LOGGER.info(
@@ -635,12 +752,12 @@ class StructuredGenerationGateway:
             raise StageValidationError("missing_stage_input")
         if result.finish_reason == "length":
             raise StageValidationError("output_truncated")
-        if result.finish_reason == "content_filter":
-            raise StageValidationError("output_filtered")
         try:
             decoded = strict_json_object(result.text)
         except StageValidationError:
             raise
+        if type(decoded.get("schema_version")) is not int:
+            raise StageValidationError("schema_mismatch")
         try:
             draft = context.spec.draft_model.model_validate(decoded)
         except Exception:
@@ -684,7 +801,7 @@ class StructuredGenerationGateway:
                 "disposition": disposition,
             },
         }
-        if len(canonical_json_bytes(marker)) > MAX_EFFECT_PAYLOAD_BYTES:
+        if len(encode_effect_payload(marker)) > MAX_EFFECT_PAYLOAD_BYTES:
             raise StageValidationError("envelope_too_large")
         return marker
 
@@ -693,28 +810,39 @@ class StructuredGenerationGateway:
         context: GenerationContext,
         output: BaseModel,
         cache_key: str,
+        attempt: AttemptRecord,
     ) -> None:
         body = _json_value(output)
         payload = canonical_json_bytes(body)
         digest = hashlib.sha256(payload).hexdigest()
-        self._store.put_cache(
+        self._store.commit_generation(
+            attempt,
             GenerationCache(
                 cache_key=cache_key,
                 schema_version=CONTRACT_VERSION,
                 contract_version=CONTRACT_VERSION,
                 output_sha256=digest,
                 payload=payload,
-            )
-        )
-        self._store.put_result(
+            ),
             GenerationResult(
                 effect_key=context.effect_key,
                 run_id=context.request.run_id,
                 stage=context.stage,
                 cache_key=cache_key,
                 output_sha256=digest,
-            )
+                elapsed_ms=self._stage_elapsed_ms(context.effect_key),
+            ),
         )
+
+    def _stage_elapsed_ms(self, effect_key: str) -> int | None:
+        started = self._store.get_stage_start(effect_key)
+        if started is None:
+            return None
+        try:
+            opened_at = datetime.fromisoformat(started.started_at).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return None
+        return max(0, int(round((self._wall() - opened_at) * 1000)))
 
     def _messages(
         self,
@@ -760,13 +888,14 @@ class StructuredGenerationGateway:
         deadline: float,
         execution: ExecutionControl,
     ) -> None:
-        for _ in range(2):
+        while True:
             if execution.cancelled():
                 raise ProviderCancelledError(possibly_sent=False)
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 raise ProviderDeadlineError("generation deadline elapsed")
-            since = _iso(self._wall() - RATE_WINDOW_SECONDS)
+            now = self._wall()
+            since = _iso(now - RATE_WINDOW_SECONDS)
             recent = self._store.recent_attempts(since)
             requests = len(recent) + 1
             tokens = (
@@ -786,11 +915,20 @@ class StructuredGenerationGateway:
                     "stage": context.stage,
                 },
             )
-            if remaining <= RATE_WINDOW_SECONDS:
-                raise ProviderRateLimitedError(RATE_WINDOW_SECONDS)
-            # Sleep slightly past the window so the boundary attempt ages out.
-            self._sleep(RATE_WINDOW_SECONDS + 0.05)
-        raise ProviderRateLimitedError(RATE_WINDOW_SECONDS)
+            for row in recent:
+                requests -= 1
+                tokens -= row.reserved_input_tokens + row.reserved_output_tokens
+                if requests <= self._policy.request_limit_per_minute and (
+                    tokens <= self._policy.token_limit_per_minute
+                ):
+                    eligible_at = self._wall_timestamp(row.started_at) + RATE_WINDOW_SECONDS
+                    wait = max(0.0, eligible_at - now) + 0.001
+                    if wait >= remaining:
+                        raise ProviderRateLimitedError(wait)
+                    self._wait(wait, execution)
+                    break
+            else:
+                raise ProviderRateLimitedError(None)
 
     def _deadline(
         self,
@@ -798,19 +936,58 @@ class StructuredGenerationGateway:
         records: tuple[AttemptRecord, ...],
         execution: ExecutionControl,
     ) -> float:
-        del context
-        if execution.deadline is not None:
-            return execution.deadline
+        now = self._monotonic()
+        wall_now = self._wall()
+        deadline = now + self._policy.stage_timeout_seconds
+        started = self._store.get_stage_start(context.effect_key)
+        if started is not None:
+            if (started.run_id, started.stage) != (context.request.run_id, context.stage):
+                raise StorageError("generation stage start does not match its identity")
+            opened_at = self._wall_timestamp(started.started_at)
+            expires_at = self._wall_timestamp(started.deadline_at)
+            if expires_at <= opened_at or wall_now < opened_at:
+                raise ProviderDeadlineError("generation clock moved backward or expiry is invalid")
+            for record in records:
+                if self._wall_timestamp(record.started_at) < opened_at:
+                    raise ProviderDeadlineError("generation stage progress moved backward")
+                if (
+                    record.finished_at is not None
+                    and self._wall_timestamp(record.finished_at) < opened_at
+                ):
+                    raise ProviderDeadlineError("generation stage progress moved backward")
+            deadline = min(deadline, now + (expires_at - wall_now))
         if records and records[0].deadline_at is not None:
-            try:
-                wall = datetime.fromisoformat(records[0].deadline_at).timestamp()
-            except ValueError:
-                raise ProviderDeadlineError("generation deadline is invalid") from None
-            remaining = wall - self._wall()
-            if remaining <= 0:
-                raise ProviderDeadlineError("generation deadline elapsed")
-            return self._monotonic() + remaining
-        return self._monotonic() + self._policy.stage_timeout_seconds
+            last = records[-1]
+            if wall_now < self._wall_timestamp(last.finished_at or last.started_at):
+                raise ProviderDeadlineError("generation clock moved backward")
+            deadline = min(
+                deadline, now + (self._wall_timestamp(records[0].deadline_at) - wall_now)
+            )
+        if execution.deadline is not None:
+            deadline = min(deadline, execution.deadline)
+        if deadline <= now:
+            raise ProviderDeadlineError("generation deadline elapsed")
+        if started is None:
+            self._store.start_stage(
+                GenerationStageStart(
+                    effect_key=context.effect_key,
+                    run_id=context.request.run_id,
+                    stage=context.stage,
+                    started_at=_iso(wall_now),
+                    deadline_at=_iso(wall_now + (deadline - now)),
+                )
+            )
+        return deadline
+
+    @staticmethod
+    def _wall_timestamp(value: str) -> float:
+        try:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is None:
+                raise ValueError
+            return parsed.timestamp()
+        except (ValueError, OSError, OverflowError):
+            raise ProviderDeadlineError("generation deadline is invalid") from None
 
     def _retry_time(self, error: ProviderRateLimitedError) -> str:
         wait = error.retry_after_seconds
@@ -826,27 +1003,21 @@ class StructuredGenerationGateway:
         remaining = retry_wall - self._wall()
         return remaining <= max(0.0, deadline - self._monotonic())
 
-    def _wait_until(self, retry_at: str, deadline: float) -> None:
-        try:
-            retry_wall = datetime.fromisoformat(retry_at).timestamp()
-        except ValueError:
-            raise ProviderRateLimitedError(None) from None
-        remaining = retry_wall - self._wall()
-        if remaining > 0:
-            if remaining > max(0.0, deadline - self._monotonic()):
-                raise ProviderRateLimitedError(remaining)
-            self._sleep(remaining)
-
     def _sleep_until(self, retry_at: str, execution: ExecutionControl) -> None:
-        try:
-            remaining = datetime.fromisoformat(retry_at).timestamp() - self._wall()
-        except ValueError:
-            raise ProviderRateLimitedError(None) from None
-        if remaining <= 0:
-            return
+        wait = self._wall_timestamp(retry_at) - self._wall()
+        remaining = execution.remaining(self._monotonic())
+        if wait > 0:
+            if remaining is not None and wait >= remaining:
+                raise ProviderRateLimitedError(wait)
+            self._wait(wait, execution)
+
+    def _wait(self, seconds: float, execution: ExecutionControl) -> None:
         if execution.cancelled():
             raise ProviderCancelledError(possibly_sent=False)
-        self._sleep(remaining)
+        if self._sleep is None:
+            execution.cancellation.wait(seconds)
+        else:
+            self._sleep(seconds)
         if execution.cancelled():
             raise ProviderCancelledError(possibly_sent=False)
 

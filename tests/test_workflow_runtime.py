@@ -301,6 +301,7 @@ def test_v1_runtime_database_remains_readable_and_resumable(tmp_path: Path) -> N
     connection = sqlite3.connect(effects_path)
     try:
         for table in (
+            "workflow_generation_stage_start",
             "workflow_generation_attempt",
             "workflow_generation_result",
             "workflow_generation_cache",
@@ -318,3 +319,64 @@ def test_v1_runtime_database_remains_readable_and_resumable(tmp_path: Path) -> N
     assert reopened.start(request).status == "completed"
     assert reopened.status(RUN_ID).status == "completed"
     assert reopened.usage(RUN_ID).generation_mode is None
+
+
+def test_v2_prior_layout_database_resumes_without_rewriting_artifacts(tmp_path: Path) -> None:
+    root, revision_id = _published(tmp_path)
+    service = open_workflow_service(root)
+    request = _request(revision_id)
+    assert service.start(request).status == "completed"
+    before = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in (root / "storyboard").rglob("*")
+        if path.is_file()
+    }
+
+    effects_path = root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects_path)
+    try:
+        connection.execute("DROP TABLE workflow_generation_stage_start")
+        connection.execute("ALTER TABLE workflow_generation_result DROP COLUMN cache_lookup_ms")
+        connection.execute("ALTER TABLE workflow_generation_result DROP COLUMN elapsed_ms")
+        connection.execute("PRAGMA user_version = 2")
+        connection.commit()
+    finally:
+        connection.close()
+
+    reopened = open_workflow_service(root)
+    assert reopened.status(RUN_ID).status == "completed"
+    assert reopened.usage(RUN_ID).generation_mode == "offline"
+    assert reopened.start(request).status == "completed"
+
+    after = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in (root / "storyboard").rglob("*")
+        if path.is_file()
+    }
+    assert before == after
+
+
+def test_cold_resume_rejects_provider_policy_drift_before_dispatch(tmp_path: Path) -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+    from nemu_graph.errors import GenerationConfigError
+    from nemu_graph.generation.models import ChatMessage, StructuredLLMRequest
+    from nemu_graph.settings import load_settings
+    from nemu_graph.transport.workflow_runtime import _LazyProvider, policy_from_settings
+
+    env_file = tmp_path / "provider.env"
+    env_file.write_text(
+        "NEMU_LLM_PROVIDER=deepseek\n"
+        "NEMU_DEEPSEEK_API_KEY=sk-synthetic-test\n"
+        "NEMU_DEEPSEEK_BASE_URL=https://api.example.invalid/v1\n"
+        "NEMU_DEEPSEEK_MODEL=other-model\n",
+        encoding="utf-8",
+    )
+    stored = policy_from_settings(load_settings(), backend="deepseek")
+    request = StructuredLLMRequest(
+        messages=(ChatMessage(role="user", content="bounded"),),
+        model="deepseek-chat",
+        max_output_tokens=64,
+    )
+    provider = _LazyProvider(env_file, None, "deepseek", stored)
+    with pytest.raises(GenerationConfigError):
+        provider.generate_structured(request, ExecutionControl())

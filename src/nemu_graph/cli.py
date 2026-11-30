@@ -17,6 +17,7 @@ from uuid import UUID
 from nemu_graph.errors import (
     ConfigError,
     GenerationInputError,
+    InvalidDataError,
     NemuError,
     ProviderCancelledError,
     WorkflowInterruptedError,
@@ -288,7 +289,7 @@ def _workflow(args: argparse.Namespace) -> int:
     try:
         if args.workflow_command == "start":
             if args.generation == "offline" and args.script_path is not None:
-                raise ValueError("--script-path requires --generation structured")
+                raise InvalidDataError("--script-path requires --generation structured")
             service = open_workflow_service(
                 args.project_root,
                 env_file=args.env_file,
@@ -327,11 +328,11 @@ def _workflow(args: argparse.Namespace) -> int:
         if args.workflow_command == "resume":
             if args.continue_run:
                 if args.decision is not None:
-                    raise ValueError("--decision requires --interrupt-id")
+                    raise InvalidDataError("--decision requires --interrupt-id")
                 resume_request: ApprovalResume | ContinueRun = ContinueRun()
             else:
                 if args.interrupt_id is None or args.decision is None:
-                    raise ValueError("--interrupt-id and --decision are required together")
+                    raise InvalidDataError("--interrupt-id and --decision are required together")
                 resume_request = ApprovalResume(
                     interrupt_id=args.interrupt_id,
                     decision=args.decision,
@@ -354,7 +355,7 @@ def _workflow(args: argparse.Namespace) -> int:
         return _cancelled(args.log_level)
     except GenerationInputError as error:
         return _workflow_failure(error, args.log_level)
-    except ValueError as error:
+    except ValueError:
         configure_logging(args.log_level)
         _LOGGER.error(
             "workflow input invalid",
@@ -364,7 +365,7 @@ def _workflow(args: argparse.Namespace) -> int:
                 "error_code": "invalid_data",
             },
         )
-        print(f"nemu: invalid_data: {error}", file=sys.stderr)
+        print("nemu: invalid_data: workflow request is invalid", file=sys.stderr)
         return 2
     except NemuError as error:
         return _workflow_failure(error, args.log_level)

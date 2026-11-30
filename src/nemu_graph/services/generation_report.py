@@ -64,15 +64,25 @@ def _stage_row(
             cache_lookup_ms=None,
             completeness="unavailable",
         )
+    if binding.generation_mode == "offline":
+        return StageUsage(
+            stage=stage,
+            disposition="offline",
+            cache_hit=False,
+            cache_lookup_ms=None,
+            completeness="unavailable",
+        )
     if not attempts:
         if results:
+            result = results[0]
             return StageUsage(
                 stage=stage,
                 disposition="cache_hit",
                 cache_hit=True,
-                cache_lookup_ms=0,
+                cache_lookup_ms=result.cache_lookup_ms,
                 estimated_cost_usd="0",
                 completeness="complete",
+                elapsed_ms=result.elapsed_ms,
             )
         return StageUsage(
             stage=stage,
@@ -100,7 +110,7 @@ def _stage_row(
         )
         for item in attempts
     )
-    open_attempt = any(item.outcome == "intent" for item in attempts)
+    open_attempt = any(item.outcome in {"intent", "ambiguous"} for item in attempts)
     last = attempts[-1]
     if open_attempt:
         disposition: UsageDisposition = "unresolved"
@@ -111,35 +121,14 @@ def _stage_row(
     else:
         disposition = "failed"
 
-    complete = all(
-        item.input_tokens is not None
-        and item.output_tokens is not None
-        and item.total_tokens is not None
-        and item.estimated_cost_usd is not None
-        for item in attempts
-    )
-    completeness: UsageCompleteness = "complete" if complete else "partial"
-    input_tokens = sum(item.input_tokens or 0 for item in attempts) if complete else None
-    output_tokens = sum(item.output_tokens or 0 for item in attempts) if complete else None
-    total_tokens = sum(item.total_tokens or 0 for item in attempts) if complete else None
-    cost: str | None = None
-    if complete:
-        total = Decimal("0")
-        try:
-            for item in attempts:
-                assert item.estimated_cost_usd is not None
-                total += item.estimated_cost_usd
-        except (AssertionError, InvalidOperation):
-            cost = None
-        else:
-            cost = str(total)
-
     latencies = [item.latency_ms for item in attempts]
-    elapsed_ms = (
+    observed_elapsed = (
         sum(latency for latency in latencies if latency is not None)
         if latencies and all(latency is not None for latency in latencies)
         else None
     )
+    elapsed_ms = results[0].elapsed_ms if results else observed_elapsed
+    cache_lookup_ms = results[0].cache_lookup_ms if results else None
     known_input = [item.input_tokens for item in attempts if item.input_tokens is not None]
     known_output = [item.output_tokens for item in attempts if item.output_tokens is not None]
     known_total = [item.total_tokens for item in attempts if item.total_tokens is not None]
@@ -152,11 +141,18 @@ def _stage_row(
             known_cost = str(sum(known_costs, Decimal("0")))
         except InvalidOperation:
             known_cost = None
+    count = len(attempts)
+    input_tokens = sum(known_input) if len(known_input) == count else None
+    output_tokens = sum(known_output) if len(known_output) == count else None
+    total_tokens = sum(known_total) if len(known_total) == count else None
+    cost = known_cost if len(known_costs) == count else None
+    complete = None not in (input_tokens, output_tokens, total_tokens, cost)
+    completeness: UsageCompleteness = "complete" if complete else "partial"
     return StageUsage(
         stage=stage,
         disposition=disposition,
         cache_hit=False,
-        cache_lookup_ms=None,
+        cache_lookup_ms=cache_lookup_ms,
         attempts=rows,
         input_tokens=input_tokens,
         output_tokens=output_tokens,

@@ -91,7 +91,9 @@ def test_partial_usage_keeps_known_attempt_subtotals() -> None:
     row = _row(report, "script_parse")
     assert row.disposition == "failed"
     assert row.completeness == "partial"
-    assert row.input_tokens is None
+    assert row.input_tokens == 150
+    assert row.output_tokens is None
+    assert row.estimated_cost_usd is None
     assert row.known_input_tokens == 150
     assert row.known_output_tokens is None
     assert row.known_estimated_cost_usd == "0.000100"
@@ -167,3 +169,36 @@ def test_legacy_report_is_unavailable_not_a_hit() -> None:
         "unavailable",
     ]
     assert [row.estimated_cost_usd for row in report.stages] == [None, None, None]
+
+
+def test_cache_hit_reports_persisted_lookup_and_stage_elapsed() -> None:
+    report = build_usage_report(
+        RUN_ID,
+        _binding(),
+        (),
+        (
+            GenerationResult(
+                effect_key="e" * 64,
+                run_id=RUN_ID,
+                stage="script_parse",
+                cache_key="f" * 64,
+                output_sha256="d" * 64,
+                cache_lookup_ms=7,
+                elapsed_ms=9,
+            ),
+        ),
+        input_ceiling=4096,
+        output_ceiling=1024,
+    )
+    row = _row(report, "script_parse")
+    assert row.cache_lookup_ms == 7
+    assert row.elapsed_ms == 9
+
+
+def test_fresh_offline_binding_is_distinct_from_historical_absence() -> None:
+    from dataclasses import replace
+
+    offline = replace(_binding(), generation_mode="offline")
+    report = build_usage_report(RUN_ID, offline, (), (), input_ceiling=4096, output_ceiling=1024)
+    assert report.generation_mode == "offline"
+    assert [row.disposition for row in report.stages] == ["offline", "offline", "offline"]

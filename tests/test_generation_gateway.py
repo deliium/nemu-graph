@@ -43,6 +43,7 @@ from nemu_graph.services.workflow_effects import (
     GenerationCache,
     GenerationProgress,
     GenerationResult,
+    GenerationStageStart,
 )
 from nemu_graph.services.workflow_runs import StartWorkflow
 
@@ -56,6 +57,13 @@ class MemoryGenerationStore:
         self._attempts: dict[tuple[str, int], AttemptRecord] = {}
         self.cache: dict[str, GenerationCache] = {}
         self.results: dict[str, GenerationResult] = {}
+        self.stage_starts: dict[str, GenerationStageStart] = {}
+
+    def get_stage_start(self, effect_key: str) -> GenerationStageStart | None:
+        return self.stage_starts.get(effect_key)
+
+    def start_stage(self, record: GenerationStageStart) -> None:
+        self.stage_starts[record.effect_key] = record
 
     def get_binding(self, run_id: UUID) -> GenerationBinding | None:
         return self.bindings.get(run_id)
@@ -113,7 +121,25 @@ class MemoryGenerationStore:
     def results_for_run(self, run_id: UUID) -> tuple[GenerationResult, ...]:
         return tuple(result for result in self.results.values() if result.run_id == run_id)
 
-    def reserve_attempt(self, record: AttemptRecord) -> AttemptRecord:
+    def reserve_attempt(
+        self,
+        record: AttemptRecord,
+        *,
+        request_limit: int | None = None,
+        token_limit: int | None = None,
+        window_start: str | None = None,
+        window_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> AttemptRecord:
+        if request_limit is not None and token_limit is not None and window_start:
+            recent = [row for row in self._attempts.values() if row.started_at >= window_start]
+            tokens = (
+                sum(row.reserved_input_tokens + row.reserved_output_tokens for row in recent)
+                + record.reserved_input_tokens
+                + record.reserved_output_tokens
+            )
+            if len(recent) + 1 > request_limit or tokens > token_limit:
+                raise ProviderRateLimitedError(1.0)
         existing = self._attempts.get((record.effect_key, record.attempt_number))
         if existing is not None:
             raise StorageError("attempt conflict")
@@ -126,6 +152,13 @@ class MemoryGenerationStore:
             raise StorageError("attempt missing")
         self._attempts[(record.effect_key, record.attempt_number)] = record
         return record
+
+    def commit_generation(
+        self, attempt: AttemptRecord, cache: GenerationCache, result: GenerationResult
+    ) -> None:
+        self.put_cache(cache)
+        self.put_result(result)
+        self.finish_attempt(attempt)
 
     def recent_attempts(self, since: str) -> tuple[AttemptRecord, ...]:
         return tuple(record for record in self._attempts.values() if record.started_at >= since)
@@ -480,6 +513,8 @@ def test_strict_json_rejects_duplicate_keys_and_non_finite_values() -> None:
         strict_json_object('{"a":1,"a":2}')
     with pytest.raises(StageValidationError):
         strict_json_object('{"a":NaN}')
+    with pytest.raises(StageValidationError):
+        strict_json_object('{"a":1e999}')
     assert strict_json_object('{"a":1}') == {"a": 1}
 
 
@@ -501,6 +536,37 @@ def _reserve(store: MemoryGenerationStore, number: int, **overrides: object) -> 
     if record.outcome != "intent":
         store.finish_attempt(record)
     return record
+
+
+@pytest.mark.parametrize("outcome", ["intent", "ambiguous"])
+def test_indeterminate_attempt_takes_precedence_over_shared_cache(outcome: str) -> None:
+    store = MemoryGenerationStore()
+    provider = FixtureLLMProvider([_valid_script()])
+    gateway = _gateway(store, provider)
+    gateway.generate(_context(run_id=OTHER_RUN, effect="f" * 64))
+    _reserve(store, 1, outcome=outcome)
+
+    with pytest.raises(ProviderAmbiguousError):
+        gateway.generate(_context())
+    with pytest.raises(ProviderAmbiguousError):
+        gateway.recover(replace(_context(), stage_input=None))
+
+    assert provider.call_count == 1
+    assert store.get_result("e" * 64) is None
+
+
+def test_cache_hit_recovery_rebuilds_the_same_receipt() -> None:
+    store = MemoryGenerationStore()
+    provider = FixtureLLMProvider([_valid_script()])
+    gateway = _gateway(store, provider)
+    gateway.generate(_context(run_id=OTHER_RUN, effect="f" * 64))
+    hit = gateway.generate(_context())
+
+    recovered = gateway.recover(replace(_context(), stage_input=None))
+
+    assert hit.disposition == "cache_hit"
+    assert recovered is not None and recovered.marker == hit.marker
+    assert provider.call_count == 1
 
 
 @pytest.mark.parametrize("credits", [0, 1])
@@ -580,8 +646,12 @@ def test_cancellation_between_intent_and_transport_is_not_sent() -> None:
     token = CancellationToken()
 
     class _CancellingStore(MemoryGenerationStore):
-        def reserve_attempt(self, record: AttemptRecord) -> AttemptRecord:
-            reserved = super().reserve_attempt(record)
+        def reserve_attempt(
+            self,
+            record: AttemptRecord,
+            **kwargs: object,
+        ) -> AttemptRecord:
+            reserved = super().reserve_attempt(record, **kwargs)  # type: ignore[arg-type]
             token.cancel()
             return reserved
 
@@ -613,3 +683,78 @@ def test_local_admission_limit_stops_before_dispatch() -> None:
         gateway.generate(_context(effect="f" * 64, stage_input=replace(_input(), digest="9" * 64)))
 
     assert provider.call_count == 1
+
+
+def test_restart_before_first_attempt_keeps_original_stage_deadline() -> None:
+    wall_now = 1_000_000.0
+    store = MemoryGenerationStore()
+    provider = FixtureLLMProvider([_valid_script(), _valid_script()])
+    policy = _policy(request_limit_per_minute=1)
+    gateway = StructuredGenerationGateway(
+        store, provider, policy, wall_clock=lambda: wall_now, monotonic_clock=lambda: 500.0
+    )
+    gateway.generate(_context())
+    waiting = _context(run_id=OTHER_RUN, effect="f" * 64, upstream_digests=("9" * 64,))
+    with pytest.raises(ProviderRateLimitedError):
+        gateway.generate(waiting)
+    assert store.get_stage_start(waiting.effect_key) is not None
+    assert store.attempts(waiting.effect_key) == ()
+
+    wall_now += 61.0
+    reopened = StructuredGenerationGateway(
+        store, provider, policy, wall_clock=lambda: wall_now, monotonic_clock=lambda: 10.0
+    )
+    with pytest.raises(ProviderDeadlineError):
+        reopened.generate(waiting)
+    assert provider.call_count == 1
+
+
+def test_corrupt_or_backward_stage_clock_fails_before_dispatch() -> None:
+    store = MemoryGenerationStore()
+    context = _context()
+    store.start_stage(
+        GenerationStageStart(
+            effect_key=context.effect_key,
+            run_id=RUN_ID,
+            stage="script_parse",
+            started_at="not-a-timestamp",
+            deadline_at="2026-11-30T10:00:30+00:00",
+        )
+    )
+    provider = FixtureLLMProvider([_valid_script()])
+    with pytest.raises(ProviderDeadlineError):
+        _gateway(store, provider).generate(context)
+    assert provider.call_count == 0
+
+    store = MemoryGenerationStore()
+    store.start_stage(
+        GenerationStageStart(
+            effect_key=context.effect_key,
+            run_id=RUN_ID,
+            stage="script_parse",
+            started_at="2026-11-30T10:00:00+00:00",
+            deadline_at="2026-11-30T10:00:30+00:00",
+        )
+    )
+    provider = FixtureLLMProvider([_valid_script()])
+    with pytest.raises(ProviderDeadlineError):
+        _gateway(store, provider).generate(context)
+    assert provider.call_count == 0
+
+
+def test_success_and_cache_hit_persist_lookup_and_elapsed_metrics() -> None:
+    store = MemoryGenerationStore()
+    provider = FixtureLLMProvider([_valid_script()])
+    gateway = _gateway(store, provider)
+    outcome = gateway.generate(_context())
+    first = store.get_result("e" * 64)
+    assert first is not None
+    assert first.elapsed_ms is not None
+    assert outcome.disposition == "completed"
+
+    second = gateway.generate(_context(run_id=OTHER_RUN, effect="f" * 64))
+    hit = store.get_result("f" * 64)
+    assert second.disposition == "cache_hit"
+    assert hit is not None
+    assert hit.cache_lookup_ms is not None
+    assert hit.elapsed_ms == hit.cache_lookup_ms

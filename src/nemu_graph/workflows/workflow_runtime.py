@@ -175,9 +175,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
 
         binding = self._binding_for_start(request, script_path)
         with self._runtime.open_session(initialize=True, migrate=True) as session:
-            session.run_store.register(request)
-            if binding is not None:
-                session.generation_store.bind(binding)
+            session.run_store.register(request, binding=binding)
             return self._start_with_session(session, request, script_path, cancellation)
 
     def _inspect_existing(self, run_id: UUID) -> StartWorkflow | None:
@@ -377,13 +375,9 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         request: StartWorkflow,
         script_path: str | None,
     ) -> GenerationBinding | None:
-        if request.generation_mode == "offline":
-            if script_path is not None:
-                raise InvalidDataError("a script path requires structured generation")
-            return None
         factory = self._runtime.binding_factory
         if factory is None:
-            raise StorageError("structured generation is not configured")
+            raise StorageError("workflow generation binding is not configured")
         binding = factory(request, script_path)
         if binding.generation_mode != request.generation_mode:
             raise StorageError("generation binding does not match the run")
@@ -395,6 +389,8 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         run: StartWorkflow,
     ) -> GenerationBinding | None:
         binding = session.generation_store.get_binding(run.run_id)
+        if binding is not None and binding.generation_mode != run.generation_mode:
+            raise StorageError("generation binding does not match the run")
         if run.generation_mode == "structured":
             if binding is None:
                 raise StorageError("structured generation binding is missing")
@@ -417,7 +413,9 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if session.checkpointer is None:
             raise StorageError("workflow checkpoint storage is unavailable")
         producers: dict[Stage, StubProducer] = dict(self._runtime.producers)
+        binding = None
         if run.generation_mode == "structured":
+            binding = self._require_generation_binding(session, run)
             factory = self._runtime.producer_factory
             if factory is None:
                 raise StorageError("structured generation is not configured")
@@ -427,6 +425,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             reader=self._runtime.open_reader(),
             effects=session.effect_store,
             producers=producers,
+            generation_binding=binding,
         )
         return build_chapter_graph(deps, session.checkpointer)
 

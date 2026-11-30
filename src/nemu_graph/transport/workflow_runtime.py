@@ -41,6 +41,8 @@ from nemu_graph.services.generation_gateway import (
 )
 from nemu_graph.services.ports import ScriptSource, StructuredLLMProvider
 from nemu_graph.services.workflow_effects import (
+    STRUCTURED_EFFECT_BINDING_VERSION,
+    STRUCTURED_STAGES,
     GenerationBinding,
     SourceKind,
     WorkflowSessionPort,
@@ -69,8 +71,6 @@ from nemu_graph.workflows.workflow_runtime import (
 _LOGGER = logging.getLogger("nemu_graph.transport.workflow_runtime")
 
 ProviderFactory = Callable[[], StructuredLLMProvider]
-
-STRUCTURED_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan", "continuity"})
 
 
 class _EphemeralDeepSeek:
@@ -102,9 +102,13 @@ class _LazyProvider:
         self,
         env_file: Path | None,
         provider_factory: ProviderFactory | None,
+        backend: str,
+        policy: GenerationPolicy,
     ) -> None:
         self._env_file = env_file
         self._provider_factory = provider_factory
+        self._backend = backend
+        self._policy = policy
         self._provider: StructuredLLMProvider | None = None
 
     def generate_structured(
@@ -113,12 +117,19 @@ class _LazyProvider:
         execution: ExecutionControl,
     ) -> StructuredLLMResult:
         if self._provider is None:
+            if self._backend != self._policy.backend:
+                raise GenerationConfigError("generation backend differs from the registered run")
             if self._provider_factory is not None:
                 self._provider = self._provider_factory()
             else:
                 settings = load_settings(self._env_file)
                 if settings.llm_provider == "disabled":
                     raise GenerationConfigError("structured generation provider is disabled")
+                live_policy = policy_from_settings(settings, backend=self._backend)
+                if live_policy.fingerprint() != self._policy.fingerprint():
+                    raise GenerationConfigError(
+                        "generation settings differ from the registered run"
+                    )
                 self._provider = _EphemeralDeepSeek(settings)
         return self._provider.generate_structured(request, execution)
 
@@ -288,6 +299,19 @@ def open_workflow_service(
         request: StartWorkflow,
         script_path: str | None,
     ) -> GenerationBinding:
+        if request.generation_mode == "offline":
+            if script_path is not None:
+                raise InvalidDataError("a script path requires structured generation")
+            revision = open_reader().load_project_revision(request.revision_id)
+            return GenerationBinding(
+                run_id=request.run_id,
+                generation_mode="offline",
+                source_kind="revision",
+                source_sha256=revision.manifest.storyboard_sha256,
+                policy_fingerprint=hashlib.sha256(b"nemu-graph/offline/v1").hexdigest(),
+                policy_json="{}",
+                schema_version=2,
+            )
         settings = load_settings(env_file)
         if provider_factory is None and settings.llm_provider == "disabled":
             raise GenerationConfigError("structured generation provider is disabled")
@@ -308,6 +332,7 @@ def open_workflow_service(
             source_sha256=source_digest,
             policy_fingerprint=policy.fingerprint(),
             policy_json=policy.to_json(),
+            schema_version=STRUCTURED_EFFECT_BINDING_VERSION,
         )
 
     def producer_factory(
@@ -323,9 +348,11 @@ def open_workflow_service(
             policy = GenerationPolicy.from_payload(json.loads(binding.policy_json))
         except ValueError:
             raise StorageError("structured generation policy is corrupt") from None
+        if policy.fingerprint() != binding.policy_fingerprint:
+            raise StorageError("structured generation policy does not match its binding")
         gateway = StructuredGenerationGateway(
             session.generation_store,
-            _LazyProvider(env_file, provider_factory),
+            _LazyProvider(env_file, provider_factory, backend, policy),
             policy,
         )
 

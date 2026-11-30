@@ -21,7 +21,7 @@ One project root owns three runtime databases under `.nemu/`:
 | Path | Owner | Purpose |
 |---|---|---|
 | `.nemu/workflow-gate.sqlite3` | Runtime | Per-project write gate. Holds `BEGIN IMMEDIATE` for one operation; stores no progress. |
-| `.nemu/workflow-effects.sqlite3` | Runtime | Immutable run inputs and committed effect receipts/artifact bytes (`user_version = 1`). |
+| `.nemu/workflow-effects.sqlite3` | Runtime | Run inputs, generation ledger and committed effect receipts/artifact bytes. |
 | `.nemu/workflow-checkpoints.sqlite3` | LangGraph `SqliteSaver` | Threads, pending tasks, interrupts, and bounded state (`application_id = 0x4E475743`). |
 | `.nemu/state.sqlite3` | Publication store | Authoritative revision head and publication rows. Not opened by the workflow runtime. |
 
@@ -262,17 +262,22 @@ Only its SHA-256 is persisted.
 
 | Stage | Input | Validated output |
 |---|---|---|
-| `script_parse` | Ordered source spans plus referenced cast/location facts | `ParsedScriptV1` |
-| `narrative_plan` | Typed candidates plus selected facts and constraints | `NarrativePlanV1` |
-| `continuity` | Typed beat state/transition facts and constraints | `ContinuityReportV1` |
+| `script_parse` | Ordered source spans plus referenced cast/location facts | `ParsedScriptV1` with exact resolved cast/location IDs where a label is unambiguous |
+| `narrative_plan` | Typed candidates, resolved upstream IDs, selected facts and constraints | `NarrativePlanV1` with stable beat keys and validated catalog refs |
+| `continuity` | Typed beat state/transition facts and constraints | `ContinuityReportV1` with bounded advisory issues |
 
 Templates are versioned and render an explicit `<stage_input>` block plus a
 compact JSON Schema. Only `VersionRef`-pinned or in-revision facts relevant to
 the selected chapter crosses the boundary; reviewer identities, free-form notes,
-unrelated catalog rows, and full chapter history are excluded.
+unrelated catalog rows, and full chapter history are excluded. Unknown labels
+remain bounded labels and never become invented catalog IDs. Every text field is
+length-bounded, and required spans, candidates, and references survive every
+reduction step or the stage rejects before dispatch.
 
 Admission uses a reproducible estimate (UTF-8 bytes of canonical rendered
-messages plus a fixed framing allowance), not a provider tokenizer. Defaults:
+messages plus a fixed framing allowance), not a provider tokenizer. The builder
+reserves a fixed repair-hint allowance inside the same ceiling so a bounded
+repair can be sent without growing past the configured input limit. Defaults:
 estimated input ≤ 4096, `max_tokens` output ≤ 1024, wire request/response ≤ 64
 KiB, one repair credit, one throttle credit, and 30 seconds per stage. Optional
 descriptions, review constraints, and catalog rows are dropped in a fixed order
@@ -296,25 +301,38 @@ reject when they cannot fit.
 
 ### Cache, receipts, and restart
 
-The run-specific `effect_key` is unchanged from v1-03. A separate cross-run
-`cache_key` hashes the stage, pinned project/chapter/revision, source digest,
+Offline runs and existing structured runs with a version 2 binding retain
+their original run-specific `effect_key` format. New structured runs use a
+version 3 binding: their three generation stages also bind the structured
+identity version, source kind and digest, and pinned policy fingerprint.
+A separate cross-run `cache_key` hashes the stage, pinned project/chapter/revision, source digest,
 projected context digest, upstream normalized output digests, prompt, template
 and schema digests, and effective non-secret policy, including a hashed endpoint
 identity. Run IDs, receipt identities, prices, and observation data never affect
 reuse.
 
-`.nemu/workflow-effects.sqlite3` stores `user_version = 2` with a generation
-binding, ordered attempts, immutable cache rows, and run-stage result
-associations. `status` and `usage` never migrate or repair it. An old
-`user_version = 1` database remains readable; the first write-capable
-start/resume migrates it under the project gate.
+`.nemu/workflow-effects.sqlite3` stores `user_version = 4` with generation
+bindings, pre-dispatch stage deadlines, ordered attempts, immutable cache rows,
+run-stage result associations, and persisted stage lookup/elapsed metrics.
+`status` and `usage` never migrate or repair it. Databases with `user_version =
+1`, `2`, or `3` remain readable; the first write-capable start/resume migrates
+them under the project gate. A fresh offline registration also writes an
+`offline` binding so diagnostics can distinguish it from a historical run whose
+binding is absent; offline effect keys stay byte-identical to `v1-03`.
+
+Reservation limits are rechecked inside the same `BEGIN IMMEDIATE` transaction
+that inserts an attempt intent, so concurrent writers cannot overbook the
+request or token window. Stage timestamps are validated against the persisted
+stage start before any dispatch; a backward clock or a rollback of stage
+progress fails closed.
 
 A duplicate `start` inspects the registered run and its checkpoint before any
-provider settings or script bytes are loaded. A committed result is replayed
-without reading the script or provider settings. A restart after the result
-commit but before the effect receipt recovers the same typed output; a crash
-before intent leaves no completed effect; an unresolved intent blocks dispatch
-and requires inspection.
+provider settings or script bytes are loaded. Successful attempt accounting,
+cached output, and its run-stage association commit together. A restart after
+that commit but before the effect receipt reconstructs the same receipt
+without reading the script or provider settings. A crash before intent leaves
+no possible send. An unresolved intent or finalized ambiguous outcome blocks
+dispatch and requires inspection.
 
 ### `workflow usage` output
 
@@ -359,11 +377,13 @@ and requires inspection.
 }
 ```
 
-Dispositions are `unavailable` (legacy data with no binding), `not_started`,
-`cache_hit`, `completed`, `failed`, `unresolved`, or `in_progress`. A verified
-cross-run hit reports `attempts: []` and `estimated_cost_usd: "0"`. A partial
-summary keeps `known_*` subtotals where at least one attempt reported a field and
-nulls the complete aggregate.
+Dispositions are `unavailable` (historical data with no binding), `offline`
+(fresh deterministic run), `not_started`, `cache_hit`, `completed`, `failed`,
+`unresolved`, or `in_progress`. A verified cross-run hit reports `attempts: []`
+and `estimated_cost_usd: "0"`, keeps the persisted cache lookup time, and
+reports stage elapsed time from the durable result. A partial summary keeps
+`known_*` subtotals where at least one attempt reported a field and nulls the
+complete aggregate.
 
 ### Exit codes and cancellation
 
@@ -400,6 +420,9 @@ Verified locally with the repository's two test environments:
 Chapter workflow invocations and inspections run inside
 `langsmith.tracing_context(enabled=False)`. An inherited tracing environment does
 not attach a remote tracer. Local JSON-Lines stderr events remain available.
+Structured HTTP attempts also isolate inherited HTTPX and HTTP Core transport
+loggers for the duration of the call, so endpoint URLs and request metadata are
+never emitted even when the host application enabled them.
 
 ## See Also
 

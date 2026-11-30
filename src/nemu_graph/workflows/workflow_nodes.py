@@ -17,10 +17,11 @@ from langgraph.types import interrupt
 
 from nemu_graph.domain.project import Chapter
 from nemu_graph.domain.revision_bundle import ProjectRevision
-from nemu_graph.errors import InvalidDataError, NemuError, WorkflowInterruptedError
+from nemu_graph.errors import InvalidDataError, NemuError, StorageError, WorkflowInterruptedError
 from nemu_graph.services.workflow_effects import (
     MAX_EFFECT_PAYLOAD_BYTES,
     EffectReceipt,
+    GenerationBinding,
     UpstreamRef,
     WorkflowEffectStore,
     WorkflowProjectReader,
@@ -125,6 +126,7 @@ class StageDeps:
     reader: WorkflowProjectReader
     effects: WorkflowEffectStore
     producers: Mapping[Stage, StubProducer]
+    generation_binding: GenerationBinding | None = None
 
 
 def _marker(
@@ -304,7 +306,7 @@ class StageNodes:
 
     def _load(self, state: WorkflowState) -> WorkflowState:
         validate_state_shape(state)
-        self._revision()
+        self._chapter(self._revision())
         statuses = dict(state["stage_statuses"])
         statuses["load"] = "done"
         _LOGGER.debug(
@@ -340,13 +342,14 @@ class StageNodes:
             if pointer_payload_value is None:
                 raise InvalidDataError("workflow prerequisite artifact is missing")
             pointer = pointer_from_payload(pointer_payload_value)
-            receipts.append(
-                self._deps.effects.get_by_artifact(
-                    self._deps.request.run_id,
-                    pointer.revision_id,
-                    pointer.artifact_id,
-                )
+            if pointer.revision_id != self._deps.request.revision_id:
+                raise StorageError("workflow prerequisite revision does not match")
+            receipt = self._deps.effects.get_by_artifact(
+                self._deps.request.run_id, pointer.revision_id, pointer.artifact_id
             )
+            if receipt.stage != prerequisite:
+                raise StorageError("workflow prerequisite stage does not match")
+            receipts.append(receipt)
         return tuple(receipts)
 
     def _raise_interrupted(self, stage: Stage) -> NoReturn:
@@ -384,6 +387,7 @@ class StageNodes:
                     )
                     for receipt in receipts
                 ),
+                binding=self._deps.generation_binding,
             )
         except NemuError as error:
             return self._fail(state, stage, error.code)
@@ -400,7 +404,18 @@ class StageNodes:
             },
         )
 
-        existing = self._deps.effects.get_by_key(effect_key)
+        try:
+            existing = self._deps.effects.get_by_key(effect_key)
+            if existing is not None:
+                _validate_marker(
+                    existing.decoded(),
+                    stage=stage,
+                    request=self._deps.request,
+                    storyboard_sha256=storyboard_sha256,
+                    upstream=upstream,
+                )
+        except NemuError as error:
+            return self._fail(state, stage, error.code)
         if existing is not None:
             _LOGGER.debug(
                 "workflow effect reused",

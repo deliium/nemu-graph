@@ -343,7 +343,7 @@ def test_script_path_requires_structured_generation(tmp_path: Path) -> None:
     assert not (workspace.root / ".nemu" / "workflow-gate.sqlite3").exists()
 
 
-def test_usage_reports_unavailable_for_legacy_offline_runs(tmp_path: Path) -> None:
+def test_usage_reports_offline_for_fresh_offline_runs(tmp_path: Path) -> None:
     import support
 
     workspace, revision_id = support.publish_example_project(tmp_path)
@@ -363,12 +363,47 @@ def test_usage_reports_unavailable_for_legacy_offline_runs(tmp_path: Path) -> No
     assert result.returncode == 0
     payload = json.loads(result.stdout)
     assert payload["schema_version"] == 1
-    assert payload["generation_mode"] is None
+    assert payload["generation_mode"] == "offline"
     assert [row["stage"] for row in payload["stages"]] == [
         "script_parse",
         "narrative_plan",
         "continuity",
     ]
+    assert [row["disposition"] for row in payload["stages"]] == [
+        "offline",
+        "offline",
+        "offline",
+    ]
+
+
+def test_usage_reports_unavailable_for_historical_offline_runs(tmp_path: Path) -> None:
+    import sqlite3
+
+    import support
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    assert _run(_workflow_start_args(workspace.root, revision_id), tmp_path).returncode == 0
+    connection = sqlite3.connect(workspace.root / ".nemu" / "workflow-effects.sqlite3")
+    try:
+        connection.execute("DELETE FROM workflow_generation_binding")
+        connection.commit()
+    finally:
+        connection.close()
+
+    result = _run(
+        [
+            "workflow",
+            "usage",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+        ],
+        tmp_path,
+    )
+    assert result.returncode == 0
+    payload = json.loads(result.stdout)
+    assert payload["generation_mode"] is None
     assert [row["disposition"] for row in payload["stages"]] == [
         "unavailable",
         "unavailable",
@@ -518,3 +553,135 @@ def test_real_sigint_cancels_the_graph_and_restores_the_handler(
     assert script_parse["attempts"][0]["outcome"] == "cancelled"
     assert script_parse["attempts"][0]["input_tokens"] is None
     assert script_parse["attempts"][0]["estimated_cost_usd"] is None
+
+
+def test_raw_value_errors_are_sanitized(capsys: pytest.CaptureFixture[str]) -> None:
+    class _Service:
+        def start(self, *args: object, **kwargs: object) -> object:
+            raise ValueError("raw-pydantic-secret")
+
+    import nemu_graph.cli as cli_module
+
+    original = cli_module.open_workflow_service
+    cli_module.open_workflow_service = lambda *a, **k: _Service()
+    try:
+        code = main(
+            [
+                "workflow",
+                "start",
+                "--project-root",
+                ".",
+                "--run-id",
+                "d0000000-0000-4000-8000-000000000001",
+                "--project-id",
+                "11111111-1111-4111-8111-111111111111",
+                "--chapter-id",
+                "10000000-0000-4000-8000-000000000001",
+                "--revision-id",
+                "b0000000-0000-4000-8000-000000000001",
+            ]
+        )
+    finally:
+        cli_module.open_workflow_service = original
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "raw-pydantic-secret" not in captured.err
+    assert "invalid_data" in captured.err
+
+
+def test_provider_failures_print_fixed_follow_up_guidance(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from nemu_graph.errors import ProviderRejectedError
+
+    class _Service:
+        def start(self, *args: object, **kwargs: object) -> object:
+            raise ProviderRejectedError("provider rejected the request")
+
+    import nemu_graph.cli as cli_module
+
+    original = cli_module.open_workflow_service
+    cli_module.open_workflow_service = lambda *a, **k: _Service()
+    try:
+        code = main(
+            [
+                "workflow",
+                "start",
+                "--project-root",
+                ".",
+                "--run-id",
+                "d0000000-0000-4000-8000-000000000001",
+                "--project-id",
+                "11111111-1111-4111-8111-111111111111",
+                "--chapter-id",
+                "10000000-0000-4000-8000-000000000001",
+                "--revision-id",
+                "b0000000-0000-4000-8000-000000000001",
+            ]
+        )
+    finally:
+        cli_module.open_workflow_service = original
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "provider_rejected" in captured.err
+    assert "nemu: next:" in captured.err
+    assert "configure" not in captured.err.lower() or "credentials" not in captured.err.lower()
+
+
+def test_structured_cli_route_is_inspectable_without_a_provider(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import support
+
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+    from nemu_graph.transport.workflow_runtime import open_workflow_service
+
+    workspace, revision_id = support.publish_example_project(tmp_path)
+    provider = FixtureLLMProvider(factory=support.structured_reply_factory)
+
+    def factory(project_root: Path, **kwargs: object) -> object:
+        del kwargs
+        return open_workflow_service(
+            project_root,
+            provider_factory=lambda: provider,
+            provider_backend="fixture",
+        )
+
+    import nemu_graph.cli as cli_module
+
+    original = cli_module.open_workflow_service
+    cli_module.open_workflow_service = factory
+    try:
+        code = main(_workflow_start_args(workspace.root, revision_id, "--generation", "structured"))
+    finally:
+        cli_module.open_workflow_service = original
+    captured = capsys.readouterr()
+    assert code == 0
+    started = json.loads(captured.out)
+    assert started["status"] == "completed"
+    assert provider.call_count == 3
+
+    usage = _run(
+        [
+            "workflow",
+            "usage",
+            "--project-root",
+            str(workspace.root),
+            "--run-id",
+            RUN_ID,
+        ],
+        tmp_path,
+    )
+    assert usage.returncode == 0
+    payload = json.loads(usage.stdout)
+    assert payload["generation_mode"] == "structured"
+    assert [row["disposition"] for row in payload["stages"]] == [
+        "completed",
+        "completed",
+        "completed",
+    ]
+    assert all(row["attempts_count"] == 1 for row in payload["stages"])
+    assert all(row["elapsed_ms"] is not None for row in payload["stages"])
+    assert "sk-" not in usage.stdout
+    assert "sk-" not in usage.stderr
