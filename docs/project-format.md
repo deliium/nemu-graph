@@ -349,6 +349,27 @@ receipt-backed run link in canonical UUID order, skip still-pending links, and
 verify the manifest, receipt, run link, page hash, seed digests, and provenance;
 a missing table or mismatched digest is a `storage_error`.
 
+## Structural Nemu exports (v1-09)
+
+Structural Nemu is a derived, offline export of one completed panel direction.
+It is not a creative revision, sidecar, prompt, or editable `.kra`. The command
+and geometry contract are in [Structural Nemu](structural-nemu.md).
+
+| Artifact | Content |
+|---|---|
+| Page input (`StructuralPageInputV1`) | Project/chapter/page IDs, preset, and ordered RTL panels with role, shot, camera, emphasis, blocking, eyelines, location placeholder flag, and exact verbatim text allocations. |
+| Page layout (`StructuralPageLayoutV1`) | Template ID, integer trim/bleed/safe frames, reading UUIDs, `z_index`, panel/note/art/text rectangles with normalized edges, and display lines. |
+| Chapter manifest (`StructuralManifestV1`) | Project/chapter/base revision, direction and StoryPlan digests, preset geometry, chapter fingerprint, and ordered page refs with source page/seed, input, layout, and SVG digests. |
+
+Page fingerprints cover only the projected page input plus engine/SVG versions.
+Direction identity and source page/seed digests stay in the chapter manifest, so
+an unrelated redirect reuses unchanged siblings. The manifest is written last;
+earlier manifests and every referenced page object remain immutable and
+readable. Paths are fixed under `pages/exported/structural-nemu/`; callers never
+choose output paths. Stable panel UUIDs and bboxes are reusable by later layered
+export and `.kra` mapping, but a bbox belongs to its manifest revision because a
+redirect may change the intended geometry of its page.
+
 ## Concept and visual-development artifacts
 
 Concept review is opt-in and independent of the structural workflow. Artifacts

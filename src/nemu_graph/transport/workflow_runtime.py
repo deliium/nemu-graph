@@ -19,6 +19,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from nemu_graph.composition.structural_svg import render_structural_svg
 from nemu_graph.domain.concept_png import concept_png_dimensions
 from nemu_graph.domain.concepts import (
     CandidatePackageV1,
@@ -49,8 +50,18 @@ from nemu_graph.domain.story_plan import (
     remediation_for,
 )
 from nemu_graph.domain.structural_nemu import (
+    CachedStructuralPageV1,
     StructuralChapterInputV1,
+    StructuralExportResult,
+    StructuralManifestV1,
+    StructuralPageBlobRefV1,
+    StructuralPageLayoutV1,
+    StructuralPageRefV1,
+    StructuralPageResultV1,
     StructuralPreset,
+    chapter_input_fingerprint,
+    page_input_fingerprint,
+    preset_geometry,
 )
 from nemu_graph.domain.values import Sha256, VersionRef
 from nemu_graph.errors import (
@@ -65,6 +76,7 @@ from nemu_graph.errors import (
     StorageError,
     StoryPlanFailedError,
     StoryPlanNotReadyError,
+    StructuralLayoutInvalidError,
     StructuredOutputExhaustedError,
     WorkflowConflictError,
 )
@@ -85,6 +97,7 @@ from nemu_graph.integrations.fixtures import (
 )
 from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.layout.structural_input import project_structural_inputs
+from nemu_graph.layout.structural_layout import layout_page, validate_layout
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.script_inputs import (
     load_concept_input,
@@ -93,6 +106,7 @@ from nemu_graph.repositories.script_inputs import (
     load_script_source,
 )
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
+from nemu_graph.repositories.structural_exports import StructuralExportRepository
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
 from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.services.concept_media import (
@@ -1502,6 +1516,176 @@ def load_structural_inputs(
     return chapter
 
 
+def _failed_page_projection(page_number: int, result: StructuralPageResultV1) -> dict[str, object]:
+    return {
+        "page_number": page_number,
+        "findings": [item.model_dump(mode="json") for item in result.findings],
+        "omitted_count": result.omitted_count,
+    }
+
+
+def export_structural_nemu(
+    project_root: Path,
+    *,
+    direction_id: str,
+    preset: StructuralPreset,
+) -> StructuralExportResult:
+    """Publish one verified chapter export, reusing unchanged page members."""
+
+    chapter = load_structural_inputs(
+        project_root,
+        direction_id=direction_id,
+        preset=preset,
+    )
+    store = StructuralExportRepository(Workspace(project_root))
+    failures: list[dict[str, object]] = []
+    pending: dict[int, tuple[StructuralPageLayoutV1, bytes]] = {}
+    blobs: dict[int, StructuralPageBlobRefV1 | CachedStructuralPageV1] = {}
+    for page in chapter.pages:
+        input_sha = page_input_fingerprint(page)
+        cached = store.lookup_page(input_sha)
+        if cached is not None:
+            findings = validate_layout(page, cached.layout)
+            if findings:
+                raise StorageError("structural page cache layout is invalid")
+            blobs[page.page_number] = cached
+            _LOGGER.debug(
+                "structural page cache hit",
+                extra={
+                    "event": "structural_page_cache",
+                    "entity_id": str(page.page_id),
+                    "disposition": "hit",
+                },
+            )
+            continue
+        result = layout_page(page)
+        if not result.ok or result.layout is None:
+            failures.append(_failed_page_projection(page.page_number, result))
+            continue
+        layout = result.layout
+        fallback = any(item.code == "fallback_template_used" for item in result.findings)
+        if fallback:
+            _LOGGER.warning(
+                "structural safe fallback selected",
+                extra={
+                    "event": "structural_template_selected",
+                    "entity_id": str(page.page_id),
+                    "variant": layout.template_id,
+                    "disposition": "fallback",
+                    "status": "advisory",
+                },
+            )
+        else:
+            _LOGGER.debug(
+                "structural template selected",
+                extra={
+                    "event": "structural_template_selected",
+                    "entity_id": str(page.page_id),
+                    "variant": layout.template_id,
+                    "disposition": "ranked",
+                },
+            )
+        svg_bytes = render_structural_svg(page, layout)
+        pending[page.page_number] = (layout, svg_bytes)
+    if failures:
+        _LOGGER.error(
+            "structural layout failed",
+            extra={
+                "event": "structural_nemu_failed",
+                "command": "structural-nemu",
+                "error_code": "invalid_data",
+            },
+        )
+        raise StructuralLayoutInvalidError(tuple(failures))
+
+    page_refs: list[StructuralPageRefV1] = []
+    source_by_page = {item.page_number: item for item in chapter.source_pages}
+    for page in chapter.pages:
+        source = source_by_page[page.page_number]
+        input_sha = page_input_fingerprint(page)
+        if page.page_number in pending:
+            layout, svg_bytes = pending[page.page_number]
+            published_blob = store.publish_page(
+                layout,
+                input_sha256=input_sha,
+                svg_bytes=svg_bytes,
+            )
+            _LOGGER.debug(
+                "structural page cache miss",
+                extra={
+                    "event": "structural_page_cache",
+                    "entity_id": str(page.page_id),
+                    "disposition": "miss",
+                },
+            )
+            _LOGGER.debug(
+                "structural SVG rendered",
+                extra={
+                    "event": "structural_svg_rendered",
+                    "entity_id": str(page.page_id),
+                    "version": 1,
+                },
+            )
+        else:
+            cached_blob = blobs.get(page.page_number)
+            if cached_blob is None:
+                raise StorageError("structural page publication is incomplete")
+            published_blob = StructuralPageBlobRefV1(
+                input_sha256=cached_blob.input_sha256,
+                layout_sha256=cached_blob.layout_sha256,
+                svg_sha256=cached_blob.svg_sha256,
+            )
+        page_refs.append(
+            StructuralPageRefV1(
+                page_number=page.page_number,
+                page_id=page.page_id,
+                source_page_sha256=source.source_page_sha256,
+                source_seed_sha256=source.source_seed_sha256,
+                input_sha256=published_blob.input_sha256,
+                layout_sha256=published_blob.layout_sha256,
+                svg_sha256=published_blob.svg_sha256,
+            )
+        )
+
+    geometry = preset_geometry(preset)
+    draft = StructuralManifestV1(
+        project_id=chapter.project_id,
+        chapter_id=chapter.chapter_id,
+        base_revision_id=chapter.base_revision_id,
+        direction_id=chapter.direction_id,
+        story_plan_id=chapter.story_plan_id,
+        preset=preset,
+        geometry=geometry,
+        input_sha256="0" * 64,
+        pages=tuple(page_refs),
+    )
+    manifest = StructuralManifestV1(
+        project_id=chapter.project_id,
+        chapter_id=chapter.chapter_id,
+        base_revision_id=chapter.base_revision_id,
+        direction_id=chapter.direction_id,
+        story_plan_id=chapter.story_plan_id,
+        preset=preset,
+        geometry=geometry,
+        input_sha256=chapter_input_fingerprint(draft),
+        pages=tuple(page_refs),
+    )
+    manifest_id = store.publish_manifest(manifest)
+    _LOGGER.info(
+        "structural manifest published",
+        extra={
+            "event": "structural_manifest_published",
+            "artifact_id": manifest_id,
+            "project_id": str(manifest.project_id),
+        },
+    )
+    return StructuralExportResult(
+        manifest_id=manifest_id,
+        manifest_path=f"pages/exported/structural-nemu/manifests/{manifest_id}.json",
+        manifest=manifest,
+    )
+
+
 def build_continuity_run_inputs(
     project_root: Path,
     *,
@@ -2440,6 +2624,7 @@ __all__ = [
     "WorkflowUsage",
     "VisualSelector",
     "build_continuity_run_inputs",
+    "export_structural_nemu",
     "load_structural_inputs",
     "open_workflow_service",
     "policy_from_settings",

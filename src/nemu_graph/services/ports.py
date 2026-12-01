@@ -24,6 +24,12 @@ from nemu_graph.domain.revisions import (
     RevisionManifest,
 )
 from nemu_graph.domain.storyboard import Storyboard
+from nemu_graph.domain.structural_nemu import (
+    CachedStructuralPageV1,
+    StructuralManifestV1,
+    StructuralPageBlobRefV1,
+    StructuralPageLayoutV1,
+)
 from nemu_graph.domain.values import RevisionOrigin
 from nemu_graph.generation.models import (
     LLMRequest,
@@ -170,3 +176,21 @@ class VisualRenderStore(Protocol):
     def stage_visual_render(self, data: bytes, request_sha256: str) -> ArtifactRef: ...
 
     def verify(self, ref: ArtifactRef) -> None: ...
+
+
+class StructuralExportStore(Protocol):
+    """Immutable, content-addressed structural page and manifest storage."""
+
+    def lookup_page(self, input_sha256: str) -> CachedStructuralPageV1 | None: ...
+
+    def publish_page(
+        self,
+        layout: StructuralPageLayoutV1,
+        *,
+        input_sha256: str,
+        svg_bytes: bytes,
+    ) -> StructuralPageBlobRefV1: ...
+
+    def publish_manifest(self, manifest: StructuralManifestV1) -> str: ...
+
+    def read_manifest(self, manifest_id: str) -> StructuralManifestV1: ...

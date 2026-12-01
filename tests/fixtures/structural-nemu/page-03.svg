@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="1848" viewBox="-24 -24 1248 1848" xml:lang="ja" id="page-b12b47c7-4a28-5747-aebb-5f291f6d07da">
+<clipPath id="clip-9583f923-4467-5aa3-aa4c-31ec02a40bf1"><rect x="616" y="96" width="488" height="788"/></clipPath>
+<clipPath id="clip-1715a237-9417-5212-b60f-8737088b98c3"><rect x="96" y="96" width="488" height="788"/></clipPath>
+<clipPath id="clip-c4678dbe-08cc-5fc9-abf1-08b26a8939b4"><rect x="616" y="916" width="488" height="788"/></clipPath>
+<clipPath id="clip-5130aa72-fb94-546d-928a-0ceb628ab277"><rect x="96" y="916" width="488" height="788"/></clipPath>
+<rect x="-24" y="-24" width="1248" height="1848" fill="#ffffff"/>
+<g id="panel-9583f923-4467-5aa3-aa4c-31ec02a40bf1" data-rtl-ordinal="1" clip-path="url(#clip-9583f923-4467-5aa3-aa4c-31ec02a40bf1)">
+<rect x="617" y="97" width="486" height="786" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="629" y="221" width="462" height="650" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="630" y1="546" x2="1090" y2="546" stroke="#000000" stroke-width="2"/>
+<circle cx="860" cy="546" r="9" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="630" y="124" font-size="16" fill="#000000">detail</text>
+<text x="630" y="142" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-9c54d90b-1e44-5318-a3d9-4582516cc756" data-event-id="1" data-kind="sfx">
+<rect x="629" y="157" width="462" height="54" fill="#ffffff" stroke="#000000" stroke-width="2" stroke-dasharray="8 6" data-kind="sfx"/>
+<desc>ザアア</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="1080" font-size="24" fill="#000000">
+<tspan x="1080" y="192" textLength="72" lengthAdjust="spacingAndGlyphs">ザアア</tspan>
+</text>
+</g>
+</g>
+<g id="panel-1715a237-9417-5212-b60f-8737088b98c3" data-rtl-ordinal="2" clip-path="url(#clip-1715a237-9417-5212-b60f-8737088b98c3)">
+<rect x="97" y="97" width="486" height="786" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="157" width="462" height="554" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="110" y1="434" x2="570" y2="434" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="110" y="124" font-size="16" fill="#000000">medium</text>
+<text x="110" y="142" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-2701c42e-110e-538a-84e4-a5894da94857" data-event-id="2" data-kind="caption">
+<rect x="109" y="721" width="462" height="150" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>あ	い&#13;
+&#13;
+う&#13;</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="560" font-size="24" fill="#000000">
+<tspan x="560" y="756" textLength="144" lengthAdjust="spacingAndGlyphs">あ    い</tspan>
+<tspan x="560" y="788"></tspan>
+<tspan x="560" y="820" textLength="24" lengthAdjust="spacingAndGlyphs">う</tspan>
+<tspan x="560" y="852"></tspan>
+</text>
+</g>
+</g>
+<g id="panel-c4678dbe-08cc-5fc9-abf1-08b26a8939b4" data-rtl-ordinal="3" clip-path="url(#clip-c4678dbe-08cc-5fc9-abf1-08b26a8939b4)">
+<rect x="617" y="917" width="486" height="786" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="629" y="1041" width="462" height="650" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="630" y1="1366" x2="1090" y2="1366" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="630" y="944" font-size="16" fill="#000000">medium</text>
+<text x="630" y="962" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-5893becc-e36e-58cd-8d7e-b626b6af8253" data-event-id="3" data-kind="dialogue">
+<rect x="629" y="977" width="462" height="54" rx="12" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>&amp;&lt;script&gt;</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="1080" font-size="24" fill="#000000">
+<tspan x="1080" y="1012" textLength="216" lengthAdjust="spacingAndGlyphs">&amp;&lt;script&gt;</tspan>
+</text>
+</g>
+</g>
+<g id="panel-5130aa72-fb94-546d-928a-0ceb628ab277" data-rtl-ordinal="4" clip-path="url(#clip-5130aa72-fb94-546d-928a-0ceb628ab277)">
+<rect x="97" y="917" width="486" height="786" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="977" width="462" height="714" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="110" y="978" width="460" height="712" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="8 6"/>
+<g>
+<text x="110" y="944" font-size="16" fill="#000000">wide</text>
+<text x="110" y="962" font-size="16" fill="#000000">eye_level</text>
+</g>
+</g>
+</svg>

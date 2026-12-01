@@ -220,6 +220,14 @@ class ContinuityOutputLimitError(NemuError):
         super().__init__("continuity artifact exceeds the output limit")
 
 
+class StructuralLayoutInvalidError(InvalidDataError):
+    """One or more projected pages cannot be laid out safely."""
+
+    def __init__(self, failed_pages: tuple[dict[str, object], ...]) -> None:
+        super().__init__("structural layout is invalid")
+        self.failed_pages = failed_pages
+
+
 class StoryPlanFailedError(NemuError):
     """A story-planning run failed with one recorded safe error code."""
 

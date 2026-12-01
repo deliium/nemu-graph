@@ -4,11 +4,12 @@
 
 ## Status
 
-Workflow-runtime milestone (`v1-03`). The Core installs, runs offline, publishes
-versioned v2 creative snapshots with visual-bible/asset and editor-map sidecars,
-and executes durable checkpointed chapter runs against offline stub stages.
-Composition, media export, the localhost API, and the Krita plugin remain
-reserved boundaries only.
+Panorama through structural composition (`v1-09`). The Core installs, runs
+offline, publishes versioned v2 creative snapshots with visual-bible/asset and
+editor-map sidecars, executes durable checkpointed chapter runs, and derives
+deterministic structural SVG page layouts from completed panel direction.
+Layered media export, the localhost API, and the Krita plugin remain reserved
+boundaries.
 
 ## Process model
 
@@ -40,11 +41,11 @@ are forbidden, are checked with `ast`, and include imports under `TYPE_CHECKING`
 | `services` | `domain`, `generation` | Ports and reusable project use cases |
 | `repositories` | `domain`, `services.ports`, `services.workflow_effects` | Filesystem, SQLite, revision, and workflow-runtime implementation |
 | `workflows` | `domain`, `services` | Core-owned orchestration |
-| `layout` | `domain` | Future pure page geometry |
-| `composition` | `domain`, `layout` | Future deterministic assembly |
-| `export` | `domain`, `composition` | Future output conversion |
+| `layout` | `domain` | Pure structural input projection, integer templates, validation |
+| `composition` | `domain`, `layout` | Deterministic structural SVG assembly |
+| `export` | `domain`, `composition` | Future layered/flattened output conversion |
 | `integrations` | `domain`, `generation`, `services.ports`, `settings` | Replaceable external provider adapters |
-| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations` | In-process dependency assembly; future local API |
+| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations`, `layout`, `composition` | In-process dependency assembly; future local API |
 | `cli.py`, `__main__.py` | `settings`; `cli.py` may import `transport.workflow_runtime`; `__main__` may import `cli` | Installed entry points |
 
 Consequences:
@@ -62,6 +63,9 @@ Consequences:
   provider-free.
 - `transport` additionally imports `generation` because it is the composition
   root for the structured-generation gateway and its typed stage schemas.
+- `transport` imports `layout` and `composition` only to assemble the structural
+  Nemu export. `layout` and `composition` never import repositories, providers,
+  editors, or workflow schedulers.
 - No dynamic cross-boundary imports are used.
 
 ## Workspace ownership
@@ -223,24 +227,28 @@ independent.
 - Future HTTP API: major 1; additive fields tolerated; breaking changes require
   `/v2`. Clients check the major before use.
 
-## Reserved deterministic composition invariants
+## Deterministic composition invariants
 
-Future layout/composition/export code must obey these rules:
+Structural layout/composition and future layered export obey these rules:
 
 - Layout uses integer pixel coordinates, positive page dimensions, and explicit
-  back-to-front layer order.
+  back-to-front layer order. The structural engine is documented in
+  [Structural Nemu](structural-nemu.md).
 - Identical persisted layout/asset inputs under the same composer version yield
   byte-identical SVG and OpenRaster output. Element/entry order and IDs are
   stable; ZIP timestamps and metadata are normalized; compression settings are
   fixed.
-- Only persisted image inputs are used. There is no random state, wall clock, or
+- Only persisted inputs are used. There is no random state, wall clock, or
   provider call inside composition.
-- SVG carries no scripts or external references. OpenRaster is a separate
-  generated layered asset.
-- Krita imports generated layers into a separately saved `.kra`. Rerender/export
-  creates a new artifact ID and never mutates a working file.
-- A future golden-bytes test will cover both formats. No renderer or composer is
-  implemented in this milestone.
+- SVG carries no scripts or external references. Structural SVG is a preview
+  product; OpenRaster remains a separate future generated layered asset.
+- Structural exports live under Core-owned
+  `pages/exported/structural-nemu/` and are addressed by content digests. They
+  are not creative revisions and never reuse or mutate an editable `.kra`.
+- Krita imports future generated layers into a separately saved `.kra`.
+  Rerender/export creates a new artifact ID and never mutates a working file.
+- Golden-byte tests cover structural SVG today. No unified renderer, layer
+  composer, or `.kra` writer ships in this milestone.
 
 ## Error mapping
 

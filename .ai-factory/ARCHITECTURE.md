@@ -40,9 +40,9 @@ src/nemu_graph/
 ├── workflows/       # LangGraph graphs, checkpoint state, nodes, run service
 ├── integrations/    # Replaceable external adapters (DeepSeek provider)
 ├── transport/       # Composition root; in-process assembly, future local API
-├── layout/          # Reserved: pure page geometry
-├── composition/     # Reserved: deterministic page assembly
-├── export/          # Reserved: output conversion
+├── layout/          # Pure structural input projection, templates, validation
+├── composition/     # Deterministic structural SVG assembly
+├── export/          # Reserved: layered/flattened output conversion
 ├── settings.py      # Typed configuration boundary
 ├── logging.py       # JSON Lines allowlisted logging
 ├── errors.py        # Stable NemuError taxonomy
@@ -63,7 +63,7 @@ Dependencies point inward. The allowlist is executable, not aspirational:
 - ✅ `workflows` → `domain`, `services`
 - ✅ `integrations` → `domain`, `generation`, `services.ports`, `settings`
 - ✅ `transport` → `settings`, `domain`, `generation`, `services`, `workflows`,
-  `repositories`, `integrations`
+  `repositories`, `integrations`, `layout`, `composition`
 - ✅ `cli.py` → `settings`, `transport` (assembly and DTO re-exports only)
 - ✅ `errors` and `logging` are shared leaves importable from any package
 - ❌ `domain`, `services`, or `workflows` importing `repositories`,
@@ -101,8 +101,8 @@ Dependencies point inward. The allowlist is executable, not aspirational:
    selectors, statuses, bounded warnings, retry budget, and safe error codes.
 6. **Offline by default:** no provider, renderer, server, or database is used
    unless explicitly selected, and tests run with sockets disabled.
-7. **Replaceable boundaries:** layout, composition, and export remain
-   docstring-only packages until a milestone implements them.
+7. **Replaceable boundaries:** layout and composition implement only the pure
+   structural Nemu path; layering and `.kra` export stay separate future work.
 
 ## Code Organization Note
 

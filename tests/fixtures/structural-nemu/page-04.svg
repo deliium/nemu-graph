@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="1848" viewBox="-24 -24 1248 1848" xml:lang="ja" id="page-bf7f95e5-30e1-55f0-a24e-36c64f1e1b2e">
+<clipPath id="clip-b2c6a6ab-f7c7-5918-a852-027fbb618c28"><rect x="779" y="96" width="325" height="386"/></clipPath>
+<clipPath id="clip-874e5b33-525d-5f2f-b993-dfc650b29314"><rect x="96" y="96" width="651" height="386"/></clipPath>
+<clipPath id="clip-86a22be2-d4bf-54b5-b43c-b6e06ba159d2"><rect x="96" y="514" width="1008" height="772"/></clipPath>
+<clipPath id="clip-9241cb5d-b2d2-5d9c-b3f5-d7d4967da9b6"><rect x="454" y="1318" width="650" height="386"/></clipPath>
+<clipPath id="clip-2eadf9b7-c5ee-5eb0-a2bc-bec3ac2edc58"><rect x="96" y="1318" width="326" height="386"/></clipPath>
+<rect x="-24" y="-24" width="1248" height="1848" fill="#ffffff"/>
+<g id="panel-b2c6a6ab-f7c7-5918-a852-027fbb618c28" data-rtl-ordinal="1" clip-path="url(#clip-b2c6a6ab-f7c7-5918-a852-027fbb618c28)">
+<rect x="780" y="97" width="323" height="384" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="792" y="157" width="299" height="312" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="793" y1="313" x2="1090" y2="313" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="793" y="124" font-size="16" fill="#000000">medium</text>
+<text x="793" y="142" font-size="16" fill="#000000">eye_level</text>
+</g>
+</g>
+<g id="panel-874e5b33-525d-5f2f-b993-dfc650b29314" data-rtl-ordinal="2" clip-path="url(#clip-874e5b33-525d-5f2f-b993-dfc650b29314)">
+<rect x="97" y="97" width="649" height="384" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="221" width="625" height="248" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="110" y1="345" x2="733" y2="345" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="110" y="124" font-size="16" fill="#000000">wide</text>
+<text x="110" y="142" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-8d19db6c-12ae-5b4a-a9bc-554b9d2cf5b5" data-event-id="1" data-kind="dialogue">
+<rect x="109" y="157" width="625" height="54" rx="12" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>「待った？」「待った？」「待った？」「待った？」</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="723" font-size="24" fill="#000000">
+<tspan x="723" y="192" textLength="576" lengthAdjust="spacingAndGlyphs">「待った？」「待った？」「待った？」「待った？」</tspan>
+</text>
+</g>
+</g>
+<g id="panel-86a22be2-d4bf-54b5-b43c-b6e06ba159d2" data-rtl-ordinal="3" clip-path="url(#clip-86a22be2-d4bf-54b5-b43c-b6e06ba159d2)">
+<rect x="97" y="515" width="1006" height="770" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="575" width="982" height="698" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="110" y1="924" x2="1090" y2="924" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="110" y="542" font-size="16" fill="#000000">medium</text>
+<text x="110" y="560" font-size="16" fill="#000000">eye_level</text>
+</g>
+</g>
+<g id="panel-9241cb5d-b2d2-5d9c-b3f5-d7d4967da9b6" data-rtl-ordinal="4" clip-path="url(#clip-9241cb5d-b2d2-5d9c-b3f5-d7d4967da9b6)">
+<rect x="455" y="1319" width="648" height="384" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="467" y="1475" width="624" height="216" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="468" y1="1583" x2="1090" y2="1583" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="468" y="1346" font-size="16" fill="#000000">wide</text>
+<text x="468" y="1364" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-14029396-c13c-5cc3-a49c-08cef150c966" data-event-id="2" data-kind="caption">
+<rect x="467" y="1379" width="624" height="86" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>The streetlights flicker on.</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="1080" font-size="24" fill="#000000">
+<tspan x="1080" y="1414" textLength="600" lengthAdjust="spacingAndGlyphs">The streetlights flicker </tspan>
+<tspan x="1080" y="1446" textLength="72" lengthAdjust="spacingAndGlyphs">on.</tspan>
+</text>
+</g>
+</g>
+<g id="panel-2eadf9b7-c5ee-5eb0-a2bc-bec3ac2edc58" data-rtl-ordinal="5" clip-path="url(#clip-2eadf9b7-c5ee-5eb0-a2bc-bec3ac2edc58)">
+<rect x="97" y="1319" width="324" height="384" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="1379" width="300" height="312" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="110" y="1380" width="298" height="310" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="8 6"/>
+<g>
+<text x="110" y="1346" font-size="16" fill="#000000">medium</text>
+<text x="110" y="1364" font-size="16" fill="#000000">eye_level</text>
+</g>
+</g>
+</svg>

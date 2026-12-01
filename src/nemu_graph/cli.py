@@ -22,6 +22,7 @@ from nemu_graph.errors import (
     ProviderCancelledError,
     StoryPlanFailedError,
     StoryPlanNotReadyError,
+    StructuralLayoutInvalidError,
     WorkflowInterruptedError,
 )
 from nemu_graph.logging import configure_logging
@@ -39,6 +40,7 @@ from nemu_graph.transport.workflow_runtime import (
     WorkflowStatus,
     WorkflowUsage,
     build_continuity_run_inputs,
+    export_structural_nemu,
     open_workflow_service,
     publish_visual_context,
     read_concept_command,
@@ -348,8 +350,92 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="explicit dotenv file to read before process environment overrides",
     )
+    structural = subparsers.add_parser(
+        "structural-nemu",
+        help="publish a deterministic structural page layout for a completed direction",
+    )
+    structural.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    structural.add_argument("--direction-id", required=True, metavar="SHA256")
+    structural.add_argument(
+        "--preset",
+        choices=("manga", "compact"),
+        default="manga",
+        help="page geometry preset (default: manga)",
+    )
+    structural.add_argument(
+        "--log-level",
+        choices=_LOG_LEVELS,
+        default="WARNING",
+        help="stderr log level for this command (default: WARNING)",
+    )
     _build_workflow_parser(subparsers)
     return parser
+
+
+def _structural_diagnostic(
+    error: NemuError, log_level: str, *, failed_pages: tuple[dict[str, object], ...] = ()
+) -> int:
+    configure_logging(log_level)
+    _LOGGER.error(
+        "structural nemu command failed",
+        extra={
+            "event": "structural_nemu_failed",
+            "command": "structural-nemu",
+            "error_code": error.code,
+        },
+    )
+    if failed_pages:
+        payload: dict[str, object] = {
+            "error_code": "invalid_data",
+            "message": error.message,
+            "failed_pages": list(failed_pages),
+        }
+        print(
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    print(f"nemu: {error.code}: {error.message}", file=sys.stderr)
+    return 2 if error.code in {"invalid_data", "not_found", "direction_not_ready"} else 1
+
+
+def _structural_nemu(args: argparse.Namespace) -> int:
+    try:
+        result = export_structural_nemu(
+            args.project_root,
+            direction_id=args.direction_id,
+            preset=args.preset,
+        )
+    except StructuralLayoutInvalidError as error:
+        return _structural_diagnostic(
+            error,
+            args.log_level,
+            failed_pages=error.failed_pages,
+        )
+    except NemuError as error:
+        return _structural_diagnostic(error, args.log_level)
+    except ValueError:
+        return _structural_diagnostic(
+            InvalidDataError("structural request is invalid"),
+            args.log_level,
+        )
+    print(
+        json.dumps(
+            {
+                "manifest_id": result.manifest_id,
+                "manifest_path": result.manifest_path,
+                "page_count": len(result.manifest.pages),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    return 0
 
 
 def _config_check(env_file: Path | None) -> int:
@@ -751,9 +837,7 @@ def _workflow(args: argparse.Namespace) -> int:
                     script_input=args.script_input,
                     continuity_input=args.continuity_input,
                     visual_revision_id=(
-                        None
-                        if args.visual_revision_id is None
-                        else _uuid(args.visual_revision_id)
+                        None if args.visual_revision_id is None else _uuid(args.visual_revision_id)
                     ),
                     retry_budget=args.retry_budget,
                 ),
@@ -798,9 +882,7 @@ def _workflow(args: argparse.Namespace) -> int:
                 direction_id=args.direction_id,
                 page=args.page,
             )
-            print(
-                json.dumps(direction_result.to_dict(), ensure_ascii=False, sort_keys=True)
-            )
+            print(json.dumps(direction_result.to_dict(), ensure_ascii=False, sort_keys=True))
             return 0
 
         if args.workflow_command == "status":
@@ -879,6 +961,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _config_check(args.env_file)
     if args.command == "workflow":
         return _workflow(args)
+    if args.command == "structural-nemu":
+        return _structural_nemu(args)
 
     parser.error(f"unknown command: {args.command}")
     return 2

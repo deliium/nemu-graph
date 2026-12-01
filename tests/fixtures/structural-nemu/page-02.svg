@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="1848" viewBox="-24 -24 1248 1848" xml:lang="ja" id="page-ae6625e0-0137-5a1e-b434-faaf75195a86">
+<clipPath id="clip-591fbb14-3711-5d6d-9137-c6d8e63c6271"><rect x="96" y="96" width="1008" height="945"/></clipPath>
+<clipPath id="clip-1d456f03-e824-5c47-965c-0ba691abe2c7"><rect x="96" y="1073" width="1008" height="631"/></clipPath>
+<rect x="-24" y="-24" width="1248" height="1848" fill="#ffffff"/>
+<g id="panel-591fbb14-3711-5d6d-9137-c6d8e63c6271" data-rtl-ordinal="1" clip-path="url(#clip-591fbb14-3711-5d6d-9137-c6d8e63c6271)">
+<rect x="97" y="97" width="1006" height="943" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="285" width="982" height="743" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="110" y1="656" x2="1090" y2="656" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="110" y="124" font-size="16" fill="#000000">medium</text>
+<text x="110" y="142" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-489c46e0-039f-53bd-bc2c-173d2794c11d" data-event-id="1" data-kind="dialogue">
+<rect x="109" y="157" width="982" height="54" rx="12" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>「また明日」</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="1080" font-size="24" fill="#000000">
+<tspan x="1080" y="192" textLength="144" lengthAdjust="spacingAndGlyphs">「また明日」</tspan>
+</text>
+</g>
+<g id="text-b4d3cf82-0a1a-52fa-8b8f-2649d820b021" data-event-id="2" data-kind="caption">
+<rect x="109" y="221" width="982" height="54" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>The rain answers for her.</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="1080" font-size="24" fill="#000000">
+<tspan x="1080" y="256" textLength="600" lengthAdjust="spacingAndGlyphs">The rain answers for her.</tspan>
+</text>
+</g>
+</g>
+<g id="panel-1d456f03-e824-5c47-965c-0ba691abe2c7" data-rtl-ordinal="2" clip-path="url(#clip-1d456f03-e824-5c47-965c-0ba691abe2c7)">
+<rect x="97" y="1074" width="1006" height="629" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="1134" width="982" height="557" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="110" y="1135" width="980" height="555" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="8 6"/>
+<g>
+<text x="110" y="1101" font-size="16" fill="#000000">close</text>
+<text x="110" y="1119" font-size="16" fill="#000000">eye_level</text>
+</g>
+</g>
+</svg>

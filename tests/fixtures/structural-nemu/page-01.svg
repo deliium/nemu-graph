@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="1848" viewBox="-24 -24 1248 1848" xml:lang="ja" id="page-0d2d5aa4-e8d6-52f5-b7cb-a024ecc92739">
+<clipPath id="clip-a461e06e-23bd-590d-b261-4d98da0cb3a3"><rect x="96" y="96" width="1008" height="1608"/></clipPath>
+<rect x="-24" y="-24" width="1248" height="1848" fill="#ffffff"/>
+<g id="panel-a461e06e-23bd-590d-b261-4d98da0cb3a3" data-rtl-ordinal="1" clip-path="url(#clip-a461e06e-23bd-590d-b261-4d98da0cb3a3)">
+<rect x="97" y="97" width="1006" height="1606" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="221" width="982" height="1470" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="110" y1="956" x2="1090" y2="956" stroke="#000000" stroke-width="2"/>
+<circle cx="354" cy="1201" r="12" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<circle cx="846" cy="710" r="6" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<line x1="372" y1="1201" x2="390" y2="1201" stroke="#000000" stroke-width="2"/>
+<polyline points="386,1197 390,1201 386,1205" fill="none" stroke="#000000" stroke-width="2"/>
+<line x1="828" y1="710" x2="810" y2="710" stroke="#000000" stroke-width="2"/>
+<polyline points="814,706 810,710 814,714" fill="none" stroke="#000000" stroke-width="2"/>
+<g>
+<text x="110" y="124" font-size="16" fill="#000000">wide</text>
+<text x="110" y="142" font-size="16" fill="#000000">eye_level</text>
+</g>
+<g id="text-974d4ff1-528e-50bd-a662-2f8d6e8aa54d" data-event-id="1" data-kind="dialogue">
+<rect x="109" y="157" width="982" height="54" rx="12" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<desc>「待った？」</desc>
+<text direction="ltr" xml:space="preserve" text-anchor="end" x="1080" font-size="24" fill="#000000">
+<tspan x="1080" y="192" textLength="144" lengthAdjust="spacingAndGlyphs">「待った？」</tspan>
+</text>
+</g>
+</g>
+</svg>

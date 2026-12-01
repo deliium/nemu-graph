@@ -2,16 +2,17 @@
 
 NemuGraph is a local-first, AI-assisted manga nemu (storyboard) harness. The
 Core is a standalone Python process that owns creative structure, revisions,
-generation boundaries, and future composition. Krita remains the editor; the
-Core does not embed a canvas or GUI.
+generation boundaries, and deterministic structural composition. Krita remains
+the editor; the Core does not embed a canvas or GUI.
 
-This repository contains the foundation, domain/persistence, and workflow-runtime
-milestones: an installable offline Core, typed configuration, versioned v2
-creative and sidecar schemas, JSON/SQLite local storage with v1 read-through
-migration, a read-only project-status graph, a durable checkpointed chapter
-workflow runtime with offline stubs, and a replaceable DeepSeek adapter behind a
-bounded, cached structured-generation gateway. There is no live renderer,
-localhost server, Krita plugin, export pipeline, or custom UI yet.
+This repository contains the foundation, domain/persistence, workflow-runtime,
+panel-direction, and structural-composition milestones: an installable offline
+Core, typed configuration, versioned v2 creative and sidecar schemas, JSON/SQLite
+local storage with v1 read-through migration, a read-only project-status graph, a
+durable checkpointed chapter workflow runtime with offline stubs, a replaceable
+DeepSeek adapter behind a bounded structured-generation gateway, and an offline
+Structural Nemu SVG layout engine. There is no live renderer, localhost server,
+Krita plugin, layered `.kra` export, or custom UI yet.
 
 ## Requirements
 
@@ -34,6 +35,7 @@ nemu --help
 nemu --version
 nemu config-check --env-file .env.example
 nemu workflow status --project-root ./project --run-id <uuid> --history 5
+nemu structural-nemu --project-root ./project --direction-id <sha256>
 python -m nemu_graph --help
 ```
 
@@ -54,9 +56,18 @@ from a published parent, and reads only receipt-backed immutable manifests or
 pages without a provider. See [Panel direction
 (v1-08)](docs/workflow-runtime.md#panel-direction-v1-08).
 
+`nemu structural-nemu` derives a deterministic multi-page SVG storyboard from a
+completed direction. It runs fully offline, reuses unchanged page objects by
+content fingerprint, and writes an immutable chapter manifest under
+`pages/exported/structural-nemu/`. Presets are `manga` (default) and `compact`;
+no GPU, Krita, ComfyUI, provider, or concept approval is involved. See
+[Structural Nemu](docs/structural-nemu.md).
+
 Exit codes: `0` when the command returned a durable run status (including
 `failed`; inspect `status`), `2` usage/validation/configuration failure, `1`
-provider or storage failure outside the graph, `130` cancellation.
+provider or storage failure outside the graph, `130` cancellation. The
+structural command uses `2` for invalid/not-found/not-ready inputs and `1` for
+storage or other operational failures.
 
 ## Offline by default
 
@@ -147,6 +158,7 @@ credentials, model downloads, services, or live AI requests are required.
 |-------|-------------|
 | [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
 | [Workflow Runtime](docs/workflow-runtime.md) | Durable chapter runs, resume, effects, recovery |
+| [Structural Nemu](docs/structural-nemu.md) | Offline SVG layout command, geometry, manifests, selective reuse |
 | [Project Format](docs/project-format.md) | Schemas, sidecars, migration, paths, artist ownership |
 | [Krita Contract](docs/krita-contract.md) | Future loopback API and editor mapping contract |
 
