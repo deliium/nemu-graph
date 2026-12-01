@@ -104,35 +104,29 @@ def test_seeds_cover_every_page_with_verbatim_text(tmp_path: Path) -> None:
     assert [page.page_number for page in bundle.pages] == list(range(1, len(plan.pages) + 1))
     assert bundle.pages[0].page_turn is False
     assert bundle.pages[-1].page_turn is (len(plan.pages) > 1)
-    assert bundle.pages[0].story_plan_id == read_story_plan(
-        workspace.root, run_id=_plan_run_id(workspace)
-    ).plan_id
+    assert (
+        bundle.pages[0].story_plan_id
+        == read_story_plan(workspace.root, run_id=_plan_run_id(workspace)).plan_id
+    )
     assert bundle.pages[0].continuity_id == continuity.continuity_id
 
-    payloads = {
-        (line.event_id, line.payload)
-        for page in bundle.pages
-        for line in page.text_ledger
-    }
+    payloads = {(line.event_id, line.payload) for page in bundle.pages for line in page.text_ledger}
     assert {(line.event_id, line.payload) for line in plan.dialogue} == payloads
     for page in bundle.pages:
         for line in page.text_ledger:
             assert line.sha256 == next(
                 item.sha256 for item in plan.dialogue if item.event_id == line.event_id
             )
-    assert len(document.facts) == len(decode_continuity_input(
-        (workspace.root / "scripts" / "chapter-continuity.json").read_bytes()
-    ).facts)
+    assert len(document.facts) == len(
+        decode_continuity_input(
+            (workspace.root / "scripts" / "chapter-continuity.json").read_bytes()
+        ).facts
+    )
 
 
 def test_sfx_marker_is_classified_without_rewriting(tmp_path: Path) -> None:
     _, _, plan, _, _, _, bundle = _seed(tmp_path, "chapter-story-plan-sfx.md")
-    sfx = [
-        line
-        for page in bundle.pages
-        for line in page.text_ledger
-        if line.kind == "sfx"
-    ]
+    sfx = [line for page in bundle.pages for line in page.text_ledger if line.kind == "sfx"]
     assert sfx and sfx[0].payload == "ザアア"
     assert sfx[0].speaker == "SFX"
 
@@ -144,9 +138,10 @@ def test_beat_end_continuity_does_not_leak_later_facts(tmp_path: Path) -> None:
     first = bundle.pages[0]
     later = bundle.pages[1]
     assert max(item.event_id for item in first.continuity) <= max(
-        event_id for beat in plan.beats for event_id in beat.event_ids if beat.beat_id in {
-            beat_id for page in plan.pages[:1] for beat_id in page.beat_ids
-        }
+        event_id
+        for beat in plan.beats
+        for event_id in beat.event_ids
+        if beat.beat_id in {beat_id for page in plan.pages[:1] for beat_id in page.beat_ids}
     )
     assert {item.event_id for item in first.continuity}.isdisjoint(
         {item.event_id for item in later.continuity}
@@ -158,9 +153,7 @@ def test_mixed_visual_evidence_uses_approval_and_textual_fallback(tmp_path: Path
     _, _, _, _, _, _, bundle = _seed(tmp_path)
     page = bundle.pages[0]
     assert any(pin.kind == "character" for pin in page.design_pins)
-    assert any(
-        text.kind == "appearance" and text.origin == "catalog" for text in page.design_text
-    )
+    assert any(text.kind == "appearance" and text.origin == "catalog" for text in page.design_text)
     assert any(text.kind == "location" and text.origin == "catalog" for text in page.design_text)
     assert any(text.origin == "declaration" for text in page.design_text)
     assert not any(text.origin == "approved" for text in page.design_text)
@@ -238,9 +231,7 @@ def test_segments_bind_one_capture_and_isolate_staged_evidence(tmp_path: Path) -
         and any(segment.design_pin_sha256 for segment in item.segments)
     )
     assert len(page.segments) == len(page.continuity)
-    assert [segment.alias for segment in page.segments] == list(
-        range(1, len(page.segments) + 1)
-    )
+    assert [segment.alias for segment in page.segments] == list(range(1, len(page.segments) + 1))
     first, second = page.segments[0], page.segments[1]
     assert set(first.subject_keys) != set(second.subject_keys)
     assert "c0000000-0000-4000-8000-000000000002" not in second.subject_keys

@@ -518,6 +518,37 @@ def publish_example_project(tmp_path: Path) -> tuple[Workspace, UUID]:
     return workspace, REVISION_ID
 
 
+def publish_example_project_without_approvals(tmp_path: Path) -> tuple[Workspace, UUID]:
+    """Publish the v2 fixture with its catalog facts but no approval evidence."""
+
+    from nemu_graph.domain.assets import AssetManifest
+
+    workspace = fixture_workspace(tmp_path)
+    artifacts = FilesystemArtifactStore(workspace)
+    store = SQLiteProjectStore.open(workspace, artifacts)
+    project = decode_project(fixture_storyboard_bytes(), fixture_descriptor())
+    assets = bind_fixture_assets(workspace, artifacts)
+    payload = assets.model_dump(mode="json")
+    visual_bible = payload["visual_bible"]
+    visual_bible["approvals"] = []
+    for entry in visual_bible["entries"]:
+        entry["status"] = "draft"
+        entry["approval"] = None
+    assets = AssetManifest.model_validate(payload)
+    editor = bind_fixture_editor()
+    write_krita_sentinel(workspace)
+    publish_fixture_revision(
+        store,
+        artifacts,
+        project,
+        assets,
+        editor,
+        REVISION_ID,
+        None,
+    )
+    return workspace, REVISION_ID
+
+
 def structured_reply_factory(request, execution):
     """Deterministically derive a valid stage reply from the rendered input.
 
@@ -1265,16 +1296,8 @@ def direction_reply_for_payload(
     panels: list[dict[str, object]] = []
     consumed: set[int] = set()
     for index, group in enumerate(groups):
-        events = {
-            event_id
-            for alias in group
-            for event_id in beat_by_alias[alias]["e"]
-        }
-        allocations = [
-            text
-            for text in texts
-            if text["e"] in events and text["a"] not in consumed
-        ]
+        events = {event_id for alias in group for event_id in beat_by_alias[alias]["e"]}
+        allocations = [text for text in texts if text["e"] in events and text["a"] not in consumed]
         for text in allocations:
             consumed.add(text["a"])
         regions = [["f", "u"]]
@@ -1301,15 +1324,9 @@ def direction_reply_for_payload(
         previous_scenes = (
             set()
             if not panels
-            else {
-                scene
-                for alias in groups[index - 1]
-                for scene in beat_scenes(alias)
-            }
+            else {scene for alias in groups[index - 1] for scene in beat_scenes(alias)}
         )
-        axis = "establish" if index == 0 else (
-            "maintain" if scenes == previous_scenes else "reset"
-        )
+        axis = "establish" if index == 0 else ("maintain" if scenes == previous_scenes else "reset")
         if len(group) == 1 and len(beat_scenes(group[0])) > 1:
             axis = "reset"
         incoming = "start" if page_number == 1 else "page_turn"
@@ -1330,16 +1347,9 @@ def direction_reply_for_payload(
                 "p": "quick" if index % 2 else "steady",
                 "t": incoming,
                 "i": axis,
-                "o": (
-                    "hold"
-                    if index == len(groups) - 1 and page_number < page_count
-                    else "none"
-                ),
+                "o": ("hold" if index == len(groups) - 1 and page_number < page_count else "none"),
                 "v": "reveal" if index == 0 and reveal_event_ids else "none",
-                "l": [
-                    [text["a"], position + 2]
-                    for position, text in enumerate(allocations)
-                ],
+                "l": [[text["a"], position + 2] for position, text in enumerate(allocations)],
                 "g": regions,
             }
         )
@@ -1370,7 +1380,10 @@ def direction_reply_for_payload(
 
 
 def publish_direction_context_fixture(
-    tmp_path: Path, fixture: str = "chapter-story-plan.md"
+    tmp_path: Path,
+    fixture: str = "chapter-story-plan.md",
+    *,
+    published_project=None,
 ):
     """Publish plan and continuity fixtures through the real verified routes."""
 
@@ -1388,7 +1401,7 @@ def publish_direction_context_fixture(
     )
 
     workspace, revision_id, plan_result, plan_run_id = publish_story_plan_fixture(
-        tmp_path, fixture
+        tmp_path, fixture, published_project=published_project
     )
     document = materialize_continuity_document(
         continuity_template(), plan_result.plan, plan_result.plan_id
@@ -1429,3 +1442,114 @@ def publish_direction_context_fixture(
         "document": decode_continuity_input(path.read_bytes()),
         "plan_run_id": plan_run_id,
     }
+
+
+STRUCTURAL_DIRECTION_RUN_ID = UUID("eeeeeeee-1111-4111-8111-eeeeeeeeeeee")
+STRUCTURAL_REDIRECT_RUN_ID = UUID("eeeeeeee-2222-4222-8222-eeeeeeeeeeee")
+
+
+def _structural_direction_provider(redirect: bool):
+    from nemu_graph.domain.execution import ExecutionControl
+    from nemu_graph.generation.models import (
+        StructuredLLMRequest,
+        StructuredLLMResult,
+        TokenUsage,
+    )
+    from nemu_graph.integrations.fixtures import FixtureLLMProvider
+
+    def factory(request: StructuredLLMRequest, execution: ExecutionControl) -> StructuredLLMResult:
+        del execution
+        text = request.messages[-1].content
+        start = text.index("<stage_input>") + len("<stage_input>")
+        end = text.index("</stage_input>")
+        payload = json.loads(text[start:end].strip())
+        page = payload["page"]
+        body = direction_reply_for_payload(
+            payload,
+            page_number=int(page["n"]),
+            page_count=int(page["c"]),
+            reveal_event_ids=page["r"],
+        )
+        if redirect:
+            first = next((panel for panel in body["b"] if panel["r"] == "story"), None)
+            if first is not None:
+                first["f"] = "close"
+        return StructuredLLMResult(
+            text=json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+            finish_reason="stop",
+            usage=TokenUsage(input_tokens=80, output_tokens=40, total_tokens=120),
+            latency_ms=2,
+        )
+
+    return FixtureLLMProvider(factory=factory)
+
+
+def publish_structural_direction_fixture(
+    tmp_path: Path,
+    fixture: str = "chapter-story-plan.md",
+    *,
+    published_project=None,
+    redirect_page: int | None = None,
+):
+    """Publish one completed structural direction, optionally page-redirected."""
+
+    from nemu_graph.transport.workflow_runtime import (
+        DirectionRedirectOptions,
+        DirectionStartOptions,
+        open_workflow_service,
+        read_direction,
+        redirect_panel_direction,
+        start_panel_direction,
+    )
+
+    ctx = publish_direction_context_fixture(tmp_path, fixture, published_project=published_project)
+    root = ctx["workspace"].root
+    env_file = root / ".structural-direction.env"
+    env_file.write_text(
+        "NEMU_GENERATION_INPUT_TOKEN_CEILING=32768\n"
+        "NEMU_GENERATION_OUTPUT_TOKEN_CEILING=4096\n"
+        "NEMU_GENERATION_REQUEST_LIMIT_PER_MINUTE=60\n"
+        "NEMU_GENERATION_TOKEN_LIMIT_PER_MINUTE=1000000\n",
+        encoding="utf-8",
+    )
+    provider = _structural_direction_provider(False)
+    service = open_workflow_service(
+        root,
+        env_file=env_file,
+        provider_factory=lambda: provider,
+        provider_backend="fixture",
+    )
+    options = DirectionStartOptions(
+        run_id=STRUCTURAL_DIRECTION_RUN_ID,
+        continuity_run_id=DIRECTION_CONTINUITY_RUN_ID,
+        script_input="scripts/chapter.md",
+        continuity_input="scripts/chapter-continuity.json",
+    )
+    status = start_panel_direction(root, options, service)
+    if status.status != "completed":
+        raise AssertionError("structural direction fixture did not complete")
+    direction = read_direction(root, run_id=STRUCTURAL_DIRECTION_RUN_ID)
+    ctx["direction_id"] = direction.direction_id
+    ctx["direction"] = direction
+    if redirect_page is not None:
+        redirect_service = open_workflow_service(
+            root,
+            env_file=env_file,
+            provider_factory=lambda: _structural_direction_provider(True),
+            provider_backend="fixture",
+        )
+        child = redirect_panel_direction(
+            root,
+            DirectionRedirectOptions(
+                run_id=STRUCTURAL_REDIRECT_RUN_ID,
+                parent_direction_id=direction.direction_id,
+                page=redirect_page,
+                note="Push the reaction closer and hold the rain.",
+            ),
+            redirect_service,
+        )
+        if child.status != "completed":
+            raise AssertionError("structural redirect fixture did not complete")
+        redirected = read_direction(root, run_id=STRUCTURAL_REDIRECT_RUN_ID)
+        ctx["redirected_direction_id"] = redirected.direction_id
+    return ctx

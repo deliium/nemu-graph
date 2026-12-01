@@ -113,14 +113,10 @@ def _eyeline_text(panel: PanelDirectionV1) -> list[str]:
     return phrases
 
 
-def _selected_segment(
-    page: PageDirectionV1, panel: PanelDirectionV1
-) -> DirectionSegmentV1 | None:
+def _selected_segment(page: PageDirectionV1, panel: PanelDirectionV1) -> DirectionSegmentV1 | None:
     if panel.segment is None:
         return None
-    return next(
-        (segment for segment in page.segments if segment.alias == panel.segment), None
-    )
+    return next((segment for segment in page.segments if segment.alias == panel.segment), None)
 
 
 def _fallback_capture(
@@ -131,9 +127,7 @@ def _fallback_capture(
     if not panel.beat_ids:
         return None
     first = panel.beat_ids[0]
-    return next(
-        (snapshot for snapshot in page.continuity if snapshot.beat_id == first), None
-    )
+    return next((snapshot for snapshot in page.continuity if snapshot.beat_id == first), None)
 
 
 def _relevant_subjects(page: PageDirectionV1, panel: PanelDirectionV1) -> set[UUID]:
@@ -167,11 +161,7 @@ def _relevant_subjects(page: PageDirectionV1, panel: PanelDirectionV1) -> set[UU
 
 
 def _lettering(page: PageDirectionV1) -> tuple[str, ...]:
-    return tuple(
-        allocation.text
-        for panel in page.panels
-        for allocation in panel.text_allocations
-    )
+    return tuple(allocation.text for panel in page.panels for allocation in panel.text_allocations)
 
 
 def _design_lines(
@@ -250,9 +240,7 @@ def _drop_ambiguous(records: list[Any]) -> list[Any]:
     return [record for record in records if groups[(record.kind, record.subject_id)] == 1]
 
 
-def assemble_comfyui_panel_prompt(
-    page: PageDirectionV1, panel_id: UUID
-) -> ComfyUIPanelPromptV1:
+def assemble_comfyui_panel_prompt(page: PageDirectionV1, panel_id: UUID) -> ComfyUIPanelPromptV1:
     """Translate one validated panel into a stable ComfyUI prompt payload."""
 
     panel = next((item for item in page.panels if item.id == panel_id), None)

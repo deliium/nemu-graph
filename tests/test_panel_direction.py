@@ -48,7 +48,11 @@ def _beats() -> tuple[DirectionBeatV1, ...]:
             alias=1, beat_id="beat-a", scene_id="scene-a", event_ids=(1, 2), excerpt="Aoi waits."
         ),
         DirectionBeatV1(
-            alias=2, beat_id="beat-b", scene_id="scene-a", event_ids=(3,), excerpt="The bus arrives."
+            alias=2,
+            beat_id="beat-b",
+            scene_id="scene-a",
+            event_ids=(3,),
+            excerpt="The bus arrives.",
         ),
     )
 
@@ -196,9 +200,7 @@ def test_reveal_is_first_panel_and_rtl_order_is_tuple_order() -> None:
     )
     assert page.panels[0].reveal == "reveal"
     assert page.page_turn is True
-    assert [panel.id for panel in page.panels] == [
-        panel_slot_id(CHAPTER_ID, STORY_PLAN_ID, 1, 1)
-    ]
+    assert [panel.id for panel in page.panels] == [panel_slot_id(CHAPTER_ID, STORY_PLAN_ID, 1, 1)]
 
 
 @pytest.mark.parametrize(
@@ -319,9 +321,7 @@ def test_manifest_accepts_mixed_v1_and_v2_page_references() -> None:
             PageRefV1(
                 page_number=2,
                 page_sha256=page_direction_digest(encode_page_direction(v2)),
-                seed_sha256=direction_seed_digest(
-                    encode_direction_seed(_seed(page_number=2))
-                ),
+                seed_sha256=direction_seed_digest(encode_direction_seed(_seed(page_number=2))),
             ),
         ),
     )

@@ -68,9 +68,7 @@ def _provider(calls: list[int], fail_page: int | None = None) -> FixtureLLMProvi
         )
         redirect = payload.get("redirect")
         if isinstance(redirect, dict) and redirect.get("n"):
-            first = next(
-                (panel for panel in body["b"] if panel["r"] == "story"), None
-            )
+            first = next((panel for panel in body["b"] if panel["r"] == "story"), None)
             if first is not None:
                 first["f"] = "close"
         return StructuredLLMResult(
@@ -339,9 +337,10 @@ def test_redirect_recomputes_one_page_and_preserves_siblings(tmp_path: Path) -> 
             assert [panel.id for panel in selected.page.panels] == [
                 panel.id for panel in parent_page.page.panels
             ]
-    assert read_direction(
-        ctx["workspace"].root, direction_id=parent.direction_id
-    ).direction_id == parent.direction_id
+    assert (
+        read_direction(ctx["workspace"].root, direction_id=parent.direction_id).direction_id
+        == parent.direction_id
+    )
 
 
 def test_redirect_unknown_page_and_changed_note_fail_closed(tmp_path: Path) -> None:
@@ -432,9 +431,7 @@ def test_readback_needs_no_authoring_inputs_or_provider(tmp_path: Path) -> None:
     assert result.direction_id
 
 
-def test_direction_registration_rolls_back_the_run_row(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_direction_registration_rolls_back_the_run_row(tmp_path: Path, monkeypatch) -> None:
     import nemu_graph.repositories.workflow_sqlite as sqlite_store
 
     ctx = support.publish_direction_context_fixture(tmp_path)

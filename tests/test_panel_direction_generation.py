@@ -180,9 +180,7 @@ def _wire_body(
     payload = _synthetic_payload(page=page)
     used = sorted({int(beat) for panel in panels for beat in panel["b"]})
     payload["beats"] = [beat for beat in payload["beats"] if beat["a"] in used]
-    payload["segments"] = [
-        segment for segment in payload["segments"] if segment["b"] in used
-    ]
+    payload["segments"] = [segment for segment in payload["segments"] if segment["b"] in used]
     payload["page"]["r"] = []  # type: ignore[index]
     body = {"b": panels}
     stage_input = StageInput(
@@ -194,9 +192,7 @@ def _wire_body(
     return body, stage_input
 
 
-def _synthetic_normalize(
-    panels: list[dict[str, object]], *, page: int = 1
-):
+def _synthetic_normalize(panels: list[dict[str, object]], *, page: int = 1):
     body, stage_input = _wire_body(panels, page=page)
     draft = DirectionPageDraftV1.model_validate(body)
     return PANEL_DIRECTION_SPEC.normalize(draft, stage_input)
@@ -411,9 +407,10 @@ def test_budget_reduction_preserves_required_records_and_fails_closed(
     assert reduced.payload["segments"] == full.payload["segments"]
     assert reduced.payload["page"] == full.payload["page"]
     assert reduced.payload["design"]["approved"] == full.payload["design"]["approved"]
-    assert reduced.digest == build_direction_stage_input(
-        seed, _policy(full.estimated_input_tokens - 20 + 256)
-    ).digest
+    assert (
+        reduced.digest
+        == build_direction_stage_input(seed, _policy(full.estimated_input_tokens - 20 + 256)).digest
+    )
 
     with pytest.raises(GenerationInputError):
         build_direction_stage_input(seed, _policy(300))

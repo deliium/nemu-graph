@@ -48,6 +48,10 @@ from nemu_graph.domain.story_plan import (
     blocking_finding,
     remediation_for,
 )
+from nemu_graph.domain.structural_nemu import (
+    StructuralChapterInputV1,
+    StructuralPreset,
+)
 from nemu_graph.domain.values import Sha256, VersionRef
 from nemu_graph.errors import (
     ConceptAncestryUnverifiedError,
@@ -80,6 +84,7 @@ from nemu_graph.integrations.fixtures import (
     FixtureVisualRenderBackend,
 )
 from nemu_graph.integrations.providers import build_llm_provider
+from nemu_graph.layout.structural_input import project_structural_inputs
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.script_inputs import (
     load_concept_input,
@@ -1105,9 +1110,7 @@ class _ContinuityProducer:
 
 
 def _direction_input_digest(inputs: DirectionRunInputsV1) -> str:
-    return hashlib.sha256(
-        canonical_json_bytes(inputs.model_dump(mode="json"))
-    ).hexdigest()
+    return hashlib.sha256(canonical_json_bytes(inputs.model_dump(mode="json"))).hexdigest()
 
 
 class _PanelDirectionProducer:
@@ -1158,9 +1161,7 @@ class _PanelDirectionProducer:
             if parent is not None and selectors.redirected_page_number != seed.page_number:
                 continue
             preflight_prior = (
-                None
-                if parent is None
-                else creative_decision(parent.page(seed.page_number), seed)
+                None if parent is None else creative_decision(parent.page(seed.page_number), seed)
             )
             build_direction_stage_input(
                 seed,
@@ -1170,17 +1171,12 @@ class _PanelDirectionProducer:
             )
         pages: list[object] = []
         for seed in seeds:
-            if (
-                parent is not None
-                and selectors.redirected_page_number != seed.page_number
-            ):
+            if parent is not None and selectors.redirected_page_number != seed.page_number:
                 pages.append(parent.page(seed.page_number))
                 continue
             prior_page = None
             if parent is not None:
-                prior_page = creative_decision(
-                    parent.page(seed.page_number), seed
-                )
+                prior_page = creative_decision(parent.page(seed.page_number), seed)
             stage_input = build_direction_stage_input(
                 seed,
                 self._gateway.policy,
@@ -1198,9 +1194,7 @@ class _PanelDirectionProducer:
                 effect_key=stage_input.digest,
                 input_digests=(seed_sha, stage_input.digest),
             )
-            effect_key = compute_direction_unit_effect_key(
-                request, self._binding, unit
-            )
+            effect_key = compute_direction_unit_effect_key(request, self._binding, unit)
             generation = GenerationContext(
                 request=request,
                 stage="direction",
@@ -1401,9 +1395,7 @@ def read_direction(
     repository = WorkflowRuntimeRepository(project_root)
     with repository.open_direction_read() as store:
         published = (
-            store.get_for_run(run_id)
-            if run_id is not None
-            else store.get_by_id(direction_id or "")
+            store.get_for_run(run_id) if run_id is not None else store.get_by_id(direction_id or "")
         )
         if published is None:
             raise DirectionNotReadyError()
@@ -1437,6 +1429,77 @@ def read_panel_direction(
         direction_id=direction_id,
         page=page,
     )
+
+
+def _valid_sha(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def load_structural_inputs(
+    project_root: Path,
+    *,
+    direction_id: str,
+    preset: StructuralPreset,
+) -> StructuralChapterInputV1:
+    """Read and project one completed direction without a provider or gate."""
+
+    if not _valid_sha(direction_id):
+        raise InvalidDataError("direction identifier is invalid")
+    if preset not in ("manga", "compact"):
+        raise InvalidDataError("structural preset is invalid")
+    workspace = Workspace(project_root)
+    repository = WorkflowRuntimeRepository(workspace.root)
+    with repository.open_direction_read() as store:
+        published = store.get_by_id(direction_id)
+        manifest = published.manifest
+        seeds = tuple(
+            store.get_seed(
+                published.run_id,
+                ref.page_number,
+                expected_sha256=ref.seed_sha256,
+            )
+            for ref in manifest.pages
+        )
+    try:
+        with repository.open_story_plan_read() as plans:
+            plan = plans.get_by_id(manifest.story_plan_id)
+    except NotFoundError:
+        raise StorageError("structural input provenance is inconsistent") from None
+    try:
+        revision = _load_revision(workspace.root, manifest.base_revision_id)
+    except NotFoundError:
+        raise StorageError("structural input provenance is inconsistent") from None
+    if (
+        revision.project.id != manifest.project_id
+        or revision.manifest.revision_id != manifest.base_revision_id
+        or not any(chapter.id == manifest.chapter_id for chapter in revision.project.chapters)
+    ):
+        raise StorageError("structural input provenance is inconsistent")
+    try:
+        chapter = project_structural_inputs(
+            manifest=manifest,
+            pages=published.pages,
+            seeds=seeds,
+            plan=plan,
+            preset=preset,
+        )
+    except ValueError:
+        raise StorageError("structural input provenance is inconsistent") from None
+    _LOGGER.debug(
+        "structural input verified",
+        extra={
+            "event": "structural_input_verified",
+            "command": "structural-nemu",
+            "project_id": str(manifest.project_id),
+            "revision_id": str(manifest.base_revision_id),
+            "artifact_id": published.direction_id,
+        },
+    )
+    return chapter
 
 
 def build_continuity_run_inputs(
@@ -1684,9 +1747,7 @@ def redirect_panel_direction(
         if options.page > len(manifest.pages):
             raise NotFoundError("direction page not found")
         parent_run = parent.run_id
-        seeds = tuple(
-            store.get_seed(parent_run, page.page_number) for page in manifest.pages
-        )
+        seeds = tuple(store.get_seed(parent_run, page.page_number) for page in manifest.pages)
     selected = seeds[options.page - 1]
     selected_digest = direction_seed_digest(encode_direction_seed(selected))
     redirect_digest = _redirect_input_digest(
@@ -2220,10 +2281,7 @@ def open_workflow_service(
             raise StorageError("structured generation policy is corrupt") from None
         if policy.fingerprint() != binding.policy_fingerprint:
             raise StorageError("structured generation policy does not match its binding")
-        if (
-            request.generation_mode == "panel-direction"
-            and backend != policy.backend
-        ):
+        if request.generation_mode == "panel-direction" and backend != policy.backend:
             raise WorkflowConflictError("direction generation settings changed")
         gateway = StructuredGenerationGateway(
             session.generation_store,
@@ -2382,6 +2440,7 @@ __all__ = [
     "WorkflowUsage",
     "VisualSelector",
     "build_continuity_run_inputs",
+    "load_structural_inputs",
     "open_workflow_service",
     "policy_from_settings",
     "read_continuity",

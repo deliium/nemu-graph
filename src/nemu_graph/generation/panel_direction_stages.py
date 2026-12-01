@@ -49,13 +49,25 @@ def _codes(short: dict[str, str], names: tuple[str, ...]) -> dict[str, str]:
 
 _ROLE = _codes({"s": "story", "i": "silent", "r": "reaction"}, ("story", "silent", "reaction"))
 _SHOT = _codes(
-    {"e": "establishing", "w": "wide", "m": "medium", "c": "close",
-     "x": "extreme_close", "d": "detail"},
+    {
+        "e": "establishing",
+        "w": "wide",
+        "m": "medium",
+        "c": "close",
+        "x": "extreme_close",
+        "d": "detail",
+    },
     ("establishing", "wide", "medium", "close", "extreme_close", "detail"),
 )
 _ANGLE = _codes(
-    {"e": "eye_level", "h": "high", "l": "low", "o": "overhead",
-     "s": "over_shoulder", "b": "oblique"},
+    {
+        "e": "eye_level",
+        "h": "high",
+        "l": "low",
+        "o": "overhead",
+        "s": "over_shoulder",
+        "b": "oblique",
+    },
     ("eye_level", "high", "low", "overhead", "over_shoulder", "oblique"),
 )
 _LANE = _codes(
@@ -214,9 +226,7 @@ def _page_table(stage_input: StageInput) -> dict[str, object]:
     return dict(page)
 
 
-def _normalize_direction_page(
-    draft: object, stage_input: StageInput
-) -> DirectionPageDecisionV1:
+def _normalize_direction_page(draft: object, stage_input: StageInput) -> DirectionPageDecisionV1:
     parsed = draft if isinstance(draft, DirectionPageDraftV1) else None
     if parsed is None:
         raise StageValidationError("contract_violation")
@@ -257,9 +267,7 @@ def _normalize_direction_page(
                 axis=cast(AxisMode, _domain_value(panel.i, _AXIS)),
                 turn_out=cast(TurnOut, _domain_value(panel.o, _TURN)),
                 reveal=cast(RevealMode, _domain_value(panel.v, _REVEAL)),
-                texts=tuple(
-                    DirectionTextV1(text_alias=row[0], region=row[1]) for row in panel.l
-                ),
+                texts=tuple(DirectionTextV1(text_alias=row[0], region=row[1]) for row in panel.l),
                 regions=tuple(
                     DirectionRegionV1(
                         kind=cast(RegionKind, _domain_value(row[0], _REGION)),
@@ -275,9 +283,7 @@ def _normalize_direction_page(
     return normalized
 
 
-def validate_direction_decision(
-    decision: DirectionPageDecisionV1, stage_input: StageInput
-) -> None:
+def validate_direction_decision(decision: DirectionPageDecisionV1, stage_input: StageInput) -> None:
     """Enforce coverage, text, subject, eyeline, axis, and reveal invariants."""
 
     beats = _beat_table(stage_input)
@@ -298,9 +304,7 @@ def validate_direction_decision(
         raise StageValidationError("beat_coverage")
 
     _validate_beat_coverage(panels, primary, beat_by_alias)
-    beat_scenes, segment_scenes = _validate_segments(
-        panels, beat_by_alias, segment_by_alias
-    )
+    beat_scenes, segment_scenes = _validate_segments(panels, beat_by_alias, segment_by_alias)
     _validate_text_allocations(primary, text_by_alias, beat_by_alias)
     _validate_subjects(panels, subject_by_alias, segment_by_alias)
     _validate_eyelines(panels)
@@ -382,9 +386,7 @@ def _validate_beat_coverage(
         previous = next(
             (item for item in reversed(panels[:index]) if id(item) in primary_ids), None
         )
-        following = next(
-            (item for item in panels[index + 1 :] if id(item) in primary_ids), None
-        )
+        following = next((item for item in panels[index + 1 :] if id(item) in primary_ids), None)
         allowed = {
             candidate
             for candidate in (
@@ -445,9 +447,7 @@ def _validate_text_allocations(
     flattened: list[int] = []
     for panel in primary:
         panel_events = {
-            event_id
-            for alias in panel.beat_aliases
-            for event_id in _event_ids(beats[alias])
+            event_id for alias in panel.beat_aliases for event_id in _event_ids(beats[alias])
         }
         regions = list(panel.regions)
         if len(regions) > 32:
@@ -477,16 +477,15 @@ def _validate_text_allocations(
             flattened.append(text.text_alias)
             used_regions.add(text.region)
         text_region_ordinals = {
-            index + 1
-            for index, region in enumerate(regions)
-            if region.kind != "visual_focus"
+            index + 1 for index, region in enumerate(regions) if region.kind != "visual_focus"
         }
         if used_regions != text_region_ordinals:
             raise StageValidationError("missing_text_region")
     if flattened != sorted(texts):
         raise StageValidationError("text_coverage")
     if [source.get("e") for source in texts.values()] != sorted(
-        source.get("e") for source in texts.values()  # type: ignore[type-var]
+        source.get("e")
+        for source in texts.values()  # type: ignore[type-var]
     ):
         raise StageValidationError("text_coverage")
 
@@ -589,11 +588,7 @@ def _lane_look(looker: BlockingLane, target: BlockingLane) -> EyelineLook:
 
 def _visible_pairs(panel: DirectionPanelDecisionV1) -> dict[tuple[int, int], int]:
     order = {"left": 0, "center": 1, "right": 2}
-    lanes = {
-        item.subject_alias: order[item.lane]
-        for item in panel.blocking
-        if item.lane in order
-    }
+    lanes = {item.subject_alias: order[item.lane] for item in panel.blocking if item.lane in order}
     keys = sorted(lanes)
     pairs: dict[tuple[int, int], int] = {}
     for index, left in enumerate(keys):
@@ -616,9 +611,7 @@ def _validate_axes(
     for panel in panels:
         scenes = beat_scenes.get(panel.beat_aliases[0], set())
         selected_scene = segment_scenes.get(panel.segment)
-        cross_scene_singleton = (
-            len(panel.beat_aliases) == 1 and len(scenes) > 1
-        )
+        cross_scene_singleton = len(panel.beat_aliases) == 1 and len(scenes) > 1
         scene_cut = (
             previous is None
             or selected_scene != previous_scene
@@ -675,9 +668,7 @@ def _validate_turn_out(
             raise StageValidationError("transition_contract")
 
 
-def _validate_reveal(
-    panels: tuple[DirectionPanelDecisionV1, ...], page: dict[str, object]
-) -> None:
+def _validate_reveal(panels: tuple[DirectionPanelDecisionV1, ...], page: dict[str, object]) -> None:
     reveal = page.get("r")
     if reveal is None:
         raise StageValidationError("schema_mismatch")
@@ -691,9 +682,7 @@ def _validate_reveal(
         raise StageValidationError("transition_contract")
 
 
-def _validate_normalized_direction_page(
-    output: object, stage_input: StageInput
-) -> None:
+def _validate_normalized_direction_page(output: object, stage_input: StageInput) -> None:
     if not isinstance(output, DirectionPageDecisionV1):
         raise StageValidationError("contract_violation")
     try:
@@ -705,7 +694,7 @@ def _validate_normalized_direction_page(
 
 
 _SYSTEM_PROMPT = (
-    "You are a manga panel director. Return one JSON object {\"b\":[panel]} using "
+    'You are a manga panel director. Return one JSON object {"b":[panel]} using '
     "the schema's short keys and codes. Combine adjacent compatible beats to "
     "compress pacing and vary framing deliberately. Cover every beat exactly once "
     "in RTL order with contiguous ranges. Each panel names one depicted segment (s) "
@@ -745,7 +734,12 @@ _PANEL_PROPERTIES = {
 
 _DIRECTION_SCHEMA = (
     json.dumps(
-        {"properties": {"schema_version": {"const": 1}, "b": {"type": "array", "items": {"properties": _PANEL_PROPERTIES}}}},
+        {
+            "properties": {
+                "schema_version": {"const": 1},
+                "b": {"type": "array", "items": {"properties": _PANEL_PROPERTIES}},
+            }
+        },
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

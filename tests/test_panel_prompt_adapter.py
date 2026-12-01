@@ -162,11 +162,7 @@ def test_contradictory_empty_story_panel_is_rejected(tmp_path: Path) -> None:
 
 def test_prompt_uses_only_the_selected_segment_evidence(tmp_path: Path) -> None:
     page = _page(tmp_path, combine=False)
-    lettering = {
-        allocation.text
-        for panel in page.panels
-        for allocation in panel.text_allocations
-    }
+    lettering = {allocation.text for panel in page.panels for allocation in panel.text_allocations}
     for panel in page.panels:
         assert panel.segment is not None
         segment = next(item for item in page.segments if item.alias == panel.segment)

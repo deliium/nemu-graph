@@ -579,9 +579,9 @@ class GenerationUnitRecord:
 
     def __post_init__(self) -> None:
         canonical_uuid(self.run_id)
-        if (
-            self.graph_stage not in STORY_PLAN_STAGES
-            and self.graph_stage not in ("concept_brief", "direction")
+        if self.graph_stage not in STORY_PLAN_STAGES and self.graph_stage not in (
+            "concept_brief",
+            "direction",
         ):
             raise InvalidDataError("story plan unit stage is unsupported")
         if self.kind not in ("segmentation", "scene", "concept_brief", "direction_page"):
@@ -596,9 +596,7 @@ class GenerationUnitRecord:
             type(self.slot) is not int or not 1 <= self.slot <= 3 or self.coordinates
         ):
             raise InvalidDataError("concept unit record is invalid")
-        if self.kind == "direction_page" and (
-            type(self.slot) is not int or self.coordinates
-        ):
+        if self.kind == "direction_page" and (type(self.slot) is not int or self.coordinates):
             raise InvalidDataError("direction unit record is invalid")
         for value in (
             self.effect_key,
@@ -798,7 +796,8 @@ class GenerationStageStart:
         if self.unit_slot < 0:
             raise InvalidDataError("generation stage unit slot is invalid")
         if self.stage in ("concept_brief", "direction") and (
-            type(self.unit_slot) is not int or (self.stage == "concept_brief" and not 1 <= self.unit_slot <= 3)
+            type(self.unit_slot) is not int
+            or (self.stage == "concept_brief" and not 1 <= self.unit_slot <= 3)
         ):
             raise InvalidDataError("concept stage unit slot is invalid")
 
@@ -1036,7 +1035,13 @@ class PanelDirectionStore(Protocol):
         self, run_id: UUID, registration: PanelDirectionRegistrationV1
     ) -> PanelDirectionRegistrationV1: ...
 
-    def get_seed(self, run_id: UUID, page_number: int) -> DirectionPageSeedV1: ...
+    def get_seed(
+        self,
+        run_id: UUID,
+        page_number: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> DirectionPageSeedV1: ...
 
     def get_redirect_note(self, run_id: UUID) -> str | None: ...
 

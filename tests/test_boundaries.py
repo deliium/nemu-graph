@@ -28,6 +28,8 @@ ALLOWED: dict[str, set[str]] = {
         "workflows",
         "repositories",
         "integrations",
+        "layout",
+        "composition",
     },
     "cli": {"settings", "transport"},
     "__main__": {"cli"},

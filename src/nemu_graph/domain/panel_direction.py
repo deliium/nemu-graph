@@ -55,9 +55,7 @@ BlockingDepth = Literal["foreground", "middle", "background"]
 EyelineLook = Literal["left", "center", "right", "offscreen", "averted"]
 PanelEmphasis = Literal["low", "normal", "high"]
 PanelPacing = Literal["quick", "steady", "hold"]
-IncomingTransition = Literal[
-    "start", "moment", "action", "subject", "scene", "aspect", "page_turn"
-]
+IncomingTransition = Literal["start", "moment", "action", "subject", "scene", "aspect", "page_turn"]
 AxisMode = Literal["establish", "maintain", "reset", "neutral"]
 TurnOut = Literal["none", "hold", "tease"]
 RevealMode = Literal["none", "reveal"]
@@ -68,6 +66,16 @@ DesignSlotKind = Literal["project_style", "character", "appearance", "location"]
 DesignTextOrigin = Literal["approved", "catalog", "declaration", "source"]
 SubjectKind = Literal["character", "location"]
 SubjectOrigin = Literal["continuity", "catalog", "literal"]
+
+
+def direction_text_kind(speaker: str) -> TextKind:
+    """Classify one published speaker alias into the platform text kind."""
+
+    if speaker == "SFX":
+        return "sfx"
+    if speaker == "Narrator":
+        return "caption"
+    return "dialogue"
 
 
 def _creative_text(value: str) -> str:
@@ -512,13 +520,9 @@ class DirectionPageSeedV1(FrozenDomainModel):
             raise ValueError("seed: beat_alias")
         if len({beat.beat_id for beat in self.beats}) != len(self.beats):
             raise ValueError("seed: duplicate_beat")
-        if [subject.alias for subject in self.subjects] != list(
-            range(1, len(self.subjects) + 1)
-        ):
+        if [subject.alias for subject in self.subjects] != list(range(1, len(self.subjects) + 1)):
             raise ValueError("seed: subject_alias")
-        if [entry.alias for entry in self.text_ledger] != list(
-            range(1, len(self.text_ledger) + 1)
-        ):
+        if [entry.alias for entry in self.text_ledger] != list(range(1, len(self.text_ledger) + 1)):
             raise ValueError("seed: text_alias")
         beat_ids = {beat.beat_id for beat in self.beats}
         for name in ("beat_ids", "absent_beat_ids"):
@@ -537,8 +541,12 @@ class DirectionPageSeedV1(FrozenDomainModel):
         if tuple(sorted(set(self.reveal_event_ids))) != self.reveal_event_ids:
             raise ValueError("seed: reveal_order")
         pin_keys = [
-            (pin.kind, "" if pin.subject_id is None else str(pin.subject_id), str(pin.entry.id),
-             pin.entry.version)
+            (
+                pin.kind,
+                "" if pin.subject_id is None else str(pin.subject_id),
+                str(pin.entry.id),
+                pin.entry.version,
+            )
             for pin in self.design_pins
         ]
         if pin_keys != sorted(set(pin_keys)):
@@ -617,9 +625,7 @@ class PageDirectionV1(FrozenDomainModel):
             _validate_page_segments(self.segments, self.panels)
         elif self.segments or any(panel.segment is not None for panel in self.panels):
             raise ValueError("page: v1_segment")
-        if self.continuity and {snapshot.beat_id for snapshot in self.continuity} != set(
-            by_beat
-        ):
+        if self.continuity and {snapshot.beat_id for snapshot in self.continuity} != set(by_beat):
             raise ValueError("page: snapshot_coverage")
         return self
 
@@ -646,12 +652,8 @@ def _validate_segments(
         raise ValueError("segments: missing")
     if [segment.alias for segment in segments] != list(range(1, len(segments) + 1)):
         raise ValueError("segments: alias")
-    expected = [
-        (capture.beat_id, capture.scene_id, capture.event_id) for capture in continuity
-    ]
-    found = [
-        (segment.beat_id, segment.scene_id, segment.capture_event_id) for segment in segments
-    ]
+    expected = [(capture.beat_id, capture.scene_id, capture.event_id) for capture in continuity]
+    found = [(segment.beat_id, segment.scene_id, segment.capture_event_id) for segment in segments]
     if found != expected:
         raise ValueError("segments: capture_order")
     beat_ids = {beat.beat_id for beat in beats}
@@ -680,10 +682,7 @@ def _validate_page_segments(
         for look in panel.eyelines:
             if look.subject_key not in keys:
                 raise ValueError("page: segment_subject")
-            if (
-                look.target_subject_key is not None
-                and look.target_subject_key not in keys
-            ):
+            if look.target_subject_key is not None and look.target_subject_key not in keys:
                 raise ValueError("page: segment_subject")
 
 
@@ -706,9 +705,7 @@ def _validate_supplemental_panels(
         previous_primary = next(
             (item for item in reversed(panels[:index]) if item.id in primary_ids), None
         )
-        next_primary = next(
-            (item for item in panels[index + 1 :] if item.id in primary_ids), None
-        )
+        next_primary = next((item for item in panels[index + 1 :] if item.id in primary_ids), None)
         allowed = {
             candidate
             for candidate in (
@@ -724,9 +721,7 @@ def _validate_supplemental_panels(
         raise ValueError("page: supplemental_order")
 
 
-def _beat_positions(
-    panel: PanelDirectionV1, by_beat: dict[str, DirectionBeatV1]
-) -> list[int]:
+def _beat_positions(panel: PanelDirectionV1, by_beat: dict[str, DirectionBeatV1]) -> list[int]:
     return [by_beat[beat_id].alias for beat_id in panel.beat_ids]
 
 
@@ -1064,6 +1059,7 @@ __all__ = [
     "design_pin_digest",
     "design_text_digest",
     "direction_seed_digest",
+    "direction_text_kind",
     "encode_direction_seed",
     "encode_page_direction",
     "encode_panel_direction_manifest",

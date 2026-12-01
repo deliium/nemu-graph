@@ -343,9 +343,7 @@ def test_repeated_start_replays_moved_bytes_and_rejects_changed_inputs(
         start_panel_direction(ctx["workspace"].root, options, service)
 
 
-def test_resume_after_source_removal_and_incompatible_settings(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_resume_after_source_removal_and_incompatible_settings(tmp_path: Path, monkeypatch) -> None:
     import nemu_graph.transport.workflow_runtime as transport
 
     ctx = support.publish_direction_context_fixture(tmp_path)

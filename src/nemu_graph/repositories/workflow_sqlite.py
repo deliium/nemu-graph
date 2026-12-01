@@ -677,9 +677,10 @@ def _insert_direction_registration(
             (str(run_id), seed.page_number),
         ).fetchone()
         if existing is not None:
-            if str(existing["seed_sha256"]) != selector.seed_sha256 or bytes(
-                existing["payload"]
-            ) != payload:
+            if (
+                str(existing["seed_sha256"]) != selector.seed_sha256
+                or bytes(existing["payload"]) != payload
+            ):
                 raise StorageError("direction seed conflicts with stored data")
             continue
         connection.execute(
@@ -718,10 +719,7 @@ def _verify_direction_registration(
         if row is None:
             raise StorageError("direction seed is missing")
         payload = encode_direction_seed(seed)
-        if (
-            str(row["seed_sha256"]) != selector.seed_sha256
-            or bytes(row["payload"]) != payload
-        ):
+        if str(row["seed_sha256"]) != selector.seed_sha256 or bytes(row["payload"]) != payload:
             raise WorkflowConflictError("direction seeds conflict with stored data")
     if registration.redirect_note is not None:
         row = connection.execute(
@@ -759,23 +757,39 @@ class _PanelDirectionStore:
             raise StorageError("direction seeds could not be registered") from None
         return registration
 
-    def get_seed(self, run_id: UUID, page_number: int) -> DirectionPageSeedV1:
+    def get_seed(
+        self,
+        run_id: UUID,
+        page_number: int,
+        *,
+        expected_sha256: str | None = None,
+    ) -> DirectionPageSeedV1:
         row = self._fetch(
             "SELECT seed_sha256, payload FROM workflow_direction_seed "
             "WHERE run_id = ? AND page_number = ?",
             (str(run_id), page_number),
         )
         if row is None:
-            raise NotFoundError("direction seed not found")
+            raise StorageError("direction seed is missing")
         payload = bytes(row["payload"])
-        if direction_seed_digest(payload) != str(row["seed_sha256"]):
+        digest = direction_seed_digest(payload)
+        if digest != str(row["seed_sha256"]):
             raise StorageError("direction seed digest does not match its payload")
+        if expected_sha256 is not None:
+            if len(expected_sha256) != 64 or any(
+                character not in "0123456789abcdef" for character in expected_sha256
+            ):
+                raise StorageError("direction seed pin is invalid")
+            if digest != expected_sha256:
+                raise StorageError("direction seed does not match its manifest pin")
         try:
             seed = decode_direction_seed(payload)
         except ValueError:
             raise StorageError("direction seed is corrupt") from None
         if seed.page_number != page_number:
             raise StorageError("direction seed page does not match its record")
+        if expected_sha256 is not None and encode_direction_seed(seed) != payload:
+            raise StorageError("direction seed is not canonical")
         return seed
 
     def get_redirect_note(self, run_id: UUID) -> str | None:
@@ -817,9 +831,10 @@ class _PanelDirectionStore:
                     (direction_id,),
                 )
                 if existing is not None:
-                    if int(existing["schema_version"]) != manifest.schema_version or bytes(
-                        existing["payload"]
-                    ) != manifest_payload:
+                    if (
+                        int(existing["schema_version"]) != manifest.schema_version
+                        or bytes(existing["payload"]) != manifest_payload
+                    ):
                         raise StorageError("direction manifest conflicts with stored data")
                 else:
                     self._connection.execute(
@@ -898,8 +913,7 @@ class _PanelDirectionStore:
         """Internal recovery lookup: publication bytes even before a receipt."""
 
         link = self._fetch(
-            "SELECT effect_key, direction_id FROM workflow_direction_publication "
-            "WHERE run_id = ?",
+            "SELECT effect_key, direction_id FROM workflow_direction_publication WHERE run_id = ?",
             (str(run_id),),
         )
         if link is None:
@@ -912,8 +926,7 @@ class _PanelDirectionStore:
 
     def get_for_run(self, run_id: UUID) -> PublishedDirection | None:
         link = self._fetch(
-            "SELECT effect_key, direction_id FROM workflow_direction_publication "
-            "WHERE run_id = ?",
+            "SELECT effect_key, direction_id FROM workflow_direction_publication WHERE run_id = ?",
             (str(run_id),),
         )
         if link is None:
@@ -996,9 +1009,7 @@ class _PanelDirectionStore:
         )
 
     def get_run_request(self, run_id: UUID) -> StartWorkflow:
-        row = self._fetch(
-            "SELECT request_json FROM workflow_run WHERE run_id = ?", (str(run_id),)
-        )
+        row = self._fetch("SELECT request_json FROM workflow_run WHERE run_id = ?", (str(run_id),))
         if row is None:
             raise NotFoundError("workflow run not found")
         return _decode_request(bytes(row["request_json"]))
@@ -1039,9 +1050,10 @@ class _PanelDirectionStore:
             if page_row is None:
                 raise StorageError("direction page is missing")
             page_payload = bytes(page_row["payload"])
-            if page_direction_digest(page_payload) != ref.page_sha256 or str(
-                page_row["page_sha256"]
-            ) != ref.page_sha256:
+            if (
+                page_direction_digest(page_payload) != ref.page_sha256
+                or str(page_row["page_sha256"]) != ref.page_sha256
+            ):
                 raise StorageError("direction page digest does not match the manifest")
             try:
                 page = decode_page_direction(page_payload)
@@ -1119,9 +1131,7 @@ class _PanelDirectionStore:
             if ref.page_number != selector.page_number or ref.seed_sha256 != selector.seed_sha256:
                 raise StorageError("direction manifest seed does not match the run")
 
-    def _fetch(
-        self, statement: str, parameters: tuple[object, ...]
-    ) -> sqlite3.Row | None:
+    def _fetch(self, statement: str, parameters: tuple[object, ...]) -> sqlite3.Row | None:
         try:
             return cast(
                 sqlite3.Row | None,
@@ -1130,9 +1140,7 @@ class _PanelDirectionStore:
         except sqlite3.Error:
             raise StorageError("direction storage could not be read") from None
 
-    def _fetch_all(
-        self, statement: str, parameters: tuple[object, ...]
-    ) -> list[sqlite3.Row]:
+    def _fetch_all(self, statement: str, parameters: tuple[object, ...]) -> list[sqlite3.Row]:
         try:
             return cast(
                 list[sqlite3.Row],
@@ -1215,8 +1223,7 @@ class _RunStore:
                 binding is None
                 or request.direction is None
                 or binding.schema_version != DIRECTION_EFFECT_BINDING_VERSION
-                or _validate_effects_schema(self._connection)
-                < GENERATION_DIRECTION_STORAGE_VERSION
+                or _validate_effects_schema(self._connection) < GENERATION_DIRECTION_STORAGE_VERSION
             ):
                 raise StorageError("direction run requires a matching binding and storage")
             if direction is None:
@@ -1247,9 +1254,7 @@ class _RunStore:
                                 "concept registration conflicts with stored data"
                             )
                     if is_direction and direction is not None:
-                        _verify_direction_registration(
-                            self._connection, request, direction
-                        )
+                        _verify_direction_registration(self._connection, request, direction)
                     self._connection.rollback()
                     return
                 if is_concept and concept_payload is None:
@@ -1282,9 +1287,7 @@ class _RunStore:
                         (str(request.run_id), concept_digest(concept_payload), concept_payload),
                     )
                 if is_direction and direction is not None:
-                    _insert_direction_registration(
-                        self._connection, request.run_id, direction
-                    )
+                    _insert_direction_registration(self._connection, request.run_id, direction)
                 self._connection.commit()
             except BaseException:
                 try:

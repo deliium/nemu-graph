@@ -190,7 +190,9 @@ def build_chapter_graph(deps: StageDeps, checkpointer: object) -> object:
     routes: dict[str, Route] = {
         "load": _simple_route(
             "load",
-            "continuity" if visual_continuity else ("direction" if panel_direction else "script_parse"),
+            "continuity"
+            if visual_continuity
+            else ("direction" if panel_direction else "script_parse"),
         ),
         "script_parse": _simple_route("script_parse", "narrative_plan"),
         "narrative_plan": (

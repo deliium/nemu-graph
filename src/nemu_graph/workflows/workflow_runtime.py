@@ -455,9 +455,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
     ) -> DirectionResult:
         if self._runtime.read_direction is None:
             raise StorageError("direction reads are not configured")
-        return self._runtime.read_direction(
-            run_id=run_id, direction_id=direction_id, page=page
-        )
+        return self._runtime.read_direction(run_id=run_id, direction_id=direction_id, page=page)
 
     def _resume_with_graph(
         self,

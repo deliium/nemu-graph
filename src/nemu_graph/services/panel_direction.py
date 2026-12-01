@@ -44,10 +44,10 @@ from nemu_graph.domain.panel_direction import (
     PanelDirectionV1,
     RegionV1,
     TextAllocationV1,
-    TextKind,
     design_pin_digest,
     design_text_digest,
     direction_seed_digest,
+    direction_text_kind,
     encode_direction_seed,
     encode_page_direction,
     panel_slot_id,
@@ -142,7 +142,9 @@ def _verify_continuity(
     document: ContinuityInputV1,
     input_bytes: bytes,
     base_revision: ProjectRevision,
-) -> tuple[ContinuityArtifactV1, tuple[DirectionBeatSnapshotV1, ...], Mapping[int, tuple[str, ...]]]:
+) -> tuple[
+    ContinuityArtifactV1, tuple[DirectionBeatSnapshotV1, ...], Mapping[int, tuple[str, ...]]
+]:
     if continuity_artifact_digest(continuity) != continuity_id:
         raise InvalidDataError("continuity digest does not match")
     if (
@@ -186,8 +188,7 @@ def _same_artifact_core(published: ContinuityArtifactV1, rebuilt: ContinuityArti
     left = published.model_copy(
         update={
             "snapshots": tuple(
-                snapshot.model_copy(update={"asset_pins": ()})
-                for snapshot in published.snapshots
+                snapshot.model_copy(update={"asset_pins": ()}) for snapshot in published.snapshots
             )
         }
     )
@@ -209,14 +210,6 @@ def _event_text(raw: bytes, plan: StoryPlan, event_id: int) -> str:
     if not text:
         raise InvalidDataError("page event has no excerpt")
     return text
-
-
-def _text_kind(speaker: str) -> TextKind:
-    if speaker == "SFX":
-        return "sfx"
-    if speaker == "Narrator":
-        return "caption"
-    return "dialogue"
 
 
 def _declaration_indexes(
@@ -276,7 +269,9 @@ def _subjects(
                     "subject_id": snapshot.location_id,
                     "name": snapshot.location_name,
                     "catalog_ref": (
-                        location.catalog_ref if location is not None else snapshot.location_catalog_ref
+                        location.catalog_ref
+                        if location is not None
+                        else snapshot.location_catalog_ref
                     ),
                     "traits": (),
                     "costume_id": None,
@@ -423,9 +418,7 @@ def _subjects(
 
 def _beats_for_events(plan: StoryPlan, event_ids: tuple[int, ...]) -> tuple[str, ...]:
     wanted = set(event_ids)
-    return tuple(
-        beat.beat_id for beat in plan.beats if wanted.intersection(beat.event_ids)
-    )
+    return tuple(beat.beat_id for beat in plan.beats if wanted.intersection(beat.event_ids))
 
 
 def _parse_ref(value: str) -> VersionRef | None:
@@ -442,9 +435,7 @@ def _parse_ref(value: str) -> VersionRef | None:
     return VersionRef(id=parsed, version=number)
 
 
-def _exact_record[RecordT](
-    records: tuple[RecordT, ...], reference: VersionRef
-) -> RecordT | None:
+def _exact_record[RecordT](records: tuple[RecordT, ...], reference: VersionRef) -> RecordT | None:
     for record in records:
         if getattr(record, "id", None) == reference.id and getattr(record, "version", None) == (
             reference.version
@@ -715,12 +706,9 @@ def _design_evidence(
 
     characters, appearances, locations, _ = _declaration_indexes(document)
     beat_by_id = {beat.beat_id: beat for beat in beats}
-    segment_keys = tuple(
-        _segment_subject_keys(snapshot, subjects) for snapshot in snapshots
-    )
+    segment_keys = tuple(_segment_subject_keys(snapshot, subjects) for snapshot in snapshots)
     segment_events = tuple(
-        _segment_events(plan, beat_by_id[snapshot.beat_id], snapshot)
-        for snapshot in snapshots
+        _segment_events(plan, beat_by_id[snapshot.beat_id], snapshot) for snapshot in snapshots
     )
     pins: dict[tuple[str, str, str, int], DirectionDesignPinV1] = {}
     texts: dict[tuple[str, str, str, str], DirectionDesignTextV1] = {}
@@ -747,8 +735,15 @@ def _design_evidence(
 
     def add_text(index: int, text: DirectionDesignTextV1) -> None:
         digest = design_text_digest(text)
-        texts.setdefault((text.kind, "" if text.subject_id is None else str(text.subject_id),
-                          text.origin, text.text), text)
+        texts.setdefault(
+            (
+                text.kind,
+                "" if text.subject_id is None else str(text.subject_id),
+                text.origin,
+                text.text,
+            ),
+            text,
+        )
         if digest not in segment_texts[index]:
             segment_texts[index].append(digest)
         segment_text_subjects[index].add(
@@ -934,9 +929,7 @@ def _build_seed(
     beat_by_id = {beat.beat_id: beat for beat in plan.beats}
     page_beat_ids = tuple(page.beat_ids)
     page_events = {
-        event_id
-        for beat_id in page_beat_ids
-        for event_id in beat_by_id[beat_id].event_ids
+        event_id for beat_id in page_beat_ids for event_id in beat_by_id[beat_id].event_ids
     }
     beats = tuple(
         DirectionBeatV1(
@@ -961,7 +954,7 @@ def _build_seed(
         DirectionTextSourceV1(
             alias=index,
             event_id=line.event_id,
-            kind=_text_kind(line.speaker),
+            kind=direction_text_kind(line.speaker),
             speaker=line.speaker,
             payload=line.payload,
             sha256=line.sha256,
@@ -992,9 +985,7 @@ def _build_seed(
         plan,
         beats,
     )
-    segments = _build_segments(
-        continuity, subjects, segment_pin_digests, segment_text_digests
-    )
+    segments = _build_segments(continuity, subjects, segment_pin_digests, segment_text_digests)
     seed = DirectionPageSeedV1(
         schema_version=PANEL_DIRECTION_SEED_SCHEMA_VERSION,
         project_id=plan.project_id,
@@ -1176,11 +1167,7 @@ def direction_payload(
                 "a": segment.alias,
                 "b": beat_alias[segment.beat_id],
                 "c": scene_alias[segment.scene_id],
-                "u": [
-                    subject_alias[key]
-                    for key in segment.subject_keys
-                    if key in subject_alias
-                ],
+                "u": [subject_alias[key] for key in segment.subject_keys if key in subject_alias],
             }
             for segment in segments
         ],
@@ -1188,11 +1175,7 @@ def direction_payload(
             "approved": [
                 {
                     "k": pin.kind,
-                    "i": (
-                        None
-                        if pin.subject_id is None
-                        else subject_by_id.get(pin.subject_id)
-                    ),
+                    "i": (None if pin.subject_id is None else subject_by_id.get(pin.subject_id)),
                     "q": [[record.field, record.text] for record in pin.records],
                     **({"v": list(pin.avoid)} if pin.avoid else {}),
                     **({"s": pin_segments[pin.sha256]} if pin.sha256 in pin_segments else {}),
@@ -1202,14 +1185,13 @@ def direction_payload(
             "text": [
                 {
                     "k": text.kind,
-                    "i": (
-                        None
-                        if text.subject_id is None
-                        else subject_by_id.get(text.subject_id)
-                    ),
+                    "i": (None if text.subject_id is None else subject_by_id.get(text.subject_id)),
                     "x": text.text,
-                    **({"s": text_segments[design_text_digest(text)]}
-                       if design_text_digest(text) in text_segments else {}),
+                    **(
+                        {"s": text_segments[design_text_digest(text)]}
+                        if design_text_digest(text) in text_segments
+                        else {}
+                    ),
                 }
                 for text in seed.design_text
             ],
@@ -1334,9 +1316,7 @@ def materialize_direction_page(
                     else _subject_key(subject_by_alias[item.target_alias])
                 ),
                 target_subject_label=(
-                    None
-                    if item.target_alias is None
-                    else subject_by_alias[item.target_alias].name
+                    None if item.target_alias is None else subject_by_alias[item.target_alias].name
                 ),
             )
             for item in panel.eyelines
@@ -1359,9 +1339,7 @@ def materialize_direction_page(
                     seed.page_number,
                     rtl_index,
                 ),
-                beat_ids=tuple(
-                    seed.beats[item - 1].beat_id for item in panel.beat_aliases
-                ),
+                beat_ids=tuple(seed.beats[item - 1].beat_id for item in panel.beat_aliases),
                 role=panel.role,
                 shot_scale=panel.shot_scale,
                 camera_angle=panel.camera_angle,
@@ -1418,11 +1396,7 @@ def creative_decision(
         segment = panel.segment
         if segment is None:
             segment = next(
-                (
-                    item.alias
-                    for item in segments
-                    if item.beat_id in set(panel.beat_ids)
-                ),
+                (item.alias for item in segments if item.beat_id in set(panel.beat_ids)),
                 None,
             )
         if segment is None:
