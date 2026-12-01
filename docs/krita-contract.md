@@ -145,6 +145,62 @@ stay in Krita.
 - Future work must add the server, plugin, authentication tests, and recorded
   compatibility matrix before this contract is claimed as implemented.
 
+## Future concept-board exchange (v1-13)
+
+`ConceptBoardExchangeV1` is a local exchange document, independent of the
+read-only HTTP API v1. Its `schema_version` is `1`. A client should reject
+unknown versions and validate every exact reference before importing an image.
+
+| Field | Contract |
+|---|---|
+| `project_id`, `chapter_id`, `run_id`, `round` | Exact scope of a single review, with rounds `0`–`2`. |
+| `review_id`, `interrupt_id` | Domain review UUID and the separate active LangGraph interrupt ID. Historical packages may omit an active interrupt and cannot drive a new decision. |
+| `expected_head`, `expected_entry` | Exact creative revision and prior entry version shown to the artist. `null` entry means the slot had no active approval. |
+| `candidates` | Ordered by candidate ID and version. Each row binds the alternative key and exact candidate/variant refs, artist label and description, and ordered sheet rows. |
+| `sheets` | Sheet kind, asset `{id, version}`, blob UUID, SHA-256, byte count, media type `image/png`, and an opaque stable tag UUID for candidate-plus-sheet identity. |
+| `constraints`, `advisory_notes` | Author constraints and model advice are separate fields. Advice has no authority to approve, rename or replace art. |
+
+The v1-07 preview is `nemu workflow concept-media RUN_ID --project-root PATH
+--round N --asset UUID --asset-version N`. Verify the whole PNG against the
+exchange digest before explicit import and display the revision and candidate
+versions. A future export may name only explicit workspace-relative snapshots.
+Bad version, size, hash or ownership means aborting the import; the exchange
+does not accept absolute paths or arbitrary write parameters.
+
+The working board stays in Krita under an artist-issued save revision UUID.
+Opaque layer and group tags use the same `generated` and `artist` owners as
+`editor-map.json`. A refresh may add generated layers or replace only those the
+artist explicitly marked replaceable. It must preserve artist groups, tags
+and descendants, and must never move, replace or overwrite a `.kra` document.
+An artist may claim a generated layer; a later generation offers a separate
+immutable reference. Manual edits enter v1-07 only via an explicit PNG export
+and snapshot import. Core does not open or write the `.kra` bytes.
+
+After confirmation, the editor exports `ConceptReviewCommandV1`; the CLI uses
+the separate interrupt ID to route it:
+
+```json
+{
+  "schema_version": 1,
+  "decision_id": "10000000-0000-4000-8000-000000000001",
+  "review_id": "10000000-0000-4000-8000-000000000002",
+  "expected_head": "10000000-0000-4000-8000-000000000003",
+  "expected_entry": null,
+  "candidate": {"id": "10000000-0000-4000-8000-000000000004", "version": 1},
+  "action": "approve",
+  "reviewer_id": "10000000-0000-4000-8000-000000000005",
+  "note": null
+}
+```
+
+Use `concept-decide --interrupt-id ID --decision-file PATH`. A revise action
+requires a note; approval and rejection have an optional note. An identical
+retry reuses the decision ID, review ID and interrupt ID. On a stale conflict,
+reload and require a fresh selection and confirmation; do not resubmit
+automatically. The CLI accepts the supplied reviewer UUID for local attribution.
+A future transport must establish the actor independently. Editing a board or
+its embedded data cannot confer approval.
+
 ## See Also
 
 - [Architecture](architecture.md) — process and storage boundaries.

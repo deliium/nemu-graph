@@ -119,7 +119,9 @@ def parse_chapter_markdown(raw: bytes, options: StoryPlanOptions) -> ParsedChapt
     while index < len(lines):
         line = lines[index]
         if not line.text.strip():
-            structural.append(_span(line.start, line.content_end, line.end, line.number, line.number))
+            structural.append(
+                _span(line.start, line.content_end, line.end, line.number, line.number)
+            )
             index += 1
             continue
 
@@ -169,7 +171,9 @@ def parse_chapter_markdown(raw: bytes, options: StoryPlanOptions) -> ParsedChapt
         raise ScriptMarkdownError("source_limit")
 
     _require_heading_bodies(headings, len(drafts))
-    events = tuple(_event_from_draft(raw, draft, position) for position, draft in enumerate(drafts, 1))
+    events = tuple(
+        _event_from_draft(raw, draft, position) for position, draft in enumerate(drafts, 1)
+    )
     line_to_event = _line_index(events)
     overrides = _resolve_overrides(options, events, line_to_event, headings)
     segments = _build_segments(events, headings, overrides, options.boundary_mode)
@@ -335,8 +339,7 @@ def _valid_speaker(speaker: str) -> bool:
     if not unicodedata.category(speaker[0]).startswith("L"):
         return False
     return all(
-        unicodedata.category(character)[0] in {"L", "M", "N"}
-        or character in " .'\u2019-"
+        unicodedata.category(character)[0] in {"L", "M", "N"} or character in " .'\u2019-"
         for character in speaker
     )
 
@@ -404,7 +407,9 @@ def _resolve_overrides(
     if not options.boundary_lines:
         return ()
     headed_starts = {
-        events[event_index].span.line_start for event_index, _title in headings if event_index < len(events)
+        events[event_index].span.line_start
+        for event_index, _title in headings
+        if event_index < len(events)
     }
     resolved: list[int] = []
     for line in options.boundary_lines:

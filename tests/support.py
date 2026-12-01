@@ -1150,7 +1150,9 @@ def restart_story_plan_kill_after_publish(
 CONTINUITY_TEMPLATE = FIXTURES_V2.parent / "chapter-continuity.json"
 
 
-def publish_story_plan_fixture(tmp_path: Path, fixture: str = "chapter-story-plan.md"):
+def publish_story_plan_fixture(
+    tmp_path: Path, fixture: str = "chapter-story-plan.md", *, published_project=None
+):
     """Publish the checked-in chapter plan through the real story-plan route."""
 
     from nemu_graph.domain.story_plan import StoryPlanOptions
@@ -1161,7 +1163,7 @@ def publish_story_plan_fixture(tmp_path: Path, fixture: str = "chapter-story-pla
         read_story_plan,
     )
 
-    workspace, revision_id = publish_example_project(tmp_path)
+    workspace, revision_id = published_project or publish_example_project(tmp_path)
     scripts = workspace.root / "scripts"
     scripts.mkdir(exist_ok=True)
     shutil.copyfile(FIXTURES_V2.parent / fixture, scripts / "chapter.md")

@@ -303,18 +303,10 @@ class StoryPlan(DomainModel):
     source_length: PositiveInt
     options: StoryPlanOptions
     structural_spans: tuple[SourceSpan, ...] = ()
-    events: tuple[SourceEventAnchor, ...] = Field(
-        min_length=1, max_length=MAX_STORY_PLAN_EVENTS
-    )
-    scenes: tuple[StorySceneRecord, ...] = Field(
-        min_length=1, max_length=MAX_STORY_PLAN_SCENES
-    )
-    beats: tuple[StoryBeatRecord, ...] = Field(
-        min_length=1, max_length=MAX_STORY_PLAN_EVENTS
-    )
-    pages: tuple[StoryPageRecord, ...] = Field(
-        min_length=1, max_length=MAX_STORY_PLAN_PAGES
-    )
+    events: tuple[SourceEventAnchor, ...] = Field(min_length=1, max_length=MAX_STORY_PLAN_EVENTS)
+    scenes: tuple[StorySceneRecord, ...] = Field(min_length=1, max_length=MAX_STORY_PLAN_SCENES)
+    beats: tuple[StoryBeatRecord, ...] = Field(min_length=1, max_length=MAX_STORY_PLAN_EVENTS)
+    pages: tuple[StoryPageRecord, ...] = Field(min_length=1, max_length=MAX_STORY_PLAN_PAGES)
     dialogue: tuple[StoryDialogue, ...] = ()
     findings: tuple[CoverageFinding, ...] = Field(max_length=MAX_STORY_PLAN_FINDINGS)
     visual_requirements: tuple[VisualRequirement, ...] = ()
@@ -451,9 +443,7 @@ def _validate_dialogue(plan: StoryPlan, anchors: tuple[SourceEventAnchor, ...]) 
         raise ValueError("plan: dialogue_coverage")
 
 
-def _validate_findings(
-    plan: StoryPlan, anchors: tuple[SourceEventAnchor, ...]
-) -> None:
+def _validate_findings(plan: StoryPlan, anchors: tuple[SourceEventAnchor, ...]) -> None:
     by_id = {anchor.event_id: anchor for anchor in anchors}
     for finding in plan.findings:
         if finding.severity == "blocking":

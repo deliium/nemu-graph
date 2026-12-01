@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "project_id": "11111111-1111-4111-8111-111111111111",
+  "chapter_id": "10000000-0000-4000-8000-000000000001",
+  "run_id": "10000000-0000-4000-8000-000000000010",
+  "round": 0,
+  "review_id": "10000000-0000-4000-8000-000000000002",
+  "interrupt_id": "fixture-interrupt-id",
+  "expected_head": "10000000-0000-4000-8000-000000000003",
+  "expected_entry": null,
+  "candidates": [{
+    "alternative_key": "90000000-0000-4000-8000-000000000001",
+    "candidate": {"id": "10000000-0000-4000-8000-000000000004", "version": 1},
+    "variant": {"id": "10000000-0000-4000-8000-000000000006", "version": 1},
+    "label": "Artist study A",
+    "description": "Long collar with a wide seam.",
+    "sheets": [{
+      "kind": "costume",
+      "asset": {"id": "10000000-0000-4000-8000-000000000007", "version": 1},
+      "blob_id": "10000000-0000-4000-8000-000000000008",
+      "sha256": "1ae134d1c74ee253cab255634787f7bdee25b22d90f9b90caafb75971a8d8fb9",
+      "size_bytes": 101,
+      "media_type": "image/png",
+      "tag_id": "10000000-0000-4000-8000-000000000009"
+    }]
+  }],
+  "constraints": ["Keep the school crest visible."],
+  "advisory_notes": ["Try heavier inking along the seam."]
+}

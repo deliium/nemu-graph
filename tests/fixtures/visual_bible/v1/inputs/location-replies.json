@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "rounds": [{
+    "schema_version": 1, "title": "Bus stop", "summary": "Keep the opening readable.",
+    "alternatives": [{"label": "Rainy stop", "pitch": "Use a strong roof silhouette."}]
+  }]
+}

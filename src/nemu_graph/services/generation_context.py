@@ -28,6 +28,7 @@ from nemu_graph.domain.visual_bible import Character, Location
 from nemu_graph.errors import GenerationInputError, StorageError
 from nemu_graph.generation.stage_outputs import NarrativePlanV1, ParsedScriptV1
 from nemu_graph.generation.stages import (
+    CONCEPT_BRIEF_SPEC,
     CONTINUITY_SPEC,
     NARRATIVE_PLAN_SPEC,
     REPAIR_HINT_ALLOWANCE,
@@ -35,6 +36,7 @@ from nemu_graph.generation.stages import (
     StageInput,
     StageSpec,
     build_stage_input,
+    canonical_json_bytes,
 )
 from nemu_graph.services.ports import ScriptSource
 
@@ -438,6 +440,8 @@ def stage_spec_for_input(stage: str) -> StageSpec:
         return NARRATIVE_PLAN_SPEC
     if stage == "continuity":
         return CONTINUITY_SPEC
+    if stage == "concept_brief":
+        return CONCEPT_BRIEF_SPEC
     raise ValueError("stage is not a structured generation stage")
 
 
@@ -627,6 +631,18 @@ def _encode_context(
         "omitted": {"records": omitted_records, "pins": omitted_pins},
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def bounded_snapshot_text(snapshot: ContinuitySnapshotV1) -> str:
+    """Project confirmed text without depending on historical media pins."""
+    records = _context_records(snapshot)
+    for count in range(len(records), -1, -1):
+        payload = canonical_json_bytes(
+            {"records": records[:count], "omitted": len(records) - count}
+        )
+        if len(payload) <= MAX_PANEL_CONTEXT_BYTES:
+            return payload.decode("utf-8")
+    raise StorageError("continuity text exceeds its budget")
 
 
 def build_panel_continuity_context(

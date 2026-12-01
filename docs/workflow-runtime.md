@@ -593,6 +593,158 @@ pins. Disputed or missing slots appear as fixed markers, not as canonical
 values. Render pins stay empty unless explicitly requested, and a future ComfyUI
 adapter must materialize them through verified asset reads.
 
+## Visual development (v1-07)
+
+`--generation visual-development` is an opt-in, checkpointed concept-art recipe
+over one published StoryPlan. It runs `load → concept_brief →
+concept_candidates → concept_review`, pauses on one persisted review interrupt,
+and loops through `concept_brief` only after an explicit `revise`. It never runs
+`script_parse`, `narrative_plan`, `continuity`, layout, composition, export, or a
+production renderer. Approve ends `completed`; reject ends `rejected`; both leave
+every other stage `skipped`. Structural, offline, story-plan, and continuity
+recipes remain unchanged and require no concepts.
+
+```sh
+nemu workflow start --project-root ./project --run-id <uuid> \
+  --project-id <uuid> --chapter-id <uuid> --revision-id <uuid> \
+  --generation visual-development --story-plan-id <sha256> \
+  --planner fixture|structured --media fixture|artist \
+  --concept-input visual_bible/inputs/costume.json \
+  [--fixture-replies visual_bible/inputs/costume-replies.json] \
+  [--media-input visual_bible/inputs/costume-media.json] \
+  [--concept-input-sha256 <sha256>] [--fixture-replies-sha256 <sha256>] \
+  [--media-input-sha256 <sha256>]
+nemu workflow concepts --project-root ./project <run-id> [--round 0|1|2]
+nemu workflow concept-media --project-root ./project <run-id> \
+  --round 0 --asset <uuid> --asset-version <n>
+nemu workflow concept-decide --project-root ./project <run-id> \
+  --interrupt-id <id> --decision-file visual_bible/inputs/decision.json
+```
+
+Planner and media are independent. `fixture` planning consumes a checked-in
+reply document and builds no provider; `structured` planning goes through the
+same token-efficient gateway as v1-04 and caches the projected unit across
+identical runs. `fixture` media invokes only the named dummy renderer;
+`artist` media imports explicit PNG snapshots and never renders. A structured
+planner may not take fixture replies, and fixture media may not take a media
+manifest; a mismatched flag combination is `invalid_data`.
+
+Concept inputs are strict canonical JSON (`schema_version: 1`) under
+`visual_bible/inputs/`, at most 64 KiB each. Media paths are relative PNGs such
+as `visual_bible/media/costume-a.png`. Track `character` accepts `turnaround`,
+`expressions`, and `costume` sheet kinds; `location` accepts `environment`,
+`prop` accepts `object`, and `style` accepts `style_sample`. Sheet kinds must
+appear in that fixed order. The document pins the
+StoryPlan SHA-256, an exact subject `UUID@version` (or `project_style`), sheet
+kinds, optional scene IDs, facts, artist constraints, catalog fields, and
+reference subjects/assets. Inputs, replies, and the media manifest are bound at
+registration and are not needed again once a round commits.
+
+### Review, decisions, and rounds
+
+`workflow concepts` returns the immutable package: the structured brief,
+candidates, variants, assets and media metadata, the derived candidate statuses
+(`draft`, `candidate`, `approved`, `superseded`, `rejected`), and, while the run
+is paused, a `review` object. Output is a projection for inspection: it hides
+blob paths and never mutates stored package bytes.
+
+Two identifiers are distinct and both are required:
+
+- `review_id` is derived from the run, round, and package digest. It names the
+  exact review package.
+- `interrupt_id` names the paused LangGraph checkpoint. A new round always has
+  a new interrupt ID.
+
+A decision file (`ConceptReviewCommandV1`) carries a new idempotency
+`decision_id`, the `review_id`, the exact `expected_head`, the exact
+`expected_entry`, one exact candidate `UUID@version`, `approve|reject|revise`,
+a reviewer UUID, and an optional note. `revise` requires a note of at most
+1,024 UTF-8 bytes. `concept-decide` reserves the intent, then resumes the
+checkpoint. An identical replay returns its original result; a consumed review
+with a different decision, a stale head or entry, an unreviewable candidate, or
+a wrong review ID is `workflow_conflict` and does not consume the review.
+
+Only `approve` publishes. It creates exactly one child revision derived from the
+decision ID, preserves project and editor mappings byte-for-byte, adds the
+approval and active Visual Bible entry, and records `origin: artist`. `reject`
+records a rejected decision and leaves the head unchanged. `revise` advances to
+round 1, then 2, and requires successor artist or fixture input; round 2 cannot
+revise again. The cap or a missing next round fails as
+`concept_revision_limit`/`concept_media_required` without consuming the review.
+Superseded versions stay readable.
+
+### Source-free continuation and recovery
+
+Registration stores a normalized seed, reference fingerprints, the optional
+artist snapshot, and round inputs in `.nemu/workflow-effects.sqlite3`. Once a
+brief or package commits, `concepts`, `concept-media`, and a new decision need
+neither the input JSON, the reply file, the StoryPlan source Markdown, nor a
+provider. Deleting those files after registration does not change preview,
+hashes, or approval; replacing an imported artist PNG after registration also
+leaves the recorded hash authoritative.
+
+`resume --continue` finishes an unfinished round from its stored snapshot and
+verifies the persisted projection before dispatching. A lost checkpoint with
+committed packages still allows inspection but fails `status`/`resume` as
+`storage_error`; committed packages remain readable. Corrupt payloads, a
+dangling media row, a mismatched effect key, or a missing v7 table fail closed
+and are never repaired by a read.
+
+### Visual handoff and freshness
+
+Approved designs reach downstream direction only through an explicit
+projection, never by mutating continuity:
+
+```sh
+nemu workflow visual-context --project-root ./project <continuity-run-id> \
+  --visual-revision <uuid> (--panel <uuid> | --scene <scene-id>) \
+  [--prop-bindings visual_bible/inputs/props.json] \
+  [--include-references] [--fixture-render]
+nemu workflow visual-freshness --project-root ./project <artifact-sha256> \
+  --against <uuid>
+```
+
+The visual revision must be the continuity base or an attested approval-only
+descendant. Scene selectors return ordered entry/exit snapshots; panel selectors
+require a v1-06 panel binding and otherwise fail `not_found`. Resolution uses
+exact approved slots in the pinned catalog — project style, confirmed location,
+confirmed character/appearance (costume first with identity fallback), and
+prop only via explicit `prop_id → catalog UUID@version` bindings. Disputed
+costume suppresses that character's design. Up to eight subject slots and eight
+primary media entries are projected; text keeps a separate 2,048-byte base and
+guidance budget per snapshot and omits whole records in a fixed order.
+
+`--include-references` passes the fresh renderer-neutral package and verifies
+each blob hash on materialization; without it both render reference fields stay
+empty. `--fixture-render` is panel-only, stages an immutable dummy
+`ArtifactRef(kind="render")`, and records its exact request and reference
+identity. The projection and its audit link commit atomically; historical
+records are never rewritten.
+
+`visual-freshness` reads the stored projection, verifies its scope and pinned
+render bytes, then compares every stored exact-slot fingerprint with the current
+applicable entry at `--against`. It prints sorted `changed_slots` (each a
+`kind`/`id` pair) plus `fresh` or `stale`. Staleness is derived, not stored or
+scheduled. Replacing one costume marks only consumers that watched that slot
+stale; unrelated scene, panel, and render projections and all narrative and
+base-continuity artifacts stay fresh. To refresh, call `visual-context` again
+with the newer pinned revision and the same continuity run; never rerun
+narrative planning or continuity.
+
+Errors follow the normal workflow classes: unbound selectors are `not_found`,
+scope/binding/digest mismatches are `invalid_data`, unproven ancestry is
+`concept_ancestry_unverified`, and corrupt links or media are `storage_error`.
+`workflow concepts`/`visual-context` return `2` for validation and conflict
+codes and `1` for storage failures.
+
+### Fixtures
+
+`tests/fixtures/visual_bible/v1/` holds four track inputs, matching fixture
+replies, artist media round manifests, distinct round-zero and revised PNG
+sheets, a prop/style sample, a review decision, and a future editor board
+example. The PNGs are synthetic fixtures, not artwork. The layout and recipe are
+documented in [Project Format](project-format.md#concept-and-visual-development-artifacts).
+
 ## Version matrix
 
 Verified locally with the repository's two test environments:

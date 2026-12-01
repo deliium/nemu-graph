@@ -48,17 +48,15 @@ def _assert_event_slices(raw: bytes, parsed) -> None:
 
 def test_crlf_multibyte_and_no_final_newline_round_trip() -> None:
     raw = (
-        "# 雨の章\r\n"
-        "\r\n"
-        "Aoi waits.\r\n"
-        "「待った？」 she asks.\r\n"
-        "**Aoi:** 「待った？」\r\n"
+        "# 雨の章\r\n\r\nAoi waits.\r\n「待った？」 she asks.\r\n**Aoi:** 「待った？」\r\n"
     ).encode()
     parsed = _parse(raw)
     _assert_partition(parsed)
     _assert_event_slices(raw, parsed)
 
-    without_newline = b"Aoi waits.\xe3\x80\x8c\xe5\xbe\x85\xe3\x81\xa3\xe3\x81\x9f\xef\xbc\x9f\xe3\x80\x8d"
+    without_newline = (
+        b"Aoi waits.\xe3\x80\x8c\xe5\xbe\x85\xe3\x81\xa3\xe3\x81\x9f\xef\xbc\x9f\xe3\x80\x8d"
+    )
     parsed = _parse(without_newline)
     _assert_partition(parsed)
     _assert_event_slices(without_newline, parsed)
@@ -73,7 +71,9 @@ def test_explicit_dialogue_payload_is_verbatim() -> None:
     assert first.kind == "dialogue"
     assert first.speaker == "Aoi"
     assert first.payload == "「待った？」 *she whispers*"
-    assert raw[first.payload_span.byte_start : first.payload_span.byte_end] == first.payload.encode()
+    assert (
+        raw[first.payload_span.byte_start : first.payload_span.byte_end] == first.payload.encode()
+    )
     assert second.kind == "dialogue"
     assert second.speaker == "Narrator"
     assert second.payload == "rain"

@@ -184,20 +184,17 @@ def build_story_plan_usage(
     *,
     input_ceiling: int,
     output_ceiling: int,
+    stage_order: tuple[Stage, ...] = REPORT_STAGES,
 ) -> WorkflowUsage:
-    """Report one story-planning run by unit, with stage rollups."""
+    """Report paid planning units with recipe-specific stage rollups."""
 
-    ordered = tuple(sorted(units, key=lambda unit: (REPORT_STAGES.index(unit.graph_stage), unit.slot)))
+    ordered = tuple(
+        sorted(units, key=lambda unit: (stage_order.index(unit.graph_stage), unit.slot))
+    )
     unit_rows: list[UnitUsage] = []
     for unit in ordered:
-        unit_attempts = tuple(
-            item
-            for item in attempts
-            if item.effect_key == unit.effect_key
-        )
-        unit_results = tuple(
-            item for item in results if item.effect_key == unit.effect_key
-        )
+        unit_attempts = tuple(item for item in attempts if item.effect_key == unit.effect_key)
+        unit_results = tuple(item for item in results if item.effect_key == unit.effect_key)
         unit_rows.append(
             UnitUsage(
                 stage=unit.graph_stage,
@@ -216,7 +213,7 @@ def build_story_plan_usage(
         )
 
     stages: list[StageUsage] = []
-    for stage in REPORT_STAGES:
+    for stage in stage_order:
         rows = tuple(row for row in unit_rows if row.stage == stage)
         if not rows:
             stages.append(
@@ -233,6 +230,7 @@ def build_story_plan_usage(
         run_id=run_id,
         generation_mode=binding.generation_mode,
         stages=tuple(stages),
+        stage_order=stage_order,
         units=tuple(unit_rows),
     )
 
@@ -251,8 +249,9 @@ def _rollup_stage(stage: Stage, rows: tuple[UnitUsage, ...]) -> StageUsage:
     disposition: UsageDisposition = "not_started"
     for row in rows:
         candidate = row.usage.disposition
-        if candidate in _DISPOSITION_PRIORITY and _DISPOSITION_PRIORITY[candidate] > (
-            _DISPOSITION_PRIORITY[disposition]
+        if (
+            candidate in _DISPOSITION_PRIORITY
+            and _DISPOSITION_PRIORITY[candidate] > (_DISPOSITION_PRIORITY[disposition])
         ):
             disposition = candidate
     cache_hit = any(row.usage.cache_hit for row in rows)
@@ -281,11 +280,7 @@ def _rollup_stage(stage: Stage, rows: tuple[UnitUsage, ...]) -> StageUsage:
             cost = None
     complete = None not in (input_tokens, output_tokens, total_tokens, cost)
     completeness: UsageCompleteness = "complete" if complete else "partial"
-    attempts = tuple(
-        attempt
-        for row in rows
-        for attempt in row.usage.attempts
-    )
+    attempts = tuple(attempt for row in rows for attempt in row.usage.attempts)
     return StageUsage(
         stage=stage,
         disposition=disposition,

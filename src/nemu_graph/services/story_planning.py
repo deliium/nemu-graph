@@ -295,7 +295,9 @@ def segment_parsed_chapter(
                 deterministic=True,
             )
         )
-    produced_ids = {event for part in produced for event in range(part.event_start, part.event_end + 1)}
+    produced_ids = {
+        event for part in produced for event in range(part.event_start, part.event_end + 1)
+    }
     if produced_ids != set(range(segment.event_start, segment.event_end + 1)):
         raise ValueError("segmentation does not cover the source range")
     produced.sort(key=lambda part: part.event_start)
@@ -378,9 +380,7 @@ def _allocation(
     return slices, reveals
 
 
-def _merge_requirement(
-    ordered: list[VisualRequirement], incoming: VisualRequirement
-) -> None:
+def _merge_requirement(ordered: list[VisualRequirement], incoming: VisualRequirement) -> None:
     for index, existing in enumerate(ordered):
         if (
             existing.kind == incoming.kind
@@ -523,9 +523,7 @@ def assemble_story_plan(
                 VisualRequirement(
                     kind="style",
                     label=label,
-                    source_event_ids=tuple(
-                        event.event_id for event in scene_events
-                    ),
+                    source_event_ids=tuple(event.event_id for event in scene_events),
                     origin="catalog",
                     catalog_ref=f"{identifier}@{version}",
                 ),
@@ -633,9 +631,7 @@ def verify_plan_against_projection(
         )
     for brief in visual_bible.briefs:
         if brief.kind == "style":
-            catalog.setdefault("style", set()).add(
-                (f"{brief.id}@{brief.version}", brief.title)
-            )
+            catalog.setdefault("style", set()).add((f"{brief.id}@{brief.version}", brief.title))
     for requirement in plan.visual_requirements:
         if requirement.origin == "catalog":
             if requirement.catalog_ref is None:

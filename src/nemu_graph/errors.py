@@ -59,6 +59,29 @@ class WorkflowConflictError(NemuError):
     code = "workflow_conflict"
 
 
+class ConceptMediaRequiredError(WorkflowConflictError):
+    """A concept round has no complete review alternative."""
+
+    code = "concept_media_required"
+
+    def __init__(self) -> None:
+        super().__init__("concept review requires complete media")
+
+
+class ConceptRevisionLimitError(WorkflowConflictError):
+    code = "concept_revision_limit"
+
+    def __init__(self) -> None:
+        super().__init__("concept revision limit has been reached")
+
+
+class ConceptAncestryUnverifiedError(WorkflowConflictError):
+    code = "concept_ancestry_unverified"
+
+    def __init__(self) -> None:
+        super().__init__("concept approval ancestry could not be verified")
+
+
 class WorkflowInterruptedError(NemuError):
     """A workflow stage failed unexpectedly and needs explicit inspection."""
 

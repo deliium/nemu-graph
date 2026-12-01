@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "story_plan_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "track": "character",
+  "subject": {"kind": "appearance", "ref": {"id": "80000000-0000-4000-8000-000000000002", "version": 1}},
+  "sheet_kinds": ["costume"],
+  "catalog_fields": ["label"],
+  "facts": [{"id": "uniform", "text": "The uniform is worn in the rain."}],
+  "constraints": ["Keep the school crest visible."]
+}

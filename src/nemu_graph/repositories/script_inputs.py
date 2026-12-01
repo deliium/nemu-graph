@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 
 from pydantic import TypeAdapter, ValidationError
 
+from nemu_graph.domain.concepts import MAX_CONCEPT_INPUT_BYTES
 from nemu_graph.domain.continuity import MAX_CONTINUITY_INPUT_BYTES
 from nemu_graph.domain.values import WorkspacePath
 from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
@@ -96,6 +97,7 @@ __all__ = [
     "MAX_SCRIPT_BYTES",
     "MAX_SCRIPT_SPANS",
     "load_continuity_source",
+    "load_concept_input",
     "load_markdown_source",
     "load_script_source",
 ]
@@ -139,21 +141,37 @@ def load_continuity_source(
     )
 
 
+def load_concept_input(workspace: Workspace, relative_path: str) -> bytes:
+    """Read an explicitly selected JSON file from the owned concept-input directory."""
+
+    _, raw = _read_owned_text(
+        workspace,
+        relative_path,
+        suffixes=frozenset({".json"}),
+        max_bytes=MAX_CONCEPT_INPUT_BYTES,
+        directory="visual_bible/inputs",
+    )
+    return raw
+
+
 def _read_owned_text(
     workspace: Workspace,
     relative_path: str,
     *,
     suffixes: frozenset[str],
     max_bytes: int = MAX_SCRIPT_BYTES,
+    directory: str = "scripts",
 ) -> tuple[str, bytes]:
+    input_kind = "script" if directory == "scripts" else "concept input"
     try:
         relative = TypeAdapter(WorkspacePath).validate_python(relative_path)
     except ValidationError:
-        raise InvalidDataError("script path is invalid") from None
+        raise InvalidDataError(f"{input_kind} path is invalid") from None
 
     pure = PurePosixPath(relative)
-    if pure.suffix not in suffixes or len(pure.parts) < 2 or pure.parts[0] != "scripts":
-        raise InvalidDataError("script path is not an allowed text file")
+    prefix = PurePosixPath(directory)
+    if pure.suffix not in suffixes or prefix not in pure.parents:
+        raise InvalidDataError(f"{input_kind} path is not an allowed text file")
     relative = pure.as_posix()
 
     path = owned_path(workspace.root, relative)

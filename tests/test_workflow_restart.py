@@ -473,9 +473,7 @@ def test_story_plan_process_loss_after_publication_finishes_the_receipt(
     workspace, revision_id = support.publish_example_project(tmp_path)
     scripts = workspace.root / "scripts"
     scripts.mkdir(exist_ok=True)
-    shutil.copyfile(
-        TESTS / "fixtures" / "chapter-story-plan.md", scripts / "chapter.md"
-    )
+    shutil.copyfile(TESTS / "fixtures" / "chapter-story-plan.md", scripts / "chapter.md")
     run_id = "d0000000-0000-4000-8000-0000000000c1"
     counter = tmp_path / "dispatch.log"
 

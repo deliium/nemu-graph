@@ -936,6 +936,22 @@ def _entry_key(entry: VisualBibleEntry) -> tuple[str, UUID | None, int]:
     )
 
 
+def confirmed_present_characters(snapshot: ContinuitySnapshotV1) -> set[UUID]:
+    return {
+        slot.slot.character_id
+        for slot in snapshot.state.confirmed
+        if slot.slot.kind == "presence"
+        and slot.slot.presence == "present"
+        and slot.slot.character_id is not None
+    }
+
+
+def confirmed_visual_location(snapshot: ContinuitySnapshotV1) -> bool:
+    return snapshot.location_id is not None and not any(
+        slot.kind == "scene_location" for slot in snapshot.state.disputed
+    )
+
+
 def resolve_approved_pins(
     snapshot: ContinuitySnapshotV1,
     assets: AssetManifest,
@@ -958,11 +974,7 @@ def resolve_approved_pins(
         entries_by_subject.setdefault(key, entry)
 
     disputed = {slot.identity() for slot in snapshot.state.disputed}
-    present = {
-        slot.slot.character_id
-        for slot in snapshot.state.confirmed
-        if slot.slot.kind == "presence" and slot.slot.presence == "present"
-    }
+    present = confirmed_present_characters(snapshot)
     pins: list[ContinuityAssetPinV1] = []
 
     for subject in snapshot.scope_subjects:
@@ -991,10 +1003,9 @@ def resolve_approved_pins(
                 )
             )
 
-    location_disputed = ("scene_location",) in disputed
     if (
         snapshot.location_catalog_ref is not None
-        and not location_disputed
+        and confirmed_visual_location(snapshot)
         and snapshot.location_id is not None
     ):
         location_entry = entries_by_subject.get(("location", snapshot.location_catalog_ref.id))

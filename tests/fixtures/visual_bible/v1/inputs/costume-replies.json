@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "rounds": [
+    {
+      "schema_version": 1,
+      "title": "Rain uniform",
+      "summary": "Keep the school crest visible.",
+      "alternatives": [
+        {"label": "Long collar", "pitch": "An open collar and broad stroke."},
+        {"label": "Short collar", "pitch": "A neat collar and finer stroke."}
+      ]
+    },
+    {
+      "schema_version": 1,
+      "title": "Revised rain uniform",
+      "summary": "Test the collar against a dark rain background.",
+      "alternatives": [
+        {"label": "Wide revised collar", "pitch": "Lift the seam into the light."},
+        {"label": "Narrow revised collar", "pitch": "Reduce the line weight."}
+      ]
+    }
+  ]
+}

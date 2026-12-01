@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "rounds": [{
+    "schema_version": 1, "title": "Artist costume studies", "summary": "Compare two collar shapes.",
+    "alternatives": [
+      {"key": "90000000-0000-4000-8000-000000000002", "pitch": "Fine collar marks could help."},
+      {"key": "90000000-0000-4000-8000-000000000001", "pitch": "Try heavier inking along the seam."}
+    ]
+  }, {
+    "schema_version": 1, "title": "Revised artist costume study", "summary": "Read the lifted seam.",
+    "alternatives": [
+      {"key": "90000000-0000-4000-8000-000000000001", "pitch": "Keep the highlights restrained."}
+    ]
+  }]
+}

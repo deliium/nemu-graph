@@ -12,6 +12,7 @@ from typing import Protocol
 from uuid import UUID
 
 from nemu_graph.domain.assets import AssetManifest, CatalogBlobRef
+from nemu_graph.domain.concepts import ConceptApprovalPublication
 from nemu_graph.domain.editor_map import EditorMap
 from nemu_graph.domain.execution import ExecutionControl
 from nemu_graph.domain.project import Project
@@ -71,6 +72,7 @@ class ProjectRevisionTransaction(Protocol):
         *,
         origin: RevisionOrigin,
         reviews: Sequence[ReviewDecision] = (),
+        concept_approval: ConceptApprovalPublication | None = None,
     ) -> Revision: ...
 
 
@@ -146,3 +148,25 @@ class ContinuitySource:
 
 class RenderBackend(Protocol):
     def render(self, request: RenderRequest) -> RenderResult: ...
+
+
+class ConceptMediaCache(Protocol):
+    """Cache immutable fixture output by exact request content."""
+
+    def get(self, key: str) -> CatalogBlobRef | None: ...
+
+    def put(self, key: str, ref: CatalogBlobRef) -> CatalogBlobRef: ...
+
+
+class ConceptBlobStore(Protocol):
+    def stage_concept_blob(self, data: bytes, sha256: str) -> CatalogBlobRef: ...
+
+    def read_concept_blob(self, ref: CatalogBlobRef) -> bytes: ...
+
+    def verify_catalog_blob(self, ref: CatalogBlobRef) -> None: ...
+
+
+class VisualRenderStore(Protocol):
+    def stage_visual_render(self, data: bytes, request_sha256: str) -> ArtifactRef: ...
+
+    def verify(self, ref: ArtifactRef) -> None: ...

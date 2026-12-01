@@ -18,15 +18,19 @@ from support import (
     source,
 )
 
-from nemu_graph.domain.values import VersionRef
+from nemu_graph.domain.values import SourceProvenance, VersionRef
 from nemu_graph.domain.visual_bible import (
     AppearanceVariant,
+    BriefDesignV1,
     Character,
     ConceptBrief,
     DesignApproval,
+    DesignSheetV1,
     DesignVariant,
     EntrySubject,
     Location,
+    Prop,
+    StyleGuide,
     SubjectRef,
     VisualBible,
     VisualBibleEntry,
@@ -35,6 +39,7 @@ from nemu_graph.domain.visual_bible import (
 VARIANT_2 = UUID("90000000-0000-4000-8000-000000000012")
 APPROVAL_2 = UUID("90000000-0000-4000-8000-000000000013")
 ENTRY_2 = UUID("90000000-0000-4000-8000-000000000014")
+PROP_ID = UUID("90000000-0000-4000-8000-000000000015")
 
 
 def _character(version: int = 1) -> Character:
@@ -288,3 +293,98 @@ def test_concept_and_style_briefs_require_matching_subjects() -> None:
             title="Style",
             description="Ink wash.",
         )
+
+
+@pytest.mark.parametrize(
+    ("track", "subject", "sheet"),
+    [
+        (
+            "character",
+            EntrySubject(kind="appearance", ref=VersionRef(id=APPEARANCE_ID, version=1)),
+            "costume",
+        ),
+        (
+            "location",
+            EntrySubject(kind="location", ref=VersionRef(id=LOCATION_ID, version=1)),
+            "environment",
+        ),
+        ("prop", EntrySubject(kind="prop", ref=VersionRef(id=PROP_ID, version=1)), "object"),
+        ("style", EntrySubject(kind="project_style"), "style_sample"),
+    ],
+)
+def test_structured_catalog_preserves_exact_sheet_bindings(track, subject, sheet) -> None:
+    design = BriefDesignV1(track=track, sheet_kinds=(sheet,), planner_digest="1" * 64)
+    subject_ref = None if subject.ref is None else SubjectRef(kind=subject.kind, ref=subject.ref)
+    brief = ConceptBrief(
+        id=BRIEF_ID,
+        version=1,
+        source=SourceProvenance(kind="concept_planned", source_sha256="2" * 64),
+        kind="style" if subject_ref is None else "concept",
+        subject=subject_ref,
+        title="Subject study",
+        description="A selected design.",
+        design=design,
+    )
+    variant = _variant()
+    variant.sheets = (DesignSheetV1(kind=sheet, asset=variant.concept_assets[0]),)
+    if track == "style":
+        variant.style_guide = StyleGuide(
+            ink=("Dry lines",),
+            contrast=("Deep blacks",),
+            screentone=("Coarse dots",),
+            mood=("Quiet",),
+        )
+    entry = _entry()
+    entry.subject = subject
+    props = (Prop(id=PROP_ID, version=1, source=source(), name="Umbrella", description="Black"),)
+    catalog = _catalog(briefs=(brief,), variants=(variant,), entries=(entry,), props=props)
+    reloaded = VisualBible.model_validate_json(catalog.model_dump_json())
+    assert reloaded.variants[0].sheets == variant.sheets
+
+    wrong_sheet = variant.model_copy(update={"sheets": (*variant.sheets, *variant.sheets)})
+    with pytest.raises(ValidationError, match="invalid_sheets"):
+        _catalog(briefs=(brief,), variants=(wrong_sheet,), entries=(entry,), props=props)
+    if track == "prop":
+        with pytest.raises(ValidationError, match="subject: unresolved"):
+            _catalog(briefs=(brief,), variants=(variant,), entries=(entry,))
+    if track == "style":
+        with pytest.raises(ValidationError, match="style_guide_mismatch"):
+            _catalog(
+                briefs=(brief,),
+                variants=(variant.model_copy(update={"style_guide": None}),),
+                entries=(entry,),
+            )
+
+
+def test_structured_draft_accepts_partial_sheets_but_approval_does_not() -> None:
+    brief = _brief()
+    brief.design = BriefDesignV1(
+        track="character", sheet_kinds=("turnaround", "costume"), planner_digest="1" * 64
+    )
+    variant = _variant()
+    variant.sheets = (DesignSheetV1(kind="costume", asset=variant.concept_assets[0]),)
+    assert _catalog(briefs=(brief,), variants=(variant,), approvals=(), entries=())
+    with pytest.raises(ValidationError, match="incomplete_sheets"):
+        _catalog(briefs=(brief,), variants=(variant,))
+
+
+def test_structured_approval_requires_exact_subject_version() -> None:
+    brief = _brief()
+    brief.design = BriefDesignV1(
+        track="character", sheet_kinds=("turnaround",), planner_digest="1" * 64
+    )
+    variant = _variant()
+    variant.sheets = (DesignSheetV1(kind="turnaround", asset=variant.concept_assets[0]),)
+    with pytest.raises(ValidationError, match="subject_version_mismatch"):
+        _catalog(
+            characters=(_character(), _character(2)),
+            briefs=(brief,),
+            variants=(variant,),
+            entries=(_entry(subject_version=2),),
+        )
+
+
+def test_structured_brief_rejects_the_wrong_subject_track() -> None:
+    design = BriefDesignV1(track="prop", sheet_kinds=("object",), planner_digest="1" * 64)
+    with pytest.raises(ValidationError, match="subject_track_mismatch"):
+        ConceptBrief.model_validate({**_brief().model_dump(), "design": design})

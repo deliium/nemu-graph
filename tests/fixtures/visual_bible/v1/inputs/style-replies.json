@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "rounds": [{
+    "schema_version": 1, "title": "Night rain", "summary": "Quiet contrast and visible lettering.",
+    "alternatives": [{
+      "label": "Rain ink", "pitch": "Soft midtones against dark ink.",
+      "style_guide": {"ink": ["Dry brush edges"], "contrast": ["Deep blacks"], "screentone": ["Coarse dots"], "mood": ["Quiet"]}
+    }]
+  }]
+}

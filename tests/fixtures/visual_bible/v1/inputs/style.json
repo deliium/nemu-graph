@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "story_plan_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "track": "style",
+  "subject": {"kind": "project_style"},
+  "sheet_kinds": ["style_sample"],
+  "constraints": ["Keep the lettering readable against the ink."]
+}

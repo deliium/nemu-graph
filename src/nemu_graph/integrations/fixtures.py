@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import struct
+import zlib
 from collections import deque
 from collections.abc import Callable, Sequence
 
+from nemu_graph.domain.concept_png import PNG_SIGNATURE
 from nemu_graph.domain.execution import ExecutionControl
+from nemu_graph.domain.project_codec import encode_json
 from nemu_graph.generation.models import (
+    CONCEPT_FIXTURE_DIMENSIONS,
+    CONCEPT_FIXTURE_RECIPE,
+    CONCEPT_FIXTURE_VERSION,
     LLMRequest,
     LLMResult,
+    RenderRequest,
+    RenderResult,
     StructuredLLMRequest,
     StructuredLLMResult,
 )
@@ -61,4 +71,63 @@ class FixtureLLMProvider:
         return reply
 
 
-__all__ = ["FixtureLLMProvider", "StructuredReply"]
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    chunk = kind + payload
+    return struct.pack(">I", len(payload)) + chunk + struct.pack(">I", zlib.crc32(chunk))
+
+
+class FixtureConceptRenderBackend:
+    """Render a synthetic, deterministic color sheet entirely in memory."""
+
+    def render(self, request: RenderRequest) -> RenderResult:
+        concept = request.concept
+        if concept is None or (
+            concept.backend_recipe,
+            concept.backend_version,
+            (concept.width, concept.height),
+        ) != (CONCEPT_FIXTURE_RECIPE, CONCEPT_FIXTURE_VERSION, CONCEPT_FIXTURE_DIMENSIONS):
+            raise ValueError("fixture concept request is invalid")
+        return _fixture_png(encode_json(concept), request.width, request.height)
+
+
+class FixtureVisualRenderBackend:
+    def render(self, request: RenderRequest) -> RenderResult:
+        if (
+            request.concept is not None
+            or request.continuity_references
+            or (request.width, request.height) != CONCEPT_FIXTURE_DIMENSIONS
+        ):
+            raise ValueError("fixture visual render request is invalid")
+        identity = b"\0".join(
+            (
+                request.prompt.encode("utf-8"),
+                str(request.seed).encode("ascii"),
+                *(encode_json(ref) for ref in request.concept_references),
+            )
+        )
+        return _fixture_png(identity, request.width, request.height)
+
+
+def _fixture_png(identity: bytes, width: int, height: int) -> RenderResult:
+    digest = hashlib.sha256(identity).digest()
+    colors = tuple(digest[index : index + 3] for index in range(0, 24, 3))
+    rows = b"".join(
+        b"\x00" + b"".join(colors[(x + y) % len(colors)] for x in range(width))
+        for y in range(height)
+    )
+    return RenderResult(
+        png=(
+            PNG_SIGNATURE
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(rows))
+            + _png_chunk(b"IEND", b"")
+        )
+    )
+
+
+__all__ = [
+    "FixtureConceptRenderBackend",
+    "FixtureLLMProvider",
+    "FixtureVisualRenderBackend",
+    "StructuredReply",
+]

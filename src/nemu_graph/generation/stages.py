@@ -11,6 +11,7 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
+from nemu_graph.domain.concepts import ConceptBriefReplyV1
 from nemu_graph.errors import GenerationInputError
 from nemu_graph.generation.models import ChatMessage
 from nemu_graph.generation.stage_outputs import (
@@ -30,6 +31,7 @@ StageName = Literal[
     "continuity",
     "segment_unheaded_v1",
     "plan_scene_v1",
+    "concept_brief",
 ]
 
 FRAMING_TOKEN_ALLOWANCE = 64
@@ -320,6 +322,73 @@ def _normalize_continuity(draft: BaseModel, stage_input: StageInput) -> BaseMode
         seen.add(identity)
         last = position
     return ContinuityReportV1(schema_version=1, issues=report.issues)
+
+
+def _normalize_concept_brief(draft: BaseModel, stage_input: StageInput) -> BaseModel:
+    reply = cast(ConceptBriefReplyV1, draft)
+    payload = stage_input.payload
+    allowed_sources = set(cast(list[str], payload["allowed_source_ids"]))
+    suggestions = [
+        *reply.uncertainties,
+        *reply.proposals,
+        *(item for alternative in reply.alternatives for item in alternative.uncertainties),
+    ]
+    for suggestion in suggestions:
+        used = set(suggestion.source_ids)
+        if not used <= allowed_sources or len(used) != len(suggestion.source_ids):
+            raise StageValidationError("concept_evidence_mismatch")
+    if any(
+        (alternative.style_guide is not None) != (payload["track"] == "style")
+        for alternative in reply.alternatives
+    ):
+        raise StageValidationError("concept_style_mismatch")
+    if payload["media"] == "artist":
+        alternatives = cast(list[dict[str, str]], payload["alternative_keys"])
+        expected = {item["key"] for item in alternatives}
+        keys = tuple(
+            str(alternative.key)
+            for alternative in reply.alternatives
+            if alternative.key is not None and alternative.label is None
+        )
+        if (
+            len(keys) != len(reply.alternatives)
+            or len(keys) != len(expected)
+            or set(keys) != expected
+        ):
+            raise StageValidationError("concept_alternative_mismatch")
+        return reply.model_copy(
+            update={
+                "alternatives": tuple(sorted(reply.alternatives, key=lambda item: str(item.key)))
+            }
+        )
+    if any(
+        alternative.key is not None or alternative.label is None
+        for alternative in reply.alternatives
+    ):
+        raise StageValidationError("concept_alternative_mismatch")
+    return reply
+
+
+def _validate_normalized_concept_brief(output: BaseModel, stage_input: StageInput) -> None:
+    if _normalize_concept_brief(output, stage_input) != output:
+        raise StageValidationError("concept_alternative_order")
+
+
+CONCEPT_BRIEF_SPEC = StageSpec(
+    stage="concept_brief",
+    template_version="concept-brief-v1",
+    draft_model=ConceptBriefReplyV1,
+    output_model=ConceptBriefReplyV1,
+    system_prompt=(
+        "Write concise visual concept guidance for a manga artist. Preserve supplied constraints; "
+        "keep uncertainty and proposals separate from facts. Use only supplied source IDs. "
+        "For artist media return one advisory pitch per supplied key with no label. "
+        "For fixture media return one to three alternatives with labels and no keys. "
+        "Include typed style rules only for the style track. Return only the JSON object."
+    ),
+    normalize=_normalize_concept_brief,
+    validate_normalized=_validate_normalized_concept_brief,
+)
 
 
 _SCRIPT_PARSE_PROMPT = (

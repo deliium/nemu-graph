@@ -5,9 +5,23 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import UUID
 
+from pydantic import Field, model_validator
+
+from nemu_graph.domain.assets import JsonScalar
+from nemu_graph.domain.concept_png import MAX_CONCEPT_DIMENSION
+from nemu_graph.domain.concepts import ConceptReferenceV1, version_key
 from nemu_graph.domain.continuity import ContinuityAssetPinV1
+from nemu_graph.domain.values import FrozenDomainModel, NonNegativeInt, Sha256, VersionRef
+from nemu_graph.domain.visual_bible import (
+    TRACK_SHEETS,
+    ConceptText,
+    ConceptTrack,
+    ConceptVersion,
+    SheetKind,
+)
 
 StructuredMode = Literal["json_object"]
 ChatRole = Literal["system", "user", "assistant"]
@@ -15,6 +29,9 @@ FinishReason = Literal["stop", "length", "content_filter", "tool_calls", "unknow
 
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
+CONCEPT_FIXTURE_RECIPE = "fixture-concept"
+CONCEPT_FIXTURE_VERSION = "1"
+CONCEPT_FIXTURE_DIMENSIONS = (32, 48)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +136,48 @@ class StructuredLLMResult:
             raise ValueError("latency is invalid")
 
 
+def concept_reference_key(reference: ConceptReferenceV1) -> tuple[str, UUID, int]:
+    return reference.role, *version_key(reference.asset)
+
+
+class ConceptReferencePackageV1(FrozenDomainModel):
+    schema_version: ConceptVersion = 1
+    items: tuple[ConceptReferenceV1, ...] = Field(default=(), max_length=8)
+
+    @model_validator(mode="after")
+    def _validate_reference_order(self) -> ConceptReferencePackageV1:
+        keys = tuple(concept_reference_key(reference) for reference in self.items)
+        if keys != tuple(sorted(set(keys))):
+            raise ValueError("render references must be distinct and ordered")
+        return self
+
+
+RenderDimension = Annotated[int, Field(strict=True, ge=1, le=MAX_CONCEPT_DIMENSION)]
+
+
+class ConceptGenerationRequestV1(FrozenDomainModel):
+    schema_version: ConceptVersion = 1
+    brief: VersionRef
+    brief_sha256: Sha256
+    alternative_key: UUID
+    track: ConceptTrack
+    sheet: SheetKind
+    guidance: tuple[ConceptText, ...] = Field(default=(), max_length=16)
+    references: ConceptReferencePackageV1 = Field(default_factory=ConceptReferencePackageV1)
+    width: RenderDimension
+    height: RenderDimension
+    seed: NonNegativeInt
+    backend_recipe: ConceptText
+    backend_version: ConceptText
+    options: dict[ConceptText, JsonScalar] = Field(default_factory=dict, max_length=16)
+
+    @model_validator(mode="after")
+    def _validate_track(self) -> ConceptGenerationRequestV1:
+        if self.sheet not in TRACK_SHEETS[self.track]:
+            raise ValueError("render sheet does not match the track")
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class RenderRequest:
     prompt: str
@@ -126,6 +185,8 @@ class RenderRequest:
     height: int
     seed: int
     continuity_references: tuple[ContinuityAssetPinV1, ...] = ()
+    concept: ConceptGenerationRequestV1 | None = None
+    concept_references: tuple[ConceptReferenceV1, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -136,6 +197,16 @@ class RenderRequest:
             isinstance(item, ContinuityAssetPinV1) for item in self.continuity_references
         ):
             raise ValueError("continuity references are invalid")
+        if self.concept is not None and (
+            (self.width, self.height, self.seed)
+            != (self.concept.width, self.concept.height, self.concept.seed)
+            or self.continuity_references
+        ):
+            raise ValueError("concept render envelope does not match the request")
+        if self.concept_references:
+            ConceptReferencePackageV1(items=self.concept_references)
+            if self.continuity_references or self.concept is not None:
+                raise ValueError("visual overlay references must be the only render pins")
 
 
 @dataclass(frozen=True, slots=True)

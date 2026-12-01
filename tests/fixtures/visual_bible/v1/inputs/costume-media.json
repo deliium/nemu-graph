@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "rounds": [
+    {
+      "round": 0,
+      "alternatives": [
+        {
+          "key": "90000000-0000-4000-8000-000000000001",
+          "label": "Artist study A",
+          "description": "Long collar with a wide seam.",
+          "sheets": [{"kind": "costume", "path": "visual_bible/media/costume-a.png", "sha256": "1ae134d1c74ee253cab255634787f7bdee25b22d90f9b90caafb75971a8d8fb9"}]
+        },
+        {
+          "key": "90000000-0000-4000-8000-000000000002",
+          "label": "Artist study B",
+          "description": "Short collar with a fine seam.",
+          "sheets": [{"kind": "costume", "path": "visual_bible/media/costume-b.png", "sha256": "123b4875b771de78c3467a6740ff33a28315e48b9b089ae5b41766c893f1ef9f"}]
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "alternatives": [{
+        "key": "90000000-0000-4000-8000-000000000001",
+        "label": "Artist study A, revised",
+        "description": "Shortened collar with a lifted seam.",
+        "sheets": [{"kind": "costume", "path": "visual_bible/media/costume-revised.png", "sha256": "03219e6ac80eb50506bd592792a039b25c656e2fba2bf37b93d25aff3fcdc318"}]
+      }]
+    }
+  ]
+}

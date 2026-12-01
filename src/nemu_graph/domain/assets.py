@@ -12,6 +12,7 @@ from pydantic import Field, field_validator, model_validator
 from nemu_graph.domain.project import Project
 from nemu_graph.domain.revisions import ArtifactRef
 from nemu_graph.domain.values import (
+    CreativeProvenance,
     DomainModel,
     NonBlankText,
     NonNegativeInt,
@@ -83,6 +84,7 @@ class _AssetRecord(DomainModel):
 
 
 class ReferenceAsset(_AssetRecord):
+    source: CreativeProvenance
     blob: CatalogBlobRef
     label: NonBlankText
 
@@ -99,10 +101,15 @@ class ConceptAsset(_AssetRecord):
             raise ValueError("generation: generated_required")
         if self.origin == "artist" and self.generation is not None:
             raise ValueError("generation: artist_forbidden")
+        if self.source.is_concept and (
+            self.source.kind != "concept_generated" or self.origin != "generated"
+        ):
+            raise ValueError("concept.source: invalid_concept_provenance")
         return self
 
 
 class RenderArtifact(_AssetRecord):
+    source: CreativeProvenance
     panel_id: UUID
     artifact: ArtifactRef
     generation: GenerationProvenance
@@ -116,6 +123,7 @@ class RenderArtifact(_AssetRecord):
 
 
 class PageArtifact(_AssetRecord):
+    source: CreativeProvenance
     page_id: UUID
     artifact: ArtifactRef
     input_renders: tuple[VersionRef, ...] = ()
@@ -296,6 +304,8 @@ def validate_asset_links(
         _validate_source(character.source, sources, "character")
     for location in visual_bible.locations:
         _validate_source(location.source, sources, "location")
+    for prop in visual_bible.props:
+        _validate_source(prop.source, sources)
     for brief in visual_bible.briefs:
         _validate_source(brief.source, sources, "brief")
     for appearance in visual_bible.appearances:
@@ -310,6 +320,7 @@ def validate_asset_links(
     characters = _index(visual_bible.characters, "characters")
     appearances = _index(visual_bible.appearances, "appearances")
     locations = _index(visual_bible.locations, "locations")
+    props = _index(visual_bible.props, "props")
     briefs = _index(visual_bible.briefs, "briefs")
     variants = _index(visual_bible.variants, "variants")
     approvals = _index(visual_bible.approvals, "approvals")
@@ -319,18 +330,27 @@ def validate_asset_links(
 
     for appearance in visual_bible.appearances:
         _require_ref(characters, appearance.character, "appearance.character")
+    subject_index: dict[str, Mapping[tuple[UUID, int], object]] = {
+        "character": characters,
+        "appearance": appearances,
+        "location": locations,
+        "prop": props,
+    }
     for brief in visual_bible.briefs:
         if brief.subject is not None:
-            subject_index: dict[str, Mapping[tuple[UUID, int], object]] = {
-                "character": characters,
-                "appearance": appearances,
-                "location": locations,
-            }
             _require_ref(subject_index[brief.subject.kind], brief.subject.ref, "brief.subject")
     for variant in visual_bible.variants:
         _require_ref(briefs, variant.brief, "variant.brief")
     for concept in manifest.concepts:
-        _require_ref(briefs, concept.brief, "concept.brief")
+        linked_brief = briefs.get(_version_key(concept.brief))
+        if linked_brief is None:
+            raise ValueError("concept.brief: unresolved")
+        if linked_brief.design is not None:
+            expected_source = "authored" if concept.origin == "artist" else "concept_generated"
+            if concept.source.kind != expected_source:
+                raise ValueError("concept.source: origin_mismatch")
+        elif concept.source.is_concept:
+            raise ValueError("concept.source: legacy_brief")
     for approval in visual_bible.approvals:
         _require_ref(variants, approval.variant, "approval.variant")
     for entry in visual_bible.entries:

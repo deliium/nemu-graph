@@ -114,6 +114,14 @@ two-page v2 authoring fixture with Markdown visual-bible sources lives in
 [tests/fixtures/example-project-v2](tests/fixtures/example-project-v2). The
 format contract is in [docs/project-format.md](docs/project-format.md).
 
+Visual-development runs read explicit concept JSON from `visual_bible/inputs/`
+and imported PNG sheets from `visual_bible/media/` (underscore tree, created by
+the operator — distinct from the artist-authored `visual-bible/` Markdown
+sources). Versioned samples live in
+[tests/fixtures/visual_bible/v1](tests/fixtures/visual_bible/v1); the recipe,
+review commands, and freshness rules are in
+[docs/workflow-runtime.md](docs/workflow-runtime.md#visual-development-v1-07).
+
 ## Development
 
 ```sh

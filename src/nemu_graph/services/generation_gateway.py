@@ -51,6 +51,7 @@ from nemu_graph.generation.stages import (
 )
 from nemu_graph.services.ports import StructuredLLMProvider
 from nemu_graph.services.workflow_effects import (
+    CONCEPT_CACHE_NAMESPACE,
     MAX_EFFECT_PAYLOAD_BYTES,
     STORY_PLAN_CACHE_NAMESPACE,
     AttemptRecord,
@@ -239,7 +240,11 @@ def compute_cache_key(context: GenerationContext) -> str:
         raise ValueError("generation context has no stage input")
     if context.unit is not None:
         payload = {
-            "namespace": STORY_PLAN_CACHE_NAMESPACE,
+            "namespace": (
+                CONCEPT_CACHE_NAMESPACE
+                if context.unit.kind == "concept_brief"
+                else STORY_PLAN_CACHE_NAMESPACE
+            ),
             "contract_version": CONTRACT_VERSION,
             "stage": context.stage,
             "unit_kind": context.unit.kind,
@@ -601,9 +606,7 @@ class StructuredGenerationGateway:
                 )
                 finding = self._finding_record(error)
                 if context.unit is not None:
-                    self._store.record_unit_findings(
-                        context.effect_key, attempt_number, (finding,)
-                    )
+                    self._store.record_unit_findings(context.effect_key, attempt_number, (finding,))
                 _LOGGER.warning(
                     "generation output invalid",
                     extra={

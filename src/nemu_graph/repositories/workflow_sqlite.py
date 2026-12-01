@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+from nemu_graph.domain.concepts import ConceptRegistrationV1, concept_digest
 from nemu_graph.domain.continuity import (
     ContinuityArtifactV1,
     continuity_artifact_digest,
@@ -47,9 +48,19 @@ from nemu_graph.errors import (
     WorkflowBusyError,
     WorkflowConflictError,
 )
+from nemu_graph.repositories.concept_sqlite import (
+    CONCEPT_PROGRESS_TABLES,
+    SQLiteConceptStore,
+    install_concept_schema,
+    read_registration,
+    registration_payload,
+    validate_concept_schema,
+)
 from nemu_graph.repositories.workspace import owned_path
 from nemu_graph.services.workflow_effects import (
+    CONCEPT_EFFECT_BINDING_VERSION,
     CONTINUITY_RECIPE_REVISION,
+    GENERATION_CONCEPT_STORAGE_VERSION,
     GENERATION_CONTINUITY_STORAGE_VERSION,
     GENERATION_LEDGER_STORAGE_VERSION,
     GENERATION_METRICS_STORAGE_VERSION,
@@ -59,6 +70,7 @@ from nemu_graph.services.workflow_effects import (
     MAX_STORY_PLAN_ARTIFACT_BYTES,
     STORAGE_SCHEMA_VERSION,
     AttemptRecord,
+    ConceptRunInputsV1,
     ContinuityRunInputs,
     EffectReceipt,
     GenerationBinding,
@@ -89,6 +101,7 @@ _RUN_SCHEMA_VERSION = 1
 _RUN_SCHEMA_VERSION_STRUCTURED = 2
 _RUN_SCHEMA_VERSION_STORY_PLAN = 3
 _RUN_SCHEMA_VERSION_CONTINUITY = 4
+_RUN_SCHEMA_VERSION_CONCEPT = 5
 
 _EFFECTS_SCHEMA = (
     """
@@ -383,6 +396,8 @@ def _validate_effects_schema(connection: sqlite3.Connection) -> int:
     version = int(row[0])
     if version < 1 or version > STORAGE_SCHEMA_VERSION:
         raise StorageError("workflow effects schema version is unsupported")
+    if version >= GENERATION_CONCEPT_STORAGE_VERSION:
+        validate_concept_schema(connection)
     return version
 
 
@@ -398,6 +413,7 @@ def _initialize_effects(connection: sqlite3.Connection) -> None:
                 *_CONTINUITY_SCHEMA,
             ):
                 connection.execute(statement)
+            install_concept_schema(connection)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -450,6 +466,8 @@ def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
             if version < GENERATION_CONTINUITY_STORAGE_VERSION:
                 for statement in _CONTINUITY_SCHEMA:
                     connection.execute(statement)
+            if version < GENERATION_CONCEPT_STORAGE_VERSION:
+                install_concept_schema(connection)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -513,6 +531,8 @@ def _has_any_progress(connection: sqlite3.Connection, schema_version: int) -> bo
         )
     if schema_version >= GENERATION_CONTINUITY_STORAGE_VERSION:
         query += " UNION ALL SELECT 1 FROM workflow_continuity_publication"
+    if schema_version >= GENERATION_CONCEPT_STORAGE_VERSION:
+        query += "".join(f" UNION ALL SELECT 1 FROM {table}" for table in CONCEPT_PROGRESS_TABLES)
     try:
         return connection.execute(query + " LIMIT 1").fetchone() is not None
     except sqlite3.Error:
@@ -536,6 +556,23 @@ class _RunStore:
         self._connection = connection
 
     def get(self, run_id: UUID) -> StartWorkflow | None:
+        request = self._get_request(run_id)
+        if request is not None and request.concept is not None:
+            if _validate_effects_schema(self._connection) < GENERATION_CONCEPT_STORAGE_VERSION:
+                raise StorageError("concept run uses an unsupported storage version")
+            binding = _GenerationStore(
+                self._connection, enabled=True, has_concepts=True
+            ).get_binding(run_id)
+            if (
+                binding is None
+                or binding.schema_version != CONCEPT_EFFECT_BINDING_VERSION
+                or binding.source_sha256 != request.concept.input_sha256
+            ):
+                raise StorageError("concept run generation binding is missing or invalid")
+            read_registration(self._connection, request)
+        return request
+
+    def _get_request(self, run_id: UUID) -> StartWorkflow | None:
         try:
             row = self._connection.execute(
                 "SELECT request_json FROM workflow_run WHERE run_id = ?",
@@ -545,13 +582,41 @@ class _RunStore:
             raise StorageError("workflow run could not be read") from None
         if row is None:
             return None
-        return _decode_request(bytes(row["request_json"]))
+        if not isinstance(row["request_json"], bytes):
+            raise StorageError("workflow run request is corrupt")
+        request = _decode_request(row["request_json"])
+        if request.run_id != run_id:
+            raise StorageError("workflow run identifier does not match its request")
+        return request
 
-    def register(self, request: StartWorkflow, *, binding: GenerationBinding | None = None) -> None:
+    def register(
+        self,
+        request: StartWorkflow,
+        *,
+        binding: GenerationBinding | None = None,
+        concept: ConceptRegistrationV1 | None = None,
+    ) -> None:
         if binding is not None and (
             binding.run_id != request.run_id or binding.generation_mode != request.generation_mode
         ):
             raise StorageError("generation binding does not match the run")
+        is_concept = request.concept is not None
+        concept_payload = None
+        if is_concept:
+            if (
+                binding is None
+                or request.concept is None
+                or binding.source_sha256 != request.concept.input_sha256
+                or _validate_effects_schema(self._connection) < GENERATION_CONCEPT_STORAGE_VERSION
+            ):
+                raise StorageError("concept run requires a matching generation binding and storage")
+            if concept is not None:
+                try:
+                    concept_payload = registration_payload(request, concept)
+                except ValueError:
+                    raise InvalidDataError("concept registration does not match the run") from None
+        elif concept is not None:
+            raise InvalidDataError("concept registration requires visual development")
         encoded = canonical_json_bytes(_request_payload(request))
         try:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -564,13 +629,21 @@ class _RunStore:
                     if bytes(row["request_json"]) != encoded:
                         raise WorkflowConflictError("workflow run inputs conflict")
                     if binding is not None:
-                        existing = _GenerationStore(self._connection, enabled=True).get_binding(
-                            request.run_id
-                        )
+                        existing = _GenerationStore(
+                            self._connection, enabled=True, has_concepts=is_concept
+                        ).get_binding(request.run_id)
                         if existing != binding:
                             raise WorkflowConflictError("workflow generation inputs conflict")
+                    if is_concept:
+                        stored = read_registration(self._connection, request)
+                        if concept is not None and stored != concept:
+                            raise WorkflowConflictError(
+                                "concept registration conflicts with stored data"
+                            )
                     self._connection.rollback()
                     return
+                if is_concept and concept_payload is None:
+                    raise InvalidDataError("concept registration requires a seed")
                 self._connection.execute(
                     "INSERT INTO workflow_run (run_id, schema_version, project_id, "
                     "chapter_id, revision_id, mode, develop_concept, "
@@ -590,7 +663,14 @@ class _RunStore:
                     ),
                 )
                 if binding is not None:
-                    _GenerationStore(self._connection, enabled=True)._bind(binding)
+                    _GenerationStore(self._connection, enabled=True, has_concepts=is_concept)._bind(
+                        binding
+                    )
+                if concept_payload is not None:
+                    self._connection.execute(
+                        "INSERT INTO workflow_concept_input VALUES (?,?,?)",
+                        (str(request.run_id), concept_digest(concept_payload), concept_payload),
+                    )
                 self._connection.commit()
             except BaseException:
                 try:
@@ -733,12 +813,14 @@ class _GenerationStore:
         has_stage_start: bool = False,
         has_metrics: bool = False,
         has_units: bool = False,
+        has_concepts: bool = False,
     ) -> None:
         self._connection = connection
         self._enabled = enabled
         self._has_stage_start = has_stage_start
         self._has_metrics = has_metrics
         self._has_units = has_units
+        self._has_concepts = has_concepts
 
     def get_stage_start(self, effect_key: str) -> GenerationStageStart | None:
         if not self._has_stage_start:
@@ -751,7 +833,7 @@ class _GenerationStore:
         if row is None:
             return None
         try:
-            return GenerationStageStart(
+            record = GenerationStageStart(
                 effect_key=str(row["effect_key"]),
                 run_id=canonical_uuid(str(row["run_id"])),
                 stage=cast(Stage, row["stage"]),
@@ -759,6 +841,8 @@ class _GenerationStore:
                 deadline_at=str(row["deadline_at"]),
                 unit_slot=int(row["unit_slot"]),
             )
+            self._validate_concept_stage(record)
+            return record
         except (InvalidDataError, ValueError):
             raise StorageError("generation stage start is corrupt") from None
 
@@ -766,6 +850,7 @@ class _GenerationStore:
         if not self._has_stage_start:
             raise StorageError("generation stage storage is unavailable")
         with self._generation_transaction():
+            self._validate_concept_stage(record)
             self._connection.execute(
                 "INSERT INTO workflow_generation_stage_start "
                 "(effect_key, run_id, stage, unit_slot, started_at, deadline_at) "
@@ -780,6 +865,15 @@ class _GenerationStore:
                 ),
             )
 
+    def _validate_concept_stage(self, record: GenerationStageStart) -> None:
+        if record.stage != "concept_brief":
+            return
+        if not self._has_concepts:
+            raise StorageError("concept generation stage requires version 7 storage")
+        unit = self.get_unit(record.run_id, record.stage, record.unit_slot)
+        if unit is None or unit.effect_key != record.effect_key:
+            raise StorageError("concept generation stage does not match its unit")
+
     def get_binding(self, run_id: UUID) -> GenerationBinding | None:
         if not self._enabled:
             return None
@@ -791,7 +885,10 @@ class _GenerationStore:
         )
         if row is None:
             return None
-        return self._binding(row)
+        binding = self._binding(row)
+        if binding.generation_mode == "visual-development" and not self._has_concepts:
+            raise StorageError("concept generation binding uses an unsupported storage version")
+        return binding
 
     def bind(self, binding: GenerationBinding) -> GenerationBinding:
         with self._generation_transaction():
@@ -803,7 +900,7 @@ class _GenerationStore:
             if existing != binding:
                 raise StorageError("generation binding conflicts with stored data")
             return existing
-        if _RunStore(self._connection).get(binding.run_id) is None:
+        if _RunStore(self._connection)._get_request(binding.run_id) is None:
             raise StorageError("generation run is not registered")
         self._connection.execute(
             "INSERT INTO workflow_generation_binding (run_id, schema_version, "
@@ -1208,6 +1305,7 @@ class _GenerationStore:
         if not self._has_units:
             raise StorageError("story plan unit storage is unavailable")
         with self._generation_transaction():
+            self._validate_unit_scope(record)
             row = self._fetch(
                 _UNIT_COLUMNS + " WHERE effect_key = ? OR (run_id = ? AND graph_stage = ? "
                 "AND unit_slot = ?)",
@@ -1223,12 +1321,6 @@ class _GenerationStore:
                 if existing != record:
                     raise StorageError("story plan unit conflicts with stored data")
                 return existing
-            run_row = self._connection.execute(
-                "SELECT revision_id FROM workflow_run WHERE run_id = ?",
-                (str(record.run_id),),
-            ).fetchone()
-            if run_row is None:
-                raise StorageError("story plan unit run is not registered")
             self._connection.execute(
                 "INSERT INTO workflow_story_plan_unit (run_id, graph_stage, unit_slot, "
                 "kind, effect_key, cache_key, input_digest, source_digest, spec_digest, "
@@ -1341,7 +1433,7 @@ class _GenerationStore:
 
     def _unit(self, row: sqlite3.Row) -> GenerationUnitRecord:
         try:
-            return GenerationUnitRecord(
+            record = GenerationUnitRecord(
                 run_id=canonical_uuid(str(row["run_id"])),
                 graph_stage=cast(Stage, str(row["graph_stage"])),
                 slot=int(row["unit_slot"]),
@@ -1354,8 +1446,36 @@ class _GenerationStore:
                 input_digests=tuple(_string_list(bytes(row["input_digests"]))),
                 coordinates=tuple(_coordinate_list(bytes(row["coordinates"]))),
             )
+            self._validate_unit_scope(record)
+            return record
         except (InvalidDataError, ValueError, KeyError):
             raise StorageError("story plan unit is corrupt") from None
+
+    def _validate_unit_scope(self, record: GenerationUnitRecord) -> None:
+        store = _RunStore(self._connection)
+        request = store._get_request(record.run_id)
+        if request is None:
+            raise StorageError("generation unit run is not registered")
+        if request.generation_mode == "story-plan" and record.kind in ("segmentation", "scene"):
+            stage = "script_parse" if record.kind == "segmentation" else "narrative_plan"
+            if record.graph_stage != stage:
+                raise StorageError("story plan unit stage does not match its kind")
+            return
+        if request.concept is None or not self._has_concepts or record.kind != "concept_brief":
+            raise StorageError("generation unit does not match its run recipe")
+        concept_store = SQLiteConceptStore(
+            self._connection, store.get, enabled=True, writable=False
+        )
+        registered = concept_store.get_round_input(record.run_id, record.slot - 1)
+        if (
+            registered is None
+            or registered.projection_sha256 != record.input_digest
+            or registered.schema_sha256 != record.spec_digest
+            or registered.effect_key != record.effect_key
+            or registered.cache_key != record.cache_key
+            or request.concept.story_plan_id != record.source_digest
+        ):
+            raise StorageError("concept unit does not match the registered round input")
 
     def _require_enabled(self) -> None:
         if not self._enabled:
@@ -2019,8 +2139,13 @@ class WorkflowSession:
     generation_store: _GenerationStore
     story_plan_store: _StoryPlanStore
     continuity_store: _ContinuityStore
+    concept_store: SQLiteConceptStore
     checkpointer: Any
     state: WorkflowStorageState
+
+    @property
+    def concept_media_cache(self) -> SQLiteConceptStore:
+        return self.concept_store
 
 
 def _request_payload(request: StartWorkflow) -> dict[str, object]:
@@ -2055,6 +2180,12 @@ def _request_payload(request: StartWorkflow) -> dict[str, object]:
             "catalog_sha256": inputs.catalog_sha256,
             "recipe_version": inputs.recipe_version,
         }
+    elif request.generation_mode == "visual-development":
+        if request.concept is None:
+            raise InvalidDataError("concept inputs are missing")
+        payload["schema_version"] = _RUN_SCHEMA_VERSION_CONCEPT
+        payload["generation_mode"] = request.generation_mode
+        payload["concept"] = request.concept.model_dump(mode="json")
     elif request.generation_mode != "offline":
         payload["schema_version"] = _RUN_SCHEMA_VERSION_STRUCTURED
         payload["generation_mode"] = request.generation_mode
@@ -2069,6 +2200,7 @@ def _decode_request(data: bytes) -> StartWorkflow:
         _RUN_SCHEMA_VERSION_STRUCTURED,
         _RUN_SCHEMA_VERSION_STORY_PLAN,
         _RUN_SCHEMA_VERSION_CONTINUITY,
+        _RUN_SCHEMA_VERSION_CONCEPT,
     ):
         raise StorageError("workflow run schema version is unsupported")
     try:
@@ -2091,7 +2223,14 @@ def _decode_request(data: bytes) -> StartWorkflow:
                 catalog_sha256=str(raw_continuity["catalog_sha256"]),
                 recipe_version=int(raw_continuity["recipe_version"]),
             )
-        return StartWorkflow(
+        concept = None
+        if version == _RUN_SCHEMA_VERSION_CONCEPT:
+            if type(version) is not int or payload.get("generation_mode") != "visual-development":
+                raise StorageError("visual-development registry request is invalid")
+            concept = ConceptRunInputsV1.model_validate(payload.get("concept"))
+        elif payload.get("generation_mode") == "visual-development" or "concept" in payload:
+            raise StorageError("visual development requires a version 5 registry request")
+        request = StartWorkflow(
             run_id=canonical_uuid(payload["run_id"]),
             project_id=canonical_uuid(payload["project_id"]),
             chapter_id=canonical_uuid(payload["chapter_id"]),
@@ -2105,7 +2244,11 @@ def _decode_request(data: bytes) -> StartWorkflow:
             ),
             story_options=options,
             continuity=continuity,
+            concept=concept,
         )
+        if concept is not None and canonical_json_bytes(_request_payload(request)) != data:
+            raise StorageError("visual-development registry request is not canonical")
+        return request
     except (KeyError, InvalidDataError, TypeError, ValueError):
         raise StorageError("workflow run inputs are invalid") from None
 
@@ -2187,8 +2330,9 @@ class WorkflowRuntimeRepository:
             if migrate:
                 effects_schema_version = _migrate_effects(effects, effects_schema_version)
             saver = None if checkpoints is None else self._checkpointer_factory(checkpoints)
+            run_store = _RunStore(effects)
             session = WorkflowSession(
-                run_store=_RunStore(effects),
+                run_store=run_store,
                 effect_store=_EffectStore(effects),
                 generation_store=_GenerationStore(
                     effects,
@@ -2196,12 +2340,19 @@ class WorkflowRuntimeRepository:
                     has_stage_start=effects_schema_version >= GENERATION_STAGE_STORAGE_VERSION,
                     has_metrics=effects_schema_version >= GENERATION_METRICS_STORAGE_VERSION,
                     has_units=effects_schema_version >= GENERATION_STORY_PLAN_STORAGE_VERSION,
+                    has_concepts=effects_schema_version >= GENERATION_CONCEPT_STORAGE_VERSION,
                 ),
                 story_plan_store=_StoryPlanStore(effects, writable=True),
                 continuity_store=_ContinuityStore(
                     effects,
                     writable=True,
                     enabled=effects_schema_version >= GENERATION_CONTINUITY_STORAGE_VERSION,
+                ),
+                concept_store=SQLiteConceptStore(
+                    effects,
+                    run_store.get,
+                    enabled=effects_schema_version >= GENERATION_CONCEPT_STORAGE_VERSION,
+                    writable=True,
                 ),
                 checkpointer=saver,
                 state=WorkflowStorageState(
@@ -2230,9 +2381,7 @@ class WorkflowRuntimeRepository:
             _release_gate(gate)
 
     @contextmanager
-    def open_continuity_read(self) -> Iterator[_ContinuityStore]:
-        """Open continuity storage read-only; no gate, saver, or migration."""
-
+    def _open_effects_read(self) -> Iterator[tuple[sqlite3.Connection, int]]:
         effects_size = _file_size(self._paths.effects)
         if effects_size is None or effects_size == 0:
             raise NotFoundError("workflow run not found")
@@ -2249,11 +2398,7 @@ class WorkflowRuntimeRepository:
             raise StorageError("workflow storage could not be opened") from None
         try:
             version = _validate_effects_schema(connection)
-            yield _ContinuityStore(
-                connection,
-                writable=False,
-                enabled=version >= GENERATION_CONTINUITY_STORAGE_VERSION,
-            )
+            yield connection, version
         finally:
             try:
                 connection.close()
@@ -2261,33 +2406,51 @@ class WorkflowRuntimeRepository:
                 pass
 
     @contextmanager
-    def open_story_plan_read(self) -> Iterator[_StoryPlanStore]:
-        """Open effects storage read-only; no gate, saver, or provider is needed."""
+    def open_concept_read(self) -> Iterator[SQLiteConceptStore]:
+        """Inspect committed concept data independently of the saver."""
 
-        effects_size = _file_size(self._paths.effects)
-        if effects_size is None or effects_size == 0:
-            raise NotFoundError("workflow run not found")
-        try:
-            connection = sqlite3.connect(
-                f"file:{self._paths.effects}?mode=ro",
-                uri=True,
-                isolation_level=None,
-                timeout=_DATABASE_TIMEOUT_MS / 1000,
+        with self._open_effects_read() as (connection, version):
+            yield SQLiteConceptStore(
+                connection,
+                _RunStore(connection).get,
+                enabled=version >= GENERATION_CONCEPT_STORAGE_VERSION,
+                writable=False,
             )
-            connection.row_factory = sqlite3.Row
-            connection.execute(f"PRAGMA busy_timeout = {_DATABASE_TIMEOUT_MS}")
-        except sqlite3.Error:
-            raise StorageError("workflow storage could not be opened") from None
+
+    @contextmanager
+    def open_visual_write(self) -> Iterator[SQLiteConceptStore]:
+        """Publish derived overlays under the project gate without opening the saver."""
+        gate = _acquire_gate(self._paths.gate, create=False)
+        connection: sqlite3.Connection | None = None
         try:
-            version = _validate_effects_schema(connection)
+            connection = _connect(self._paths.effects)
+            version = _migrate_effects(connection, _validate_effects_schema(connection))
+            yield SQLiteConceptStore(
+                connection,
+                _RunStore(connection).get,
+                enabled=version >= GENERATION_CONCEPT_STORAGE_VERSION,
+                writable=True,
+            )
+        finally:
+            if connection is not None:
+                connection.close()
+            _release_gate(gate)
+
+    @contextmanager
+    def open_continuity_read(self) -> Iterator[_ContinuityStore]:
+        with self._open_effects_read() as (connection, version):
+            yield _ContinuityStore(
+                connection,
+                writable=False,
+                enabled=version >= GENERATION_CONTINUITY_STORAGE_VERSION,
+            )
+
+    @contextmanager
+    def open_story_plan_read(self) -> Iterator[_StoryPlanStore]:
+        with self._open_effects_read() as (connection, version):
             if version < GENERATION_STORY_PLAN_STORAGE_VERSION:
                 raise StorageError("workflow effects schema version is unsupported")
             yield _StoryPlanStore(connection, writable=False)
-        finally:
-            try:
-                connection.close()
-            except sqlite3.Error:
-                pass
 
 
 def _default_checkpointer(connection: sqlite3.Connection) -> Any:

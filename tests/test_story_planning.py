@@ -130,13 +130,10 @@ def test_oversized_unit_fails_without_truncation(tmp_path: Path) -> None:
 
 
 def test_explicit_mode_has_no_segmentation_unit() -> None:
-    parsed = parse_chapter_markdown(
-        fixture_raw(), StoryPlanOptions(boundary_mode="explicit")
-    )
+    parsed = parse_chapter_markdown(fixture_raw(), StoryPlanOptions(boundary_mode="explicit"))
     assert all(segment.deterministic for segment in parsed.segments)
     assert (
-        build_segmentation_unit(parsed, parsed.segments[0], ordinal=1, input_ceiling=4096)
-        is None
+        build_segmentation_unit(parsed, parsed.segments[0], ordinal=1, input_ceiling=4096) is None
     )
 
 
@@ -156,7 +153,8 @@ def test_dropped_dialogue_and_local_id_errors(tmp_path: Path) -> None:
     )
 
     beats = tuple(
-        {"event_ids": [local]} for local in range(1, segment.event_count + 1)
+        {"event_ids": [local]}
+        for local in range(1, segment.event_count + 1)
         if local != dialogue_local
     )
     with pytest.raises(StageValidationError) as caught:
@@ -189,9 +187,7 @@ def test_dialogue_rewrite_is_rejected(tmp_path: Path) -> None:
     segment = parsed.segments[0]
     draft = ScenePlanDraftV1(
         schema_version=1,
-        beats=tuple(
-            {"event_ids": [local]} for local in range(1, segment.event_count + 1)
-        ),
+        beats=tuple({"event_ids": [local]} for local in range(1, segment.event_count + 1)),
         dialogue="rewritten line",
     )
     with pytest.raises(StageValidationError) as caught:
@@ -288,15 +284,11 @@ def test_allocation_is_deterministic_and_respects_caps() -> None:
 
     default = build(4)
     repeated = build(4)
-    assert [page.beat_ids for page in default.pages] == [
-        page.beat_ids for page in repeated.pages
-    ]
+    assert [page.beat_ids for page in default.pages] == [page.beat_ids for page in repeated.pages]
     assert len(default.pages) == 3
 
     larger = build(10)
-    assert [page.beat_ids for page in larger.pages] == [
-        page.beat_ids for page in default.pages
-    ]
+    assert [page.beat_ids for page in larger.pages] == [page.beat_ids for page in default.pages]
 
 
 def test_placed_reveal_is_recorded_at_a_page_start() -> None:
@@ -332,15 +324,12 @@ def test_placed_reveal_is_recorded_at_a_page_start() -> None:
 
 
 def test_duplicate_scene_content_gets_distinct_occurrence_ids() -> None:
-    raw = (
-        b"same line\n\n## Scene: One\nsame line\n\n## Scene: Two\nsame line\n"
-    )
+    raw = b"same line\n\n## Scene: One\nsame line\n\n## Scene: Two\nsame line\n"
     parsed = parse_chapter_markdown(raw, StoryPlanOptions())
     decisions = []
     for segment in parsed.segments:
         beats = tuple(
-            BeatDecision(local_event_ids=(local,))
-            for local in range(1, segment.event_count + 1)
+            BeatDecision(local_event_ids=(local,)) for local in range(1, segment.event_count + 1)
         )
         decisions.append(SceneDecisionResult(segment, SceneDecisionV1(beats=beats)))
     plan = assemble_story_plan(
@@ -361,8 +350,7 @@ def test_assembled_plan_keeps_dialogue_and_visual_evidence() -> None:
     decisions = []
     for segment in parsed.segments:
         beats = tuple(
-            BeatDecision(local_event_ids=(local,))
-            for local in range(1, segment.event_count + 1)
+            BeatDecision(local_event_ids=(local,)) for local in range(1, segment.event_count + 1)
         )
         decisions.append(SceneDecisionResult(segment, SceneDecisionV1(beats=beats)))
     plan = assemble_story_plan(
@@ -379,9 +367,7 @@ def test_assembled_plan_keeps_dialogue_and_visual_evidence() -> None:
         "The rain answers for her.",
         "「また明日」",
     ]
-    assert ("character", "Aoi") in {
-        (item.kind, item.label) for item in plan.visual_requirements
-    }
+    assert ("character", "Aoi") in {(item.kind, item.label) for item in plan.visual_requirements}
     for item in plan.visual_requirements:
         assert item.source_event_ids
         assert max(item.source_event_ids) <= len(plan.events)

@@ -146,16 +146,12 @@ def _normalize_segmentation(draft: object, stage_input: StageInput) -> Segmentat
         ranges.append(SegmentationRange(start_event=item.start_event, end_event=item.end_event))
         expected = item.end_event + 1
     if expected != count + 1:
-        raise StageValidationError(
-            "incomplete_segmentation_coverage", event_ids=(expected,)
-        )
+        raise StageValidationError("incomplete_segmentation_coverage", event_ids=(expected,))
     for event_id in parsed.ambiguous:
         if event_id > count:
             raise StageValidationError("unknown_event_reference", event_ids=(event_id,))
     if parsed.ambiguous:
-        raise StageValidationError(
-            "ambiguous_segmentation", event_ids=tuple(parsed.ambiguous)
-        )
+        raise StageValidationError("ambiguous_segmentation", event_ids=tuple(parsed.ambiguous))
     return SegmentationDecisionV1(ranges=tuple(ranges))
 
 
@@ -319,9 +315,7 @@ def _validate_normalized_segmentation(output: BaseModel, stage_input: StageInput
     if expected != count + 1:
         raise StageValidationError("incomplete_segmentation_coverage")
     if output.ambiguous:
-        raise StageValidationError(
-            "ambiguous_segmentation", event_ids=tuple(output.ambiguous)
-        )
+        raise StageValidationError("ambiguous_segmentation", event_ids=tuple(output.ambiguous))
 
 
 def _validate_normalized_scene(output: BaseModel, stage_input: StageInput) -> None:
@@ -346,9 +340,7 @@ def _validate_normalized_scene(output: BaseModel, stage_input: StageInput) -> No
             raise StageValidationError("beat_projection_mismatch")
         for previous, current in zip(ids, ids[1:], strict=False):
             if current <= previous:
-                raise StageValidationError(
-                    "beat_projection_mismatch", event_ids=(current,)
-                )
+                raise StageValidationError("beat_projection_mismatch", event_ids=(current,))
         if ids[-1] > count:
             raise StageValidationError("unknown_event_reference", event_ids=(ids[-1],))
         expected = ids[-1] + 1
@@ -367,9 +359,7 @@ def _validate_normalized_scene(output: BaseModel, stage_input: StageInput) -> No
             raise StageValidationError("unknown_event_reference", event_ids=tuple(ids))
         if mention.catalog_ref is not None:
             if not _fact_matches_values(facts, mention.kind, mention.label, mention.catalog_ref):
-                raise StageValidationError(
-                    "unsupported_assumption", event_ids=tuple(ids)
-                )
+                raise StageValidationError("unsupported_assumption", event_ids=tuple(ids))
         elif not all(_literal_in_event(mention.label, events[event_id - 1]) for event_id in ids):
             raise StageValidationError("unsupported_assumption", event_ids=tuple(ids))
     for event_id in output.speech_event_ids:

@@ -19,6 +19,14 @@ from nemu_graph.domain.assets import (
     CatalogBlobRef,
     validate_asset_links,
 )
+from nemu_graph.domain.concepts import (
+    ConceptApprovalPublication,
+    active_entries,
+    approval_revision_id,
+    logical_slot,
+    managed_approval_entries,
+    version_key,
+)
 from nemu_graph.domain.editor_map import (
     EditorMap,
     validate_editor_map,
@@ -40,7 +48,7 @@ from nemu_graph.domain.revision_bundle import (
 )
 from nemu_graph.domain.revisions import ArtifactRef, ProjectDescriptor, RevisionManifest
 from nemu_graph.domain.storyboard import Storyboard
-from nemu_graph.domain.values import RevisionOrigin
+from nemu_graph.domain.values import RevisionOrigin, SourceProvenance, VersionRef
 from nemu_graph.domain.visual_bible import (
     AppearanceVariant,
     Character,
@@ -48,6 +56,7 @@ from nemu_graph.domain.visual_bible import (
     DesignApproval,
     DesignVariant,
     Location,
+    Prop,
     SourceRecord,
     VisualBibleEntry,
 )
@@ -93,6 +102,7 @@ type CatalogRecord = (
     Character
     | AppearanceVariant
     | Location
+    | Prop
     | ConceptBrief
     | DesignVariant
     | DesignApproval
@@ -720,6 +730,7 @@ class SQLiteProjectStore:
         origin: RevisionOrigin,
         reviews: Sequence[ReviewDecision],
         verifier: ArtifactVerifier,
+        concept_approval: ConceptApprovalPublication | None,
     ) -> Revision:
         try:
             project = _as_project(validated_for_write(project))
@@ -820,6 +831,7 @@ class SQLiteProjectStore:
                     parent_bundle,
                     origin,
                     verifier,
+                    concept_approval,
                 )
 
                 self._revision_directory(revision_id)
@@ -861,6 +873,7 @@ class SQLiteProjectStore:
         parent: _StoredBundle | None,
         origin: RevisionOrigin,
         verifier: ArtifactVerifier,
+        concept_approval: ConceptApprovalPublication | None,
     ) -> None:
         parent_assets = None if parent is None else parent.assets
         parent_editor = None if parent is None else parent.editor_map
@@ -875,6 +888,7 @@ class SQLiteProjectStore:
             validate_editor_map(project, assets, editor_map)
             validate_editor_transition(project, assets, parent_editor, editor_map, origin)
             _validate_cumulative_assets(parent_assets, assets)
+            _validate_concept_publication(parent_assets, assets, revision, concept_approval)
             self._validate_sources(parent_assets, assets)
             self._verify_assets(parent_assets, assets, editor_map, verifier)
             self._check_working_files(parent_editor, editor_map)
@@ -1080,6 +1094,7 @@ class _SQLiteProjectRevisionTransaction:
         *,
         origin: RevisionOrigin,
         reviews: Sequence[ReviewDecision] = (),
+        concept_approval: ConceptApprovalPublication | None = None,
     ) -> Revision:
         return self._store._commit_project(
             self._expected_head,
@@ -1090,6 +1105,7 @@ class _SQLiteProjectRevisionTransaction:
             origin,
             reviews,
             self._verifier,
+            concept_approval,
         )
 
 
@@ -1138,6 +1154,7 @@ def _catalog_collections(
         ("character", bible.characters),
         ("appearance", bible.appearances),
         ("location", bible.locations),
+        ("prop", bible.props),
         ("brief", bible.briefs),
         ("variant", bible.variants),
         ("approval", bible.approvals),
@@ -1171,6 +1188,81 @@ def _catalog_record(
     return None
 
 
+def _entry_ref(entry: VisualBibleEntry) -> VersionRef:
+    return VersionRef(id=entry.id, version=entry.version)
+
+
+def _validate_concept_publication(
+    parent: AssetManifest | None,
+    child: AssetManifest,
+    revision: Revision,
+    authorization: ConceptApprovalPublication | None,
+) -> None:
+    old_entries = () if parent is None else parent.visual_bible.entries
+    new_entries = child.visual_bible.entries
+    managed = managed_approval_entries(child)
+    managed_slots = {logical_slot(entry.subject).model_dump_json() for entry in managed}
+    before = {
+        logical_slot(entry.subject).model_dump_json(): entry
+        for entry in active_entries(old_entries)
+    }
+    after = {
+        logical_slot(entry.subject).model_dump_json(): entry
+        for entry in active_entries(new_entries)
+    }
+    changes = [key for key in managed_slots if before.get(key) != after.get(key)]
+    old_versions = {(entry.id, entry.version) for entry in old_entries}
+    added_managed = [entry for entry in managed if (entry.id, entry.version) not in old_versions]
+    if not changes and not added_managed:
+        if authorization is not None:
+            raise ValueError("concept approval authorization did not publish a design")
+        return
+    if (
+        authorization is None
+        or revision.origin != "artist"
+        or revision.revision_id != approval_revision_id(authorization.decision_id)
+        or len(changes) != 1
+        or len(added_managed) != 1
+        or revision.reviews
+    ):
+        raise ValueError("managed concept approval requires exact authorization")
+    slot = changes[0]
+    added = added_managed[0]
+    prior = before.get(slot)
+    expected_prior = None if prior is None else _entry_ref(prior)
+    previous_version = max(
+        (entry.version for entry in old_entries if entry.id == added.id), default=0
+    )
+    if (
+        after.get(slot) != added
+        or authorization.old_entry != expected_prior
+        or authorization.new_entry != _entry_ref(added)
+        or added.source != SourceProvenance(kind="authored")
+        or (prior is not None and added.id != prior.id)
+        or added.version != previous_version + 1
+        or added.approval != VersionRef(id=authorization.decision_id, version=1)
+    ):
+        raise ValueError("concept approval version does not match the authorization")
+    assert added.approval is not None
+    approval = next(
+        item
+        for item in child.visual_bible.approvals
+        if (item.id, item.version) == version_key(added.approval)
+    )
+    if (
+        approval.variant != authorization.variant
+        or approval.source != SourceProvenance(kind="authored")
+        or (
+            parent is not None
+            and any(
+                item.id == approval.id or item.variant == approval.variant
+                for item in parent.visual_bible.approvals
+            )
+        )
+    ):
+        raise ValueError("concept approval must introduce a new human decision")
+
+
 def _validate_cumulative_assets(
     parent: AssetManifest | None,
     child: AssetManifest,
@@ -1189,6 +1281,7 @@ def _validate_cumulative_assets(
         ("characters", parent.visual_bible.characters, child.visual_bible.characters),
         ("appearances", parent.visual_bible.appearances, child.visual_bible.appearances),
         ("locations", parent.visual_bible.locations, child.visual_bible.locations),
+        ("props", parent.visual_bible.props, child.visual_bible.props),
         ("briefs", parent.visual_bible.briefs, child.visual_bible.briefs),
         ("variants", parent.visual_bible.variants, child.visual_bible.variants),
         ("approvals", parent.visual_bible.approvals, child.visual_bible.approvals),

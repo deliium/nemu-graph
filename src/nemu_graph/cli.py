@@ -29,15 +29,23 @@ from nemu_graph.settings import load_settings
 from nemu_graph.transport.workflow_runtime import (
     ApprovalResume,
     CancellationToken,
+    ConceptStartOptions,
     ContinueRun,
     StartWorkflow,
     StoryPlanOptions,
+    VisualSelector,
     WorkflowStatus,
     WorkflowUsage,
     build_continuity_run_inputs,
     open_workflow_service,
+    publish_visual_context,
+    read_concept_command,
+    read_concept_media,
+    read_concept_package,
     read_continuity,
     read_story_plan,
+    read_visual_freshness,
+    start_concept_workflow,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.cli")
@@ -47,6 +55,9 @@ _VALIDATION_CODES = frozenset(
         "invalid_data",
         "not_found",
         "workflow_conflict",
+        "concept_media_required",
+        "concept_revision_limit",
+        "concept_ancestry_unverified",
         "story_plan_not_ready",
         "continuity_not_ready",
         "continuity_output_limit",
@@ -107,7 +118,7 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     )
     start.add_argument(
         "--generation",
-        choices=("offline", "structured", "story-plan", "visual-continuity"),
+        choices=("offline", "structured", "story-plan", "visual-continuity", "visual-development"),
         default="offline",
         help=(
             "offline stubs, bounded structured LLM stages, a planning-only story plan, "
@@ -160,6 +171,53 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
         metavar="PATH",
         help="explicit dotenv file for structured provider settings",
     )
+    start.add_argument("--story-plan-id", metavar="SHA256")
+    start.add_argument("--concept-input", metavar="PATH")
+    start.add_argument("--planner", choices=("structured", "fixture"))
+    start.add_argument("--media", choices=("artist", "fixture"))
+    start.add_argument("--fixture-replies", metavar="PATH")
+    start.add_argument("--media-input", metavar="PATH")
+    start.add_argument("--concept-input-sha256", metavar="SHA256")
+    start.add_argument("--fixture-replies-sha256", metavar="SHA256")
+    start.add_argument("--media-input-sha256", metavar="SHA256")
+
+    concepts = commands.add_parser("concepts", help="compare immutable concept alternatives")
+    concepts.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    concepts.add_argument("run_id", metavar="RUN_ID")
+    concepts.add_argument("--round", type=int, choices=(0, 1, 2))
+    concepts.add_argument("--visual-revision", metavar="UUID")
+
+    media = commands.add_parser("concept-media", help="read an exact PNG on stdout")
+    media.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    media.add_argument("run_id", metavar="RUN_ID")
+    media.add_argument("--round", type=int, choices=(0, 1, 2), required=True)
+    media.add_argument("--asset", required=True, metavar="UUID")
+    media.add_argument("--asset-version", type=int, required=True, metavar="N")
+
+    decide = commands.add_parser("concept-decide", help="apply an explicit human review decision")
+    decide.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    decide.add_argument("run_id", metavar="RUN_ID")
+    decide.add_argument("--interrupt-id", required=True, metavar="ID")
+    decide.add_argument("--decision-file", required=True, metavar="PATH")
+    decide.add_argument("--env-file", type=Path, metavar="PATH")
+
+    visual = commands.add_parser(
+        "visual-context", help="project approved design guidance over continuity"
+    )
+    visual.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    visual.add_argument("run_id", metavar="CONTINUITY_RUN_ID")
+    visual.add_argument("--visual-revision", required=True, metavar="UUID")
+    selection = visual.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--panel", metavar="UUID")
+    selection.add_argument("--scene", metavar="ID")
+    visual.add_argument("--prop-bindings", metavar="PATH")
+    visual.add_argument("--include-references", action="store_true")
+    visual.add_argument("--fixture-render", action="store_true")
+
+    freshness = commands.add_parser("visual-freshness", help="check exact visual dependency pins")
+    freshness.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    freshness.add_argument("artifact_id", metavar="ARTIFACT_SHA256")
+    freshness.add_argument("--against", required=True, metavar="UUID")
 
     status = commands.add_parser("status", help="inspect a workflow run")
     status.add_argument("--project-root", type=Path, required=True, metavar="PATH")
@@ -415,6 +473,45 @@ def _cancelled(log_level: str) -> int:
     return 130
 
 
+def _start_concept(args: argparse.Namespace, token: CancellationToken) -> int:
+    if (
+        args.mode != "structural"
+        or args.concept
+        or args.require_concept_approval
+        or args.script_path is not None
+        or not args.story_plan_id
+        or not args.planner
+        or not args.media
+    ):
+        raise InvalidDataError(
+            "visual development requires structural mode and explicit concept selectors"
+        )
+    options = ConceptStartOptions(
+        run_id=_uuid(args.run_id),
+        project_id=_uuid(args.project_id),
+        chapter_id=_uuid(args.chapter_id),
+        revision_id=_uuid(args.revision_id),
+        story_plan_id=args.story_plan_id,
+        planner=args.planner,
+        media=args.media,
+        concept_input=args.concept_input,
+        fixture_replies=args.fixture_replies,
+        media_input=args.media_input,
+        retry_budget=args.retry_budget,
+        expected_input_sha256=args.concept_input_sha256,
+        expected_fixture_sha256=args.fixture_replies_sha256,
+        expected_media_sha256=args.media_input_sha256,
+    )
+    service = open_workflow_service(args.project_root, env_file=args.env_file)
+    status = start_concept_workflow(args.project_root, options, service, cancellation=token)
+    if token.is_cancelled():
+        return _cancelled(args.log_level)
+    _emit_status(status)
+    if status.status == "failed":
+        return 2 if status.error_code in _VALIDATION_CODES else 1
+    return 0
+
+
 def _workflow(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     if args.workflow_command is None:
@@ -453,6 +550,23 @@ def _workflow(args: argparse.Namespace) -> int:
                 or args.max_pages is not None
             ):
                 raise InvalidDataError("story plan options require --generation story-plan")
+            if args.generation == "visual-development":
+                return _start_concept(args, token)
+            if any(
+                getattr(args, key) is not None
+                for key in (
+                    "story_plan_id",
+                    "concept_input",
+                    "planner",
+                    "media",
+                    "fixture_replies",
+                    "media_input",
+                    "concept_input_sha256",
+                    "fixture_replies_sha256",
+                    "media_input_sha256",
+                )
+            ):
+                raise InvalidDataError("concept flags require --generation visual-development")
             service = open_workflow_service(
                 args.project_root,
                 env_file=args.env_file,
@@ -502,6 +616,58 @@ def _workflow(args: argparse.Namespace) -> int:
             if token.is_cancelled():
                 return _cancelled(args.log_level)
             _emit_status(status)
+            return 0
+
+        if args.workflow_command == "concepts":
+            package = read_concept_package(
+                args.project_root,
+                _uuid(args.run_id),
+                args.round,
+                visual_revision=None
+                if args.visual_revision is None
+                else _uuid(args.visual_revision),
+            )
+            print(json.dumps(package, ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.workflow_command == "concept-media":
+            if args.asset_version < 1:
+                raise InvalidDataError("concept asset version is invalid")
+            payload = read_concept_media(
+                args.project_root,
+                _uuid(args.run_id),
+                args.round,
+                _uuid(args.asset),
+                args.asset_version,
+            )
+            sys.stdout.buffer.write(payload)
+            return 0
+        if args.workflow_command == "concept-decide":
+            command = read_concept_command(args.project_root, args.decision_file)
+            service = open_workflow_service(args.project_root, env_file=args.env_file)
+            decision = service.concept_decide(
+                _uuid(args.run_id), args.interrupt_id, command, cancellation=token
+            )
+            print(decision.model_dump_json())
+            return 0 if decision.outcome == "applied" else 2
+        if args.workflow_command == "visual-context":
+            visual = publish_visual_context(
+                args.project_root,
+                _uuid(args.run_id),
+                _uuid(args.visual_revision),
+                VisualSelector(
+                    panel_id=None if args.panel is None else _uuid(args.panel), scene_id=args.scene
+                ),
+                prop_bindings=args.prop_bindings,
+                include_references=args.include_references,
+                fixture_render=args.fixture_render,
+            )
+            print(json.dumps(visual, ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.workflow_command == "visual-freshness":
+            freshness = read_visual_freshness(
+                args.project_root, args.artifact_id, _uuid(args.against)
+            )
+            print(json.dumps(freshness, ensure_ascii=False, sort_keys=True))
             return 0
 
         if args.workflow_command == "story-plan":

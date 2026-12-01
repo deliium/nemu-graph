@@ -81,9 +81,7 @@ def test_page_cap_change_does_not_dispatch(tmp_path: Path) -> None:
     )
     start(service, workspace, revision_id, options=StoryPlanOptions(max_pages=4))
     dispatched = llm.call_count
-    run_id, status = start(
-        service, workspace, revision_id, options=StoryPlanOptions(max_pages=2)
-    )
+    run_id, status = start(service, workspace, revision_id, options=StoryPlanOptions(max_pages=2))
     assert status.status == "completed"
     assert llm.call_count == dispatched
     plan = read_story_plan(workspace.root, run_id=run_id).plan
@@ -174,9 +172,7 @@ def test_conflicting_unit_registration_fails_closed(tmp_path: Path) -> None:
         unit = session.generation_store.get_unit(run_id, "script_parse", 1)
         assert unit is not None
         with pytest.raises(StorageError):
-            session.generation_store.register_unit(
-                replace(unit, cache_key="0" * 64)
-            )
+            session.generation_store.register_unit(replace(unit, cache_key="0" * 64))
 
 
 def test_corrupt_cache_is_a_storage_error(tmp_path: Path) -> None:
@@ -479,20 +475,16 @@ def test_v4_layout_is_inspected_read_only_then_migrated(tmp_path: Path) -> None:
         connection.close()
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 6
-        unit = session.generation_store.get_unit(
-            uuid4(), "script_parse", 1
-        )
+        assert session.state.effects_schema_version == 7
+        unit = session.generation_store.get_unit(uuid4(), "script_parse", 1)
         assert unit is None
     connection = sqlite3.connect(effects)
     try:
         columns = {
             row[1]
-            for row in connection.execute(
-                "PRAGMA table_info(workflow_generation_stage_start)"
-            )
+            for row in connection.execute("PRAGMA table_info(workflow_generation_stage_start)")
         }
         assert "unit_slot" in columns
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 6
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 7
     finally:
         connection.close()

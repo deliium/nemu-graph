@@ -23,6 +23,12 @@ class DomainModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
+class FrozenDomainModel(DomainModel):
+    """Immutable DTO base for separately versioned contracts."""
+
+    model_config = ConfigDict(frozen=True)
+
+
 def _is_sha256(value: str) -> bool:
     return bool(_SHA256_PATTERN.fullmatch(value))
 
@@ -87,10 +93,14 @@ class VersionRef(DomainModel):
 class SourceProvenance(DomainModel):
     """Where a creative or catalog value came from, without inventing metadata."""
 
-    kind: Literal["authored", "legacy_v1"]
+    kind: Literal["authored", "legacy_v1", "concept_planned", "concept_generated"]
     source_id: UUID | None = None
     source_sha256: Sha256 | None = None
     anchor: JsonPointer | None = None
+
+    @property
+    def is_concept(self) -> bool:
+        return self.kind in {"concept_planned", "concept_generated"}
 
     @model_validator(mode="after")
     def _provenance_is_consistent(self) -> SourceProvenance:
@@ -100,6 +110,10 @@ class SourceProvenance(DomainModel):
             if self.anchor is not None and self.source_id is None:
                 raise ValueError("source: anchor_without_source")
             return self
+        if self.is_concept:
+            if self.source_sha256 is None or self.source_id is not None or self.anchor is not None:
+                raise ValueError("source: concept_digest_only")
+            return self
         if self.source_id is not None:
             raise ValueError("source: legacy_id")
         if self.source_sha256 is None:
@@ -107,3 +121,12 @@ class SourceProvenance(DomainModel):
         if self.anchor is None:
             raise ValueError("source: legacy_anchor")
         return self
+
+
+def _creative_source(value: SourceProvenance) -> SourceProvenance:
+    if value.is_concept:
+        raise ValueError("source: concept_forbidden")
+    return value
+
+
+CreativeProvenance = Annotated[SourceProvenance, AfterValidator(_creative_source)]

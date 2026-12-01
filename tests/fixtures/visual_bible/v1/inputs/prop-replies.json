@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "rounds": [{
+    "schema_version": 1, "title": "Umbrella", "summary": "Curved handle and clear ribs.",
+    "alternatives": [{"label": "Travel umbrella", "pitch": "Use a narrow handle and wide canopy."}]
+  }]
+}

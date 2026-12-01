@@ -11,14 +11,26 @@ import json
 import logging
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from nemu_graph.domain.concept_png import concept_png_dimensions
+from nemu_graph.domain.concepts import (
+    CandidatePackageV1,
+    ConceptFixtureRepliesV1,
+    ConceptInputV1,
+    ConceptRegistrationV1,
+    ConceptReviewCommandV1,
+    VisualPropBindingsV1,
+    concept_digest,
+    decode_concept,
+    encode_concept,
+)
 from nemu_graph.domain.continuity import decode_continuity_input
 from nemu_graph.domain.execution import CancellationToken, ExecutionControl
 from nemu_graph.domain.story_plan import (
@@ -28,11 +40,14 @@ from nemu_graph.domain.story_plan import (
     blocking_finding,
     remediation_for,
 )
+from nemu_graph.domain.values import Sha256, VersionRef
 from nemu_graph.errors import (
+    ConceptAncestryUnverifiedError,
     ContinuityNotReadyError,
     GenerationConfigError,
     GenerationInputError,
     InvalidDataError,
+    NemuError,
     NotFoundError,
     StorageError,
     StoryPlanFailedError,
@@ -49,9 +64,15 @@ from nemu_graph.generation.story_plan_stages import (
     SceneDecisionV1,
     SegmentationDecisionV1,
 )
+from nemu_graph.integrations.fixtures import (
+    FixtureConceptRenderBackend,
+    FixtureLLMProvider,
+    FixtureVisualRenderBackend,
+)
 from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.script_inputs import (
+    load_concept_input,
     load_continuity_source,
     load_markdown_source,
     load_script_source,
@@ -59,6 +80,26 @@ from nemu_graph.repositories.script_inputs import (
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
 from nemu_graph.repositories.workspace import Workspace
+from nemu_graph.services.concept_media import (
+    FixtureConceptMedia,
+    concept_reference_package,
+    snapshot_artist_media,
+    verify_concept_references,
+)
+from nemu_graph.services.concept_planning import (
+    ConceptBindingScope,
+    bind_concept_input,
+    concept_binding,
+    concept_policy,
+)
+from nemu_graph.services.concept_projection import (
+    VisualSelector,
+    build_visual_context,
+    check_visual_freshness,
+    publish_fixture_render,
+    verify_visual_render,
+)
+from nemu_graph.services.concept_review import ConceptReviewService
 from nemu_graph.services.continuity import (
     bind_continuity_inputs,
     catalog_digest,
@@ -112,6 +153,9 @@ from nemu_graph.services.workflow_effects import (
 )
 from nemu_graph.services.workflow_runs import (
     ApprovalResume,
+    ConceptMedia,
+    ConceptPlanner,
+    ConceptRunInputsV1,
     ContinueRun,
     ContinuityResult,
     ContinuityRunInputs,
@@ -124,6 +168,7 @@ from nemu_graph.services.workflow_runs import (
 )
 from nemu_graph.settings import Settings, load_settings
 from nemu_graph.workflows.checkpoints import make_checkpointer
+from nemu_graph.workflows.concept_workflow import ConceptWorkflowDeps
 from nemu_graph.workflows.workflow_nodes import (
     StageContext,
     StubProducer,
@@ -170,12 +215,15 @@ class _LazyProvider:
         provider_factory: ProviderFactory | None,
         backend: str,
         policy: GenerationPolicy,
+        *,
+        concept: bool = False,
     ) -> None:
         self._env_file = env_file
         self._provider_factory = provider_factory
         self._backend = backend
         self._policy = policy
         self._provider: StructuredLLMProvider | None = None
+        self._concept = concept
 
     def generate_structured(
         self,
@@ -192,6 +240,8 @@ class _LazyProvider:
                 if settings.llm_provider == "disabled":
                     raise GenerationConfigError("structured generation provider is disabled")
                 live_policy = policy_from_settings(settings, backend=self._backend)
+                if self._concept:
+                    live_policy = concept_policy(live_policy)
                 if live_policy.fingerprint() != self._policy.fingerprint():
                     raise GenerationConfigError(
                         "generation settings differ from the registered run"
@@ -1154,6 +1204,337 @@ def build_continuity_run_inputs(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ConceptStartOptions:
+    run_id: UUID
+    project_id: UUID
+    chapter_id: UUID
+    revision_id: UUID
+    story_plan_id: str
+    planner: ConceptPlanner
+    media: ConceptMedia
+    concept_input: str | None = None
+    fixture_replies: str | None = None
+    media_input: str | None = None
+    retry_budget: int = 1
+    expected_input_sha256: str | None = None
+    expected_fixture_sha256: str | None = None
+    expected_media_sha256: str | None = None
+
+
+def _concept_readers(
+    workspace: Workspace,
+) -> tuple[FilesystemArtifactStore, SQLiteProjectStore]:
+    blobs = FilesystemArtifactStore(workspace)
+    return blobs, SQLiteProjectStore.open_existing(workspace, blobs)
+
+
+def verify_concept_ancestry(
+    workspace: Workspace, requesting_base: UUID, visual_revision: UUID
+) -> bool:
+    if requesting_base == visual_revision:
+        return True
+    repository = WorkflowRuntimeRepository(workspace.root)
+    blobs, projects = _concept_readers(workspace)
+    try:
+        with repository.open_concept_read() as store:
+            return ConceptReviewService(projects, store, blobs, blobs).verify_descendant(
+                requesting_base, visual_revision
+            )
+    except NotFoundError:
+        raise ConceptAncestryUnverifiedError() from None
+
+
+def start_concept_workflow(
+    root: Path,
+    options: ConceptStartOptions,
+    service: WorkflowRunService,
+    *,
+    cancellation: CancellationToken | None = None,
+) -> WorkflowStatus:
+    if (
+        options.planner not in ("structured", "fixture")
+        or options.media not in ("artist", "fixture")
+        or (
+            options.planner != "fixture"
+            and (options.fixture_replies or options.expected_fixture_sha256)
+        )
+        or (options.media != "artist" and (options.media_input or options.expected_media_sha256))
+    ):
+        raise InvalidDataError("concept invocation flags do not match the selected modes")
+    digests = (
+        options.story_plan_id,
+        options.expected_input_sha256,
+        options.expected_fixture_sha256,
+        options.expected_media_sha256,
+    )
+    try:
+        for digest in digests:
+            if digest is not None:
+                TypeAdapter(Sha256).validate_python(digest, strict=True)
+    except ValidationError:
+        raise InvalidDataError("concept digest is invalid") from None
+    previous = service.registered_request(options.run_id)
+    if previous is not None:
+        old = previous.concept
+        if old is None or (
+            previous.project_id,
+            previous.chapter_id,
+            previous.revision_id,
+            previous.retry_budget,
+            old.story_plan_id,
+            old.planner,
+            old.media,
+        ) != (
+            options.project_id,
+            options.chapter_id,
+            options.revision_id,
+            options.retry_budget,
+            options.story_plan_id,
+            options.planner,
+            options.media,
+        ):
+            raise WorkflowConflictError("concept invocation does not match the registered run")
+        _check_concept_digests(options, old)
+        return service.start(previous, cancellation=cancellation)
+    if (
+        options.concept_input is None
+        or (options.planner == "fixture" and options.fixture_replies is None)
+        or (options.media == "artist" and options.media_input is None)
+    ):
+        raise InvalidDataError("fresh concept invocation requires its selected input files")
+    workspace = Workspace(root)
+    repository = WorkflowRuntimeRepository(workspace.root)
+    blobs, projects = _concept_readers(workspace)
+    raw = load_concept_input(workspace, options.concept_input)
+    fixture = None
+    try:
+        authored = decode_concept(raw, ConceptInputV1)
+        if options.fixture_replies is not None:
+            fixture = decode_concept(
+                load_concept_input(workspace, options.fixture_replies), ConceptFixtureRepliesV1
+            )
+    except ValueError:
+        raise InvalidDataError("concept input JSON is invalid") from None
+    snapshot = None
+    if options.media_input is not None:
+        snapshot = snapshot_artist_media(
+            load_concept_input(workspace, options.media_input),
+            authored.sheet_kinds,
+            read_sheet=blobs.read_artist_concept_sheet,
+            blobs=blobs,
+        )
+    scope = ConceptBindingScope(
+        options.project_id, options.chapter_id, options.revision_id, options.story_plan_id
+    )
+    with repository.open_story_plan_read() as plans:
+        seed = bind_concept_input(
+            raw,
+            scope,
+            plans,
+            projects,
+            verify_descendant=lambda base, child: verify_concept_ancestry(workspace, base, child),
+            artist_rounds=() if snapshot is None else snapshot.rounds,
+            fixture=fixture,
+        )
+    selectors = ConceptRunInputsV1(
+        story_plan_id=seed.story_plan_id,
+        story_plan_base=seed.story_plan_base,
+        storyboard_sha256=seed.storyboard_sha256,
+        track=seed.track,
+        subject=seed.subject,
+        sheet_kinds=seed.sheet_kinds,
+        input_sha256=seed.input_sha256,
+        planner=options.planner,
+        media=options.media,
+        fixture_replies_sha256=None if fixture is None else concept_digest(encode_concept(fixture)),
+        artist_manifest_sha256=None if snapshot is None else snapshot.manifest_sha256,
+        reference_fingerprints=seed.reference_fingerprints,
+    )
+    _check_concept_digests(options, selectors)
+    registration = ConceptRegistrationV1(seed=seed, artist_media=snapshot)
+    request = StartWorkflow(
+        options.run_id,
+        options.project_id,
+        options.chapter_id,
+        options.revision_id,
+        retry_budget=options.retry_budget,
+        generation_mode="visual-development",
+        concept=selectors,
+    )
+    pins = concept_reference_package(seed)
+    if pins.items:
+        verify_concept_references(
+            pins, projects.load_project_revision(request.revision_id).assets, blobs
+        )
+    return service.start(request, concept_registration=registration, cancellation=cancellation)
+
+
+def _check_concept_digests(options: ConceptStartOptions, values: ConceptRunInputsV1) -> None:
+    if any(
+        expected is not None and expected != actual
+        for expected, actual in (
+            (options.expected_input_sha256, values.input_sha256),
+            (options.expected_fixture_sha256, values.fixture_replies_sha256),
+            (options.expected_media_sha256, values.artist_manifest_sha256),
+        )
+    ):
+        raise WorkflowConflictError("concept input digests conflict with the selected run")
+
+
+def read_concept_package(
+    root: Path, run_id: UUID, round: int | None = None, *, visual_revision: UUID | None = None
+) -> dict[str, object]:
+    workspace = Workspace(root)
+    repository = WorkflowRuntimeRepository(workspace.root)
+    _, projects = _concept_readers(workspace)
+    head = visual_revision or projects.head_revision_id()
+    if head is None:
+        raise NotFoundError("visual revision not found")
+    revision = projects.load_project_revision(head)
+    with repository.open_concept_read() as store:
+        for selected in (round,) if round is not None else (2, 1, 0):
+            published = store.get_round(run_id, selected, "candidates")
+            if published is not None:
+                break
+        else:
+            raise NotFoundError("concept candidates not found")
+        if not isinstance(published.package, CandidatePackageV1):
+            raise StorageError("concept candidates have the wrong package type")
+        package = published.package
+        decision = store.find_round_decision(run_id, selected)
+        rejected = (
+            decision.command.candidate
+            if decision is not None
+            and decision.result is not None
+            and decision.rejection is not None
+            else None
+        )
+        contents = package.model_dump(mode="json")
+        for item, candidate in zip(contents["candidates"], package.candidates, strict=True):
+            item["status"] = package.candidate_status(
+                candidate,
+                revision.assets,
+                closed=decision is not None and decision.result is not None,
+                rejected_candidate=rejected,
+            )
+        for asset in contents["assets"]:
+            asset["blob"].pop("path", None)
+        contents["package_id"] = published.package_id
+        contents["visual_revision"] = str(head)
+    try:
+        prompt = open_workflow_service(workspace.root).status(run_id).concept_review
+    except NemuError:
+        prompt = None
+    if prompt is not None and prompt.round == selected:
+        contents["review"] = prompt.to_dict()
+    return contents
+
+
+def read_concept_media(root: Path, run_id: UUID, round: int, asset_id: UUID, version: int) -> bytes:
+    workspace = Workspace(root)
+    ref = VersionRef(id=asset_id, version=version)
+    with WorkflowRuntimeRepository(workspace.root).open_concept_read() as store:
+        published = store.get_round(run_id, round, "candidates")
+        if published is None or not isinstance(published.package, CandidatePackageV1):
+            raise NotFoundError("concept media package not found")
+        package = published.package
+        for asset in package.assets:
+            if (asset.id, asset.version) == (ref.id, ref.version):
+                data = FilesystemArtifactStore(workspace).read_concept_blob(asset.blob)
+                metadata = next((item for item in package.media if item.asset == ref), None)
+                if metadata is None or (len(data), *concept_png_dimensions(data)) != (
+                    metadata.size_bytes,
+                    metadata.width,
+                    metadata.height,
+                ):
+                    raise StorageError("concept media does not match its package")
+                return data
+    raise NotFoundError("concept media asset not found")
+
+
+def read_concept_command(root: Path, path: str) -> ConceptReviewCommandV1:
+    try:
+        return decode_concept(load_concept_input(Workspace(root), path), ConceptReviewCommandV1)
+    except ValueError:
+        raise InvalidDataError("concept decision file is invalid") from None
+
+
+def publish_visual_context(
+    root: Path,
+    run_id: UUID,
+    visual_revision: UUID,
+    selector: VisualSelector,
+    *,
+    prop_bindings: str | None = None,
+    include_references: bool = False,
+    fixture_render: bool = False,
+) -> dict[str, object]:
+    if fixture_render and selector.panel_id is None:
+        raise InvalidDataError("fixture render requires a bound panel")
+    workspace = Workspace(root)
+    continuity = read_continuity(workspace.root, run_id=run_id)
+    blobs, projects = _concept_readers(workspace)
+    revision = projects.load_project_revision(visual_revision)
+    bindings = None
+    if prop_bindings is not None:
+        try:
+            bindings = decode_concept(
+                load_concept_input(workspace, prop_bindings), VisualPropBindingsV1
+            )
+        except ValueError:
+            raise InvalidDataError("visual prop bindings are invalid") from None
+    direction = build_visual_context(
+        continuity.artifact,
+        revision,
+        selector,
+        bindings,
+        include_references,
+        continuity_id=continuity.continuity_id,
+        verify_ancestry=lambda base, child: verify_concept_ancestry(workspace, base, child),
+    )
+    repository = WorkflowRuntimeRepository(workspace.root)
+    with repository.open_visual_write() as store:
+        artifact_id = store.put_visual(visual_revision, direction)
+        result: dict[str, object] = {
+            "artifact_id": artifact_id,
+            "visual_revision": str(visual_revision),
+            "projection": direction.model_dump(mode="json"),
+        }
+        if fixture_render:
+            render_id, render = publish_fixture_render(
+                direction,
+                revision,
+                store,
+                FixtureVisualRenderBackend(),
+                blobs,
+                blobs,
+            )
+            result["render"] = {
+                "artifact_id": render_id,
+                "projection": render.model_dump(mode="json"),
+            }
+    return result
+
+
+def read_visual_freshness(root: Path, artifact_id: str, against: UUID) -> dict[str, object]:
+    workspace = Workspace(root)
+    blobs, projects = _concept_readers(workspace)
+    try:
+        TypeAdapter(Sha256).validate_python(artifact_id, strict=True)
+    except ValidationError:
+        raise InvalidDataError("visual artifact digest is invalid") from None
+    with WorkflowRuntimeRepository(workspace.root).open_concept_read() as store:
+        artifact = store.get_visual(artifact_id)
+    verify_visual_render(artifact, blobs)
+    return check_visual_freshness(
+        artifact_id,
+        artifact,
+        projects.load_project_revision(against),
+        lambda base, child: verify_concept_ancestry(workspace, base, child),
+    )
+
+
 def open_workflow_service(
     project_root: Path,
     *,
@@ -1197,10 +1578,27 @@ def open_workflow_service(
                 policy_json="{}",
                 schema_version=2,
             )
+        if request.concept is not None and request.concept.planner == "fixture":
+            return concept_binding(
+                request,
+                GenerationPolicy(
+                    backend="concept-fixture",
+                    model="fixture-v1",
+                    input_token_ceiling=16384,
+                    output_token_ceiling=1024,
+                    stage_timeout_seconds=30.0,
+                    request_limit_per_minute=60,
+                    token_limit_per_minute=1_000_000,
+                    repair_credits=0,
+                    throttle_credits=0,
+                ),
+            )
         settings = load_settings(env_file)
         if provider_factory is None and settings.llm_provider == "disabled":
             raise GenerationConfigError("structured generation provider is disabled")
         policy = policy_from_settings(settings, backend=backend)
+        if request.concept is not None:
+            return concept_binding(request, concept_policy(policy))
         if request.generation_mode == "story-plan":
             if script_path is None:
                 raise InvalidDataError("a script path is required for story planning")
@@ -1320,6 +1718,71 @@ def open_workflow_service(
             )
         return producers
 
+    def concept_review(session: WorkflowSessionPort) -> ConceptReviewService:
+        blobs = FilesystemArtifactStore(workspace)
+        return ConceptReviewService(
+            SQLiteProjectStore.open(workspace, blobs), session.concept_store, blobs, blobs
+        )
+
+    def concept_factory(
+        request: StartWorkflow,
+        session: WorkflowSessionPort,
+        cancellation: CancellationToken | None,
+    ) -> ConceptWorkflowDeps:
+        binding = session.generation_store.get_binding(request.run_id)
+        if binding is None or request.concept is None:
+            raise StorageError("concept generation binding is missing")
+        try:
+            policy = GenerationPolicy.from_payload(json.loads(binding.policy_json))
+        except ValueError:
+            raise StorageError("concept generation policy is corrupt") from None
+        if concept_binding(request, policy) != binding:
+            raise StorageError("concept generation policy does not match")
+        registration = session.concept_store.get_seed(request.run_id)
+        blobs = FilesystemArtifactStore(workspace)
+        reader = open_reader()
+
+        def gateway(round: int) -> StructuredGenerationGateway:
+            fixture = registration.seed.fixture
+            if fixture is None:
+                provider: StructuredLLMProvider = _LazyProvider(
+                    env_file, provider_factory, backend, policy, concept=True
+                )
+            else:
+
+                def fixture_reply(
+                    _: StructuredLLMRequest, __: ExecutionControl
+                ) -> StructuredLLMResult:
+                    if round >= len(fixture.rounds):
+                        raise InvalidDataError("fixture has no planner reply for this round")
+                    return StructuredLLMResult(
+                        text=fixture.rounds[round].model_dump_json(), finish_reason="stop"
+                    )
+
+                provider = FixtureLLMProvider(factory=fixture_reply)
+            return StructuredGenerationGateway(session.generation_store, provider, policy)
+
+        def media() -> FixtureConceptMedia:
+            refs = concept_reference_package(registration.seed)
+            if refs.items:
+                verify_concept_references(
+                    refs, reader.load_project_revision(request.revision_id).assets, blobs
+                )
+            return FixtureConceptMedia(
+                FixtureConceptRenderBackend(), session.concept_media_cache, refs
+            )
+
+        return ConceptWorkflowDeps(
+            reader,
+            session.concept_store,
+            concept_review(session),
+            blobs,
+            binding,
+            gateway,
+            media,
+            cancellation,
+        )
+
     runtime = WorkflowRuntime(
         open_session=lambda *, initialize, migrate=False: cast(
             AbstractContextManager[WorkflowSessionPort],
@@ -1331,6 +1794,8 @@ def open_workflow_service(
         producer_factory=producer_factory,
         read_story_plan=read_story_plan,
         read_continuity=read_continuity,
+        concept_factory=concept_factory,
+        concept_review=concept_review,
     )
     _LOGGER.debug(
         "workflow service assembled",
@@ -1343,14 +1808,20 @@ __all__ = [
     "ApprovalResume",
     "CancellationToken",
     "ContinueRun",
+    "ConceptStartOptions",
     "ContinuityRunInputs",
     "StartWorkflow",
     "StoryPlanOptions",
     "WorkflowStatus",
     "WorkflowUsage",
+    "VisualSelector",
     "build_continuity_run_inputs",
     "open_workflow_service",
     "policy_from_settings",
     "read_continuity",
+    "read_concept_command",
+    "read_concept_media",
+    "read_concept_package",
+    "start_concept_workflow",
     "read_story_plan",
 ]

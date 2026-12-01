@@ -20,6 +20,7 @@ from support import (
     concept_asset,
     descriptor,
     render_artifact,
+    source,
     two_page_project,
     visual_bible_catalog,
 )
@@ -42,7 +43,7 @@ from nemu_graph.domain.revision_bundle import (
 from nemu_graph.domain.revisions import ArtifactRef, RevisionManifest
 from nemu_graph.domain.storyboard import Storyboard
 from nemu_graph.domain.values import VersionRef
-from nemu_graph.domain.visual_bible import Character
+from nemu_graph.domain.visual_bible import Character, Prop
 from nemu_graph.errors import (
     InvalidDataError,
     NotFoundError,
@@ -189,6 +190,33 @@ def _commit(
         origin=origin,  # type: ignore[arg-type]
         reviews=reviews,
     )
+
+
+def test_prop_versions_are_cumulative_and_immutable(tmp_path: Path) -> None:
+    _, _, store = _open(tmp_path)
+    project = two_page_project()
+    prop = Prop(id=CHARACTER_ID, version=1, source=source(), name="Umbrella", description="Black")
+    first = asset_manifest(project)
+    first.visual_bible.props = (prop,)
+    first_editor = EditorMap(schema_version=1, project_id=project.id, revision_id=REVISION_ID)
+    _commit(store, project, first, first_editor, REVISION_ID, None)
+
+    child = first.model_copy(deep=True, update={"revision_id": REVISION_2})
+    editor = EditorMap(schema_version=1, project_id=project.id, revision_id=REVISION_2)
+    child.visual_bible.props = (prop.model_copy(update={"description": "Green"}),)
+    with pytest.raises(InvalidDataError):
+        _commit(store, project, child, editor, REVISION_2, REVISION_ID)
+
+    child.visual_bible.props = (
+        prop,
+        prop.model_copy(update={"version": 2, "description": "Green"}),
+    )
+    _commit(store, project, child, editor, REVISION_2, REVISION_ID)
+    assert (
+        store.load_project_revision(REVISION_2).assets.visual_bible.props
+        == child.visual_bible.props
+    )
+    assert store.load_project_revision(REVISION_ID).assets.visual_bible.props == (prop,)
 
 
 def test_v2_commit_reopen_and_byte_identity(tmp_path: Path) -> None:

@@ -79,17 +79,20 @@ def test_fixture_workflow_publishes_multi_page_plan(tmp_path: Path) -> None:
     result = read_story_plan(workspace.root, run_id=request.run_id)
     plan = result.plan
     assert len(plan.pages) >= 2
-    assert plan.source_sha256 == __import__("hashlib").sha256(
-        (workspace.root / "scripts" / "chapter.md").read_bytes()
-    ).hexdigest()
+    assert (
+        plan.source_sha256
+        == __import__("hashlib")
+        .sha256((workspace.root / "scripts" / "chapter.md").read_bytes())
+        .hexdigest()
+    )
     covered = [event for beat in plan.beats for event in beat.event_ids]
     assert covered == list(range(1, len(plan.events) + 1))
     raw = (workspace.root / "scripts" / "chapter.md").read_bytes()
     for line in plan.dialogue:
-        assert raw[line.payload_span.byte_start : line.payload_span.byte_end] == line.payload.encode()
-    assert {"character", "location", "style"} <= {
-        item.kind for item in plan.visual_requirements
-    }
+        assert (
+            raw[line.payload_span.byte_start : line.payload_span.byte_end] == line.payload.encode()
+        )
+    assert {"character", "location", "style"} <= {item.kind for item in plan.visual_requirements}
 
 
 def test_explicit_mode_skips_segmentation_dispatch(tmp_path: Path) -> None:
@@ -199,9 +202,7 @@ def repository_plan(root: Path, run_id) -> object:
         return store.get_for_run(run_id)
 
 
-def test_terminal_failure_is_replayed_before_new_work(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_terminal_failure_is_replayed_before_new_work(tmp_path: Path, monkeypatch) -> None:
     def factory(request, execution):
         from nemu_graph.generation.models import StructuredLLMResult, TokenUsage
 
@@ -249,9 +250,7 @@ def test_dropped_dialogue_fails_without_publishing(tmp_path: Path, capsys) -> No
         if "Stage: segment_unheaded_v1" in message:
             return support.story_plan_reply_factory(request, execution)
         events = context["events"]
-        dialogue_ids = {
-            event["event_id"] for event in events if event["kind"] == "dialogue"
-        }
+        dialogue_ids = {event["event_id"] for event in events if event["kind"] == "dialogue"}
         beats = [
             {"event_ids": [event["event_id"]]}
             for event in events
@@ -312,9 +311,9 @@ def test_completed_read_needs_no_source_or_provider(tmp_path: Path) -> None:
     assert service.start(request, script_path="scripts/chapter.md").status == "completed"
 
     (workspace.root / "scripts" / "chapter.md").unlink()
-    result = read_story_plan(workspace.root, plan_id=read_story_plan(
-        workspace.root, run_id=request.run_id
-    ).plan_id)
+    result = read_story_plan(
+        workspace.root, plan_id=read_story_plan(workspace.root, run_id=request.run_id).plan_id
+    )
     assert result.plan.chapter_id == support.CHAPTER_ID
 
 
@@ -408,12 +407,12 @@ def test_registration_only_run_bootstraps_with_matching_inputs(tmp_path: Path) -
     )
     status = service.start(request, script_path="scripts/chapter.md")
     assert status.status == "completed"
-    assert read_story_plan(workspace.root, run_id=request.run_id).plan.chapter_id == support.CHAPTER_ID
+    assert (
+        read_story_plan(workspace.root, run_id=request.run_id).plan.chapter_id == support.CHAPTER_ID
+    )
 
 
-def test_policy_drift_fails_before_a_new_dispatch(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_policy_drift_fails_before_a_new_dispatch(tmp_path: Path, monkeypatch) -> None:
     import nemu_graph.transport.workflow_runtime as runtime_module
 
     workspace, revision_id = prepare(tmp_path)
@@ -441,9 +440,7 @@ def test_policy_drift_fails_before_a_new_dispatch(
     monkeypatch.setattr(runtime_module, "load_settings", lambda env_file=None: drifted)
 
     service = open_workflow_service(workspace.root)
-    status = service.resume(
-        request.run_id, ContinueRun(), script_path="scripts/chapter.md"
-    )
+    status = service.resume(request.run_id, ContinueRun(), script_path="scripts/chapter.md")
     assert status.status == "failed"
     assert status.error_code == "generation_not_configured"
 

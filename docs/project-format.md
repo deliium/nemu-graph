@@ -20,8 +20,11 @@ SQLite `user_version`, and the future API major are independent.
 | v1 `manifest.json` | 1 | Historical reads only; still published by the legacy writer. |
 | `assets.json` / `editor-map.json` | 1 | Present only for manifest v2. |
 | SQLite `user_version` | 1 | Creative `state.sqlite3`; no DDL change for v2 payloads. |
-| Workflow effects `user_version` | 5 | Runtime-only `.nemu/workflow-effects.sqlite3`; story-plan tables were added in v5. |
+| Workflow effects `user_version` | 7 | Runtime-only `.nemu/workflow-effects.sqlite3`; v5 added story-plan tables, v6 continuity, v7 concept review and visual projections. |
 | `StoryPlan` artifact | 1 | Separate canonical JSON keyed by SHA-256; independent of project/storyboard versions. |
+| Continuity artifact | 1 | Runtime-only, recipe `1`; independent of project/storyboard versions. |
+| Concept registry request | 5 | Run registration selector shape; earlier shapes remain read-only. |
+| Concept input / package / projection | 1 | Canonical JSON documents keyed by SHA-256; projection payloads also schema `1`. |
 | Future HTTP API | 1 | Additive fields tolerated; major 2 for breaking changes. |
 
 Unknown or missing versions fail closed. Future breaking shapes require a new
@@ -126,8 +129,19 @@ historical v1 file is recorded separately from the canonical v2 bytes.
 `assets.json` contains a cumulative, immutable catalog:
 
 - `Character`, `AppearanceVariant`, `Location`, `ConceptBrief`.
-- `DesignVariant`, `DesignApproval`, `VisualBibleEntry`.
+- `DesignVariant`, `DesignApproval`, `VisualBibleEntry`, `ConceptAsset`.
 - `SourceRecord` for normalized Markdown imports.
+
+A structured `ConceptBrief` adds `track`, `subject`, ordered `sheet_kinds`,
+source-pinned `facts`, `uncertainties`, and artist `constraints`; visually
+approved briefs also carry a `design`. A `DesignVariant` carries the sheet
+bindings (`kind → asset UUID@version`), optional manga `StyleGuide` guidance
+(ink, contrast, screentone, mood), and legacy concept-asset references. A `VisualBibleEntry`
+binds the active approved variant and its approval for exactly one subject;
+`status` is `draft`, `approved`, or `retired`. `ConceptAsset` records
+`origin: generated|artist`, an immutable blob reference, and generation
+provenance for generated sheets. These records extend the existing catalog and
+are not a second source of truth.
 
 Each versioned record carries `id`, positive integer `version`, and provenance.
 Historical versions are immutable. Pinned references (`VersionRef`) resolve an
@@ -278,6 +292,57 @@ an approval is a valid text-only result; broken linkage is `storage_error`.
 `RenderRequest.continuity_references` is empty unless a caller explicitly opts
 in.
 
+## Concept and visual-development artifacts
+
+Concept review is opt-in and independent of the structural workflow. Artifacts
+live in `.nemu/workflow-effects.sqlite3` (effects schema `7`) and immutable
+media lives under `.nemu/assets/`; nothing about a concept review enters
+checkpoint state or a revision directory.
+
+| Artifact | Content |
+|---|---|
+| Registration (`ConceptRegistrationV1`) | Normalized seed, pinned StoryPlan/storyboard/catalog digests, reference fingerprints, optional artist media snapshot, and fixture replies digest. |
+| Round input (`ConceptRoundInputV1`) | Bounded projection, template/schema digests, content cache key, and effect key. |
+| Brief (`PlannedBriefV1`) | Structured `ConceptBrief` plus up to three planned alternatives. |
+| Candidate package (`CandidatePackageV1`) | Round, brief, candidates, variants, assets, and exact media metadata. |
+| Decision record (`ConceptDecisionRecordV1`) | Idempotency ID, review ID, interrupt ID, exact command, and applied result. |
+| Visual projection (`VisualProjectionV1`) | Bounded scene/panel guidance, exact dependency fingerprints, and optional direction/render links. |
+
+Inputs under `visual_bible/inputs/` are strict canonical JSON with
+`schema_version: 1`; imported artist sheets are relative PNGs under
+`visual_bible/media/`. All documents are content-addressed, length-bounded, and
+decoded with exact-digest verification. A concept package is immutable; a round
+may contain at most three alternatives and at most nine sheets, and a run may
+contain rounds `0..2` (initial generation plus two revisions).
+
+Schema upgrade is explicit. Opening effects storage migrates `6 → 7` by
+installing the concept, decision, and visual-projection tables and advancing
+`PRAGMA user_version`; it does not rewrite existing story-plan or continuity
+rows. A v6 or earlier database is read-only until that migration succeeds, and
+a v7 database missing a concept table fails closed. `status` and `usage` never
+migrate or repair storage.
+
+Approval is the only operation that changes the canonical catalog. It publishes
+one immutable child revision whose ID is derived from the decision ID; the
+child keeps the project, editor map, and all unrelated catalog records
+byte-identical, has `origin: artist`, and records the approval plus the new
+active entry. Every later reader that treats an approval-derived revision as a
+valid visual base must present the stored decision and re-verify that
+byte-exact proof; an equal-looking revision without an attestation is refused
+as `concept_ancestry_unverified`. Rejection records a rejected decision without
+moving the head. A replaced entry keeps its historical versions readable.
+
+Derived freshness is computed, not stored: a projection pins each consumed
+slot's fingerprint (project style, location, appearance, or prop), and a
+revision change marks an artifact stale only when one of those exact slots
+changed. Unrelated approvals never invalidate it. Because the attestation links
+live in the effects database, back it up together with `storyboard/`,
+`.nemu/assets/`, and `.nemu/state.sqlite3`; losing it makes prior approvals
+unverifiable. A migrated database that fails verification is a `storage_error`;
+restore a consistent backup instead of editing rows or reconstructing history.
+Future renderer (`v1-10`) and editor (`v1-13`) integrations consume these
+contracts; they do not add write routes to API v1.
+
 ## Errors
 
 Stable categories:
@@ -287,6 +352,12 @@ Stable categories:
 - `not_found`: missing project, revision, staged blob, or explicit source.
 - `revision_conflict`: stale head, same-ID different payload, downgrade to v1
   under a v2 head, or orphan payload collision.
+- `workflow_conflict`: stale review head/entry, an already-consumed review with
+  a different decision, or an unreviewable candidate.
+- `concept_media_required`: a revision round has no complete successor sheets.
+- `concept_revision_limit`: a third revision was requested after round 2.
+- `concept_ancestry_unverified`: a visual base lacks a verifiable
+  approval-only attestation.
 - `storage_error`: filesystem/SQLite failures, missing committed files, busy
   database, or writes attempted through an inspection-only store.
 
@@ -298,13 +369,23 @@ exceptions.
 
 1. Upgrade readers before publishing the first v2 head. Old readers cannot read
    a v2 manifest or its sidecars.
-2. Back up `storyboard/`, `.nemu/assets/`, and `.nemu/state.sqlite3` together
-   while writers are closed. Back up Markdown sources and `.kra` files
-   separately.
-3. To downgrade, restore a pre-v2 backup; there is no down-conversion.
-4. On an unknown version, corruption, or missing sidecar, fail closed. Restore a
+2. Back up `storyboard/`, `.nemu/assets/`, `.nemu/state.sqlite3`, and
+   `.nemu/workflow-effects.sqlite3` together while writers are closed. The
+   effects database holds StoryPlan, continuity, concept-review, approval
+   attestation, and visual-projection records; the creative revision alone is
+   not a complete backup. Back up Markdown sources, `visual_bible/` inputs, and
+   `.kra` files separately.
+3. Effects schema `6 → 7` is an in-place, additive migration under the existing
+   project gate. Back up the effects database first. An interrupted or partial
+   migration must be restored from that backup; do not hand-edit tables or
+   re-run a partially applied version.
+4. To downgrade, restore a pre-v2 backup; there is no down-conversion. An
+   application that does not understand effects schema `7` cannot read concept
+   or projection rows, and older readers must not be pointed at a migrated
+   project.
+5. On an unknown version, corruption, or missing sidecar, fail closed. Restore a
    known consistent backup and republish explicitly. Never reconstruct history
-   by scanning revision directories.
+   by scanning revision directories or by re-deriving approval decisions.
 
 ## Fixtures
 
@@ -312,9 +393,15 @@ exceptions.
 - `tests/fixtures/example-project-v2/`: two-page v2 authoring input with
   Markdown visual-bible sources and sidecar templates. The README explains how
   tests substitute staged blob/artifact IDs and digests.
+- `tests/fixtures/visual_bible/v1/`: versioned concept samples. `inputs/` holds
+  four track documents, matching fixture replies, artist media manifests, a
+  review decision, and a future editor board example; `media/` holds distinct
+  synthetic round-zero and revised PNG sheets. Copy `inputs/` and `media/` into
+  a workspace's `visual_bible/` tree and replace the zero-filled StoryPlan
+  digest. See the fixture README for the exact recipe.
 
-Fixtures contain text only. No `.ora`, `.kra`, renderer, composer, Krita SDK, or
-network access is involved.
+Fixtures contain text and synthetic PNGs only. No `.ora`, `.kra`, renderer,
+composer, Krita SDK, or network access is involved.
 
 ## See Also
 

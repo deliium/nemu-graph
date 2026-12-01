@@ -16,6 +16,18 @@ from decimal import Decimal
 from typing import Literal, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from nemu_graph.domain.concepts import (
+    CandidatePackageV1,
+    ConceptDecisionRecordV1,
+    ConceptDecisionResultV1,
+    ConceptPlanningSeedV1,
+    ConceptRegistrationV1,
+    ConceptRoundInputV1,
+    PlannedBriefV1,
+    VisualProjectionV1,
+    concept_digest,
+    encode_concept,
+)
 from nemu_graph.domain.continuity import (
     CONTINUITY_SCHEMA_VERSION,
     MAX_CONTINUITY_ARTIFACT_BYTES,
@@ -29,10 +41,13 @@ from nemu_graph.domain.story_plan import (
     StoryPlan,
     StoryPlanOptions,
 )
+from nemu_graph.domain.visual_bible import ApprovalDecision
 from nemu_graph.errors import InvalidDataError
+from nemu_graph.services.ports import ConceptMediaCache
 from nemu_graph.services.workflow_runs import (
     STAGE_CONTRACT_VERSION,
     ArtifactPointer,
+    ConceptRunInputsV1,
     ContinuityRunInputs,
     Stage,
     StartWorkflow,
@@ -45,24 +60,29 @@ GENERATION_STAGE_STORAGE_VERSION = 3
 GENERATION_METRICS_STORAGE_VERSION = 4
 GENERATION_STORY_PLAN_STORAGE_VERSION = 5
 GENERATION_CONTINUITY_STORAGE_VERSION = 6
-STORAGE_SCHEMA_VERSION = GENERATION_CONTINUITY_STORAGE_VERSION
+GENERATION_CONCEPT_STORAGE_VERSION = 7
+STORAGE_SCHEMA_VERSION = GENERATION_CONCEPT_STORAGE_VERSION
 MAX_EFFECT_PAYLOAD_BYTES = 64 * 1024
 MAX_STORY_PLAN_ARTIFACT_BYTES = 512 * 1024
 STRUCTURED_EFFECT_BINDING_VERSION = 3
 STORY_PLAN_EFFECT_BINDING_VERSION = 4
+CONCEPT_EFFECT_BINDING_VERSION = 5
 STRUCTURED_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan", "continuity"})
 STORY_PLAN_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan"})
 STORY_PLAN_RECIPE_REVISION = 1
 CONTINUITY_RECIPE_REVISION = 1
 STORY_PLAN_EFFECT_NAMESPACE = "nemu-graph/story-plan-effect/v1"
 STORY_PLAN_CACHE_NAMESPACE = "nemu-graph/story-plan-unit/v1"
+CONCEPT_CACHE_NAMESPACE = "nemu-graph/concept-brief/v1"
 MAX_UNIT_COORDINATES = 512
 MAX_UNIT_FINDINGS = 32
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
-GenerationMode = Literal["offline", "structured", "story-plan", "visual-continuity"]
-SourceKind = Literal["revision", "script", "markdown"]
-UnitKind = Literal["segmentation", "scene"]
+GenerationMode = Literal[
+    "offline", "structured", "story-plan", "visual-continuity", "visual-development"
+]
+SourceKind = Literal["revision", "script", "markdown", "concept_input"]
+UnitKind = Literal["segmentation", "scene", "concept_brief"]
 AttemptVariant = Literal["primary", "repair"]
 RetryReason = Literal["repair", "throttle"]
 
@@ -249,6 +269,41 @@ def compute_story_plan_unit_effect_key(
     return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
 
 
+def compute_concept_unit_effect_key(
+    request: StartWorkflow,
+    binding: GenerationBinding,
+    *,
+    slot: int,
+    input_digest: str,
+    spec_digest: str,
+    input_digests: tuple[str, ...],
+) -> str:
+    selectors = request.concept
+    if (
+        selectors is None
+        or binding.run_id != request.run_id
+        or binding.generation_mode != "visual-development"
+        or binding.source_sha256 != selectors.input_sha256
+        or type(slot) is not int
+        or not 1 <= slot <= 3
+    ):
+        raise InvalidDataError("concept unit binding does not match the run")
+    identity = {
+        "namespace": "nemu-graph/concept-unit-effect/v1",
+        "run_id": str(request.run_id),
+        "project_id": str(request.project_id),
+        "chapter_id": str(request.chapter_id),
+        "revision_id": str(request.revision_id),
+        "selectors": selectors.model_dump(mode="json"),
+        "slot": slot,
+        "policy": binding.policy_fingerprint,
+        "input_digest": input_digest,
+        "spec_digest": spec_digest,
+        "upstream_digests": input_digests,
+    }
+    return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
+
+
 def derive_artifact_id(effect_key: str) -> UUID:
     return uuid5(NAMESPACE_URL, "urn:nemu-graph:workflow-effect:" + effect_key)
 
@@ -269,9 +324,14 @@ class GenerationBinding:
 
     def __post_init__(self) -> None:
         canonical_uuid(self.run_id)
-        if self.generation_mode not in ("offline", "structured", "story-plan"):
+        if self.generation_mode not in (
+            "offline",
+            "structured",
+            "story-plan",
+            "visual-development",
+        ):
             raise InvalidDataError("generation mode is invalid")
-        if self.source_kind not in ("revision", "script", "markdown"):
+        if self.source_kind not in ("revision", "script", "markdown", "concept_input"):
             raise InvalidDataError("generation source kind is invalid")
         if not _SHA256.fullmatch(self.source_sha256):
             raise InvalidDataError("generation source digest is invalid")
@@ -288,6 +348,7 @@ class GenerationBinding:
             2,
             STRUCTURED_EFFECT_BINDING_VERSION,
             STORY_PLAN_EFFECT_BINDING_VERSION,
+            CONCEPT_EFFECT_BINDING_VERSION,
         ):
             raise InvalidDataError("generation binding version is unsupported")
         if self.generation_mode == "story-plan":
@@ -304,6 +365,21 @@ class GenerationBinding:
                 raise InvalidDataError("story plan options are invalid") from None
         elif self.schema_version == STORY_PLAN_EFFECT_BINDING_VERSION:
             raise InvalidDataError("story plan binding requires the story-plan mode")
+        if self.generation_mode == "visual-development":
+            if (
+                self.schema_version != CONCEPT_EFFECT_BINDING_VERSION
+                or self.source_kind != "concept_input"
+                or type(self.recipe_revision) is not int
+                or self.recipe_revision != 1
+                or not self.policy_json
+                or self.story_options_json
+            ):
+                raise InvalidDataError("concept generation binding is invalid")
+        elif (
+            self.schema_version == CONCEPT_EFFECT_BINDING_VERSION
+            or self.source_kind == "concept_input"
+        ):
+            raise InvalidDataError("concept generation binding requires visual development")
 
     def options_digest(self) -> str:
         if not self.story_options_json:
@@ -334,10 +410,18 @@ class GenerationUnit:
     coordinates: tuple[tuple[int, int, int], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind not in ("segmentation", "scene"):
+        if self.kind not in ("segmentation", "scene", "concept_brief"):
             raise InvalidDataError("story plan unit kind is invalid")
         if self.ordinal < 1 or self.slot < 1:
             raise InvalidDataError("story plan unit ordinal is invalid")
+        if self.kind == "concept_brief" and (
+            type(self.slot) is not int
+            or type(self.ordinal) is not int
+            or not 1 <= self.slot <= 3
+            or self.ordinal != self.slot
+            or self.coordinates
+        ):
+            raise InvalidDataError("concept unit identity is invalid")
         for value in (
             self.input_digest,
             self.source_digest,
@@ -372,12 +456,18 @@ class GenerationUnitRecord:
 
     def __post_init__(self) -> None:
         canonical_uuid(self.run_id)
-        if self.graph_stage not in STORY_PLAN_STAGES:
+        if self.graph_stage not in STORY_PLAN_STAGES and self.graph_stage != "concept_brief":
             raise InvalidDataError("story plan unit stage is unsupported")
-        if self.kind not in ("segmentation", "scene"):
+        if self.kind not in ("segmentation", "scene", "concept_brief"):
             raise InvalidDataError("story plan unit kind is invalid")
         if self.slot < 1:
             raise InvalidDataError("story plan unit slot is invalid")
+        if (self.kind == "concept_brief") != (self.graph_stage == "concept_brief"):
+            raise InvalidDataError("concept unit stage does not match its kind")
+        if self.kind == "concept_brief" and (
+            type(self.slot) is not int or not 1 <= self.slot <= 3 or self.coordinates
+        ):
+            raise InvalidDataError("concept unit record is invalid")
         for value in (
             self.effect_key,
             self.cache_key,
@@ -568,18 +658,28 @@ class GenerationStageStart:
     unit_slot: int = 0
 
     def __post_init__(self) -> None:
-        if not _SHA256.fullmatch(self.effect_key) or self.stage not in STRUCTURED_STAGES:
+        if not _SHA256.fullmatch(self.effect_key) or (
+            self.stage not in STRUCTURED_STAGES and self.stage != "concept_brief"
+        ):
             raise InvalidDataError("generation stage identity is invalid")
         canonical_uuid(self.run_id)
         if self.unit_slot < 0:
             raise InvalidDataError("generation stage unit slot is invalid")
+        if self.stage == "concept_brief" and (
+            type(self.unit_slot) is not int or not 1 <= self.unit_slot <= 3
+        ):
+            raise InvalidDataError("concept stage unit slot is invalid")
 
 
 class WorkflowRunStore(Protocol):
     def get(self, run_id: UUID) -> StartWorkflow | None: ...
 
     def register(
-        self, request: StartWorkflow, *, binding: GenerationBinding | None = None
+        self,
+        request: StartWorkflow,
+        *,
+        binding: GenerationBinding | None = None,
+        concept: ConceptRegistrationV1 | None = None,
     ) -> None: ...
 
 
@@ -738,6 +838,71 @@ class ContinuityStore(Protocol):
     def has_publication(self, run_id: UUID) -> bool: ...
 
 
+ConceptPackageStage = Literal["brief", "candidates"]
+ConceptPackage = PlannedBriefV1 | CandidatePackageV1
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedConceptRound:
+    package_id: str
+    effect_key: str
+    package: ConceptPackage
+
+
+def validate_concept_seed(request: StartWorkflow, seed: ConceptPlanningSeedV1) -> None:
+    selectors = request.concept
+    if selectors is None or (request.project_id, request.chapter_id) != (
+        seed.project_id,
+        seed.chapter_id,
+    ):
+        raise ValueError("concept seed scope is invalid")
+    if (
+        selectors.story_plan_id != seed.story_plan_id
+        or selectors.story_plan_base != seed.story_plan_base
+        or selectors.storyboard_sha256 != seed.storyboard_sha256
+        or selectors.input_sha256 != seed.input_sha256
+        or selectors.track != seed.track
+        or selectors.subject != seed.subject
+        or selectors.sheet_kinds != seed.sheet_kinds
+        or selectors.reference_fingerprints != seed.reference_fingerprints
+        or (selectors.media == "artist") != bool(seed.artist_rounds)
+        or (selectors.planner == "fixture") != (seed.fixture is not None)
+        or (
+            seed.fixture is not None
+            and selectors.fixture_replies_sha256 != concept_digest(encode_concept(seed.fixture))
+        )
+    ):
+        raise ValueError("concept seed selectors do not match")
+
+
+class ConceptStore(Protocol):
+    def get_seed(self, run_id: UUID) -> ConceptRegistrationV1: ...
+    def put_round_input(self, run_id: UUID, record: ConceptRoundInputV1) -> ConceptRoundInputV1: ...
+    def get_round_input(self, run_id: UUID, round: int) -> ConceptRoundInputV1 | None: ...
+    def put_round(
+        self, run_id: UUID, round: int, package: ConceptPackage
+    ) -> PublishedConceptRound: ...
+    def get_round(
+        self, run_id: UUID, round: int, stage: ConceptPackageStage
+    ) -> PublishedConceptRound | None: ...
+    def get_decision(self, decision_id: UUID) -> ConceptDecisionRecordV1 | None: ...
+    def find_round_decision(self, run_id: UUID, round: int) -> ConceptDecisionRecordV1 | None: ...
+    def find_revision_decision(self, revision_id: UUID) -> ConceptDecisionRecordV1 | None: ...
+    def reserve_decision(self, record: ConceptDecisionRecordV1) -> ConceptDecisionRecordV1: ...
+    def finish_decision(
+        self, result: ConceptDecisionResultV1, *, rejection: ApprovalDecision | None = None
+    ) -> ConceptDecisionRecordV1: ...
+    def has_progress(self, run_id: UUID) -> bool: ...
+
+
+class VisualProjectionStore(Protocol):
+    def get_visual(self, artifact_id: str) -> VisualProjectionV1: ...
+
+    def find_render(self, request_sha256: str) -> tuple[str, VisualProjectionV1] | None: ...
+
+    def put_visual(self, revision_id: UUID, artifact: VisualProjectionV1) -> str: ...
+
+
 class WorkflowSessionPort(Protocol):
     """The runtime session surface consumed by the workflow service."""
 
@@ -746,6 +911,8 @@ class WorkflowSessionPort(Protocol):
     generation_store: GenerationStore
     story_plan_store: StoryPlanStore
     continuity_store: ContinuityStore
+    concept_store: ConceptStore
+    concept_media_cache: ConceptMediaCache
     checkpointer: object
 
 
@@ -770,6 +937,7 @@ __all__ = [
     "GenerationUnit",
     "GenerationUnitRecord",
     "ContinuityRunInputs",
+    "ConceptRunInputsV1",
     "ContinuityStore",
     "PublishedContinuity",
     "MAX_EFFECT_PAYLOAD_BYTES",

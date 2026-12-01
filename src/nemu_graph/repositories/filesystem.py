@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import stat
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
-from uuid import uuid4
+from uuid import uuid4, uuid5
+
+from pydantic import TypeAdapter, ValidationError
 
 from nemu_graph.domain.assets import CatalogBlobRef
+from nemu_graph.domain.concept_png import MAX_CONCEPT_PNG_BYTES, concept_png_dimensions
+from nemu_graph.domain.concepts import CONCEPT_NAMESPACE
 from nemu_graph.domain.revisions import ArtifactKind, ArtifactRef
+from nemu_graph.domain.values import WorkspacePath
 from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
 from nemu_graph.repositories.workspace import Workspace, owned_path, publish_exclusive
 
@@ -38,6 +45,28 @@ def _stream_digest(handle: BinaryIO) -> str:
             break
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def _read_bounded_regular(path: Path) -> bytes:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            metadata = os.fstat(fd)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise InvalidDataError("concept media must be a regular file")
+            if not 0 < metadata.st_size <= MAX_CONCEPT_PNG_BYTES:
+                raise InvalidDataError("concept media size is invalid")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                data = handle.read(MAX_CONCEPT_PNG_BYTES + 1)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        raise NotFoundError("concept media was not found") from None
+    except OSError:
+        raise StorageError("concept media could not be read") from None
+    if not 0 < len(data) <= MAX_CONCEPT_PNG_BYTES:
+        raise InvalidDataError("concept media size is invalid")
+    return data
 
 
 class FilesystemArtifactStore:
@@ -149,6 +178,72 @@ class FilesystemArtifactStore:
             path=relative,
             sha256=hashlib.sha256(data).hexdigest(),
         )
+
+    def read_artist_concept_sheet(self, relative_path: str) -> bytes:
+        try:
+            relative = TypeAdapter(WorkspacePath).validate_python(relative_path)
+        except ValidationError:
+            raise InvalidDataError("concept sheet path is invalid") from None
+        if PurePosixPath(relative).suffix != ".png":
+            raise InvalidDataError("concept sheet must be a PNG")
+        try:
+            return _read_bounded_regular(owned_path(self._workspace.root, relative))
+        except NotFoundError:
+            raise InvalidDataError("concept sheet was not found") from None
+
+    def stage_concept_blob(self, data: bytes, sha256: str) -> CatalogBlobRef:
+        try:
+            concept_png_dimensions(data)
+        except ValueError:
+            raise InvalidDataError("concept sheet PNG is invalid") from None
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise InvalidDataError("concept sheet digest does not match")
+        blob_id = uuid5(CONCEPT_NAMESPACE, f"concept-blob:.png:{sha256}")
+        ref = CatalogBlobRef(
+            blob_id=blob_id, path=f"{_CATALOG_DIRECTORY}/{blob_id}.png", sha256=sha256
+        )
+        try:
+            path = self._catalog_blob_path(ref)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            publish_exclusive(path, data)
+        except FileExistsError:
+            self.read_concept_blob(ref)
+        except (OSError, InvalidDataError):
+            raise StorageError("concept blob could not be staged") from None
+        return ref
+
+    def read_concept_blob(self, ref: CatalogBlobRef) -> bytes:
+        """Read the complete bounded PNG and verify it before returning bytes."""
+        try:
+            data = _read_bounded_regular(self._catalog_blob_path(ref))
+            concept_png_dimensions(data)
+            if hashlib.sha256(data).hexdigest() != ref.sha256:
+                raise ValueError("concept blob digest")
+        except (InvalidDataError, NotFoundError, ValueError):
+            raise StorageError("concept blob could not be verified") from None
+        return data
+
+    def stage_visual_render(self, data: bytes, request_sha256: str) -> ArtifactRef:
+        try:
+            concept_png_dimensions(data)
+        except ValueError:
+            raise StorageError("fixture render PNG is invalid") from None
+        artifact_id = uuid5(CONCEPT_NAMESPACE, f"visual-fixture-render:{request_sha256}")
+        ref = ArtifactRef(
+            artifact_id=artifact_id,
+            kind="render",
+            path=f"renders/{artifact_id}.png",
+            sha256=hashlib.sha256(data).hexdigest(),
+        )
+        path = owned_path(self._workspace.root, ref.path)
+        try:
+            publish_exclusive(path, data)
+        except FileExistsError:
+            try:
+                self.verify(ref)
+            except (InvalidDataError, NotFoundError):
+                raise StorageError("fixture render does not match its immutable bytes") from None
+        return ref
 
     def read_catalog_blob(self, ref: CatalogBlobRef) -> bytes:
         path = self._catalog_blob_path(ref)

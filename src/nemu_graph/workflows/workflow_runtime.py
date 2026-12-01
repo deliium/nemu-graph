@@ -19,6 +19,14 @@ from uuid import UUID
 from langgraph.types import Command
 from langsmith import tracing_context
 
+from nemu_graph.domain.concepts import (
+    CandidatePackageV1,
+    ConceptDecisionRecordV1,
+    ConceptDecisionResultV1,
+    ConceptRegistrationV1,
+    ConceptReviewCommandV1,
+    concept_review_id,
+)
 from nemu_graph.domain.execution import CancellationToken
 from nemu_graph.domain.revisions import ProjectDescriptor
 from nemu_graph.errors import (
@@ -27,20 +35,27 @@ from nemu_graph.errors import (
     StorageError,
     WorkflowConflictError,
 )
+from nemu_graph.services.concept_review import ConceptReviewService, brief_subject, current_entry
 from nemu_graph.services.generation_gateway import GenerationPolicy
-from nemu_graph.services.generation_report import build_story_plan_usage, build_usage_report
+from nemu_graph.services.generation_report import (
+    REPORT_STAGES,
+    build_story_plan_usage,
+    build_usage_report,
+)
 from nemu_graph.services.workflow_effects import (
     GenerationBinding,
     WorkflowProjectReader,
     WorkflowSessionPort,
 )
 from nemu_graph.services.workflow_runs import (
+    CONCEPT_STAGES,
     STAGES,
     WORKFLOW_SCHEMA_VERSION,
     ApprovalPrompt,
     ApprovalResume,
     ArtifactPointer,
     CheckpointSummary,
+    ConceptReviewPrompt,
     ContinueRun,
     ContinuityResult,
     RunStatus,
@@ -56,9 +71,11 @@ from nemu_graph.services.workflow_runs import (
     validate_history_limit,
 )
 from nemu_graph.workflows.chapter_workflow import build_chapter_graph
+from nemu_graph.workflows.concept_workflow import ConceptWorkflowDeps, build_concept_graph
 from nemu_graph.workflows.workflow_nodes import StageDeps, StubProducer
 from nemu_graph.workflows.workflow_state import (
     WorkflowState,
+    concept_binding_digest,
     continuity_binding_digest,
     initialize_state,
     pointer_from_payload,
@@ -101,6 +118,13 @@ class WorkflowRuntime:
     producer_factory: ProducerFactory | None = None
     read_story_plan: Callable[..., StoryPlanResult] | None = None
     read_continuity: Callable[..., ContinuityResult] | None = None
+    concept_factory: (
+        Callable[
+            [StartWorkflow, WorkflowSessionPort, CancellationToken | None], ConceptWorkflowDeps
+        ]
+        | None
+    ) = None
+    concept_review: Callable[[WorkflowSessionPort], ConceptReviewService] | None = None
 
 
 def _config(run_id: UUID) -> dict[str, object]:
@@ -136,10 +160,14 @@ def _get_state(graph: object, config: dict[str, object]) -> object:
         return graph.get_state(config)  # type: ignore[attr-defined]
 
 
-def _stage_names(names: object) -> tuple[str, ...]:
+def _stage_names(names: object, run: StartWorkflow) -> tuple[str, ...]:
     if not isinstance(names, (tuple, list)):
         return ()
-    return tuple(str(name) for name in names if str(name) in STAGES)
+    return tuple(
+        str(name)
+        for name in names
+        if str(name) in (CONCEPT_STAGES if run.concept is not None else STAGES)
+    )
 
 
 def _binding_matches(values: Mapping[str, object], run: StartWorkflow) -> bool:
@@ -151,6 +179,10 @@ def _binding_matches(values: Mapping[str, object], run: StartWorkflow) -> bool:
         and values.get("develop_concept") == run.develop_concept
         and values.get("require_concept_approval") == run.require_concept_approval
     ):
+        return False
+    if run.concept is not None:
+        return values.get("concept_binding_sha256") == concept_binding_digest(run)
+    if "concept_binding_sha256" in values:
         return False
     expected = continuity_binding_digest(run)
     if expected is None:
@@ -170,10 +202,13 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         *,
         script_path: str | None = None,
         continuity_input_path: str | None = None,
+        concept_registration: ConceptRegistrationV1 | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus:
         self._validate_project_binding(request)
         self._validate_invocation_options(request, script_path, continuity_input_path)
+        if request.concept is None and concept_registration is not None:
+            raise InvalidDataError("concept registration requires visual development")
         existing = self._inspect_existing(request.run_id)
         if existing is not None and existing != request:
             _LOGGER.warning(
@@ -191,6 +226,11 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             # settings or script bytes are needed.
             with self._runtime.open_session(initialize=False, migrate=True) as session:
                 self._require_generation_binding(session, request)
+                if (
+                    concept_registration is not None
+                    and session.concept_store.get_seed(request.run_id) != concept_registration
+                ):
+                    raise WorkflowConflictError("concept registration inputs conflict")
                 return self._start_with_session(
                     session,
                     request,
@@ -201,7 +241,10 @@ class LangGraphWorkflowRunService(WorkflowRunService):
 
         binding = self._binding_for_start(request, script_path)
         with self._runtime.open_session(initialize=True, migrate=True) as session:
-            session.run_store.register(request, binding=binding)
+            if request.concept is None:
+                session.run_store.register(request, binding=binding)
+            else:
+                session.run_store.register(request, binding=binding, concept=concept_registration)
             return self._start_with_session(
                 session,
                 request,
@@ -216,6 +259,9 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                 return session.run_store.get(run_id)
         except NotFoundError:
             return None
+
+    def registered_request(self, run_id: UUID) -> StartWorkflow | None:
+        return self._inspect_existing(canonical_uuid(run_id))
 
     def _start_with_session(
         self,
@@ -290,8 +336,10 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             run = self._registered_run(session, run_id, descriptor)
             self._validate_invocation_options(run, script_path, continuity_input_path)
             self._require_generation_binding(session, run)
-            if run.generation_mode == "story-plan" and isinstance(request, ApprovalResume):
-                raise WorkflowConflictError("story plan runs do not accept approvals")
+            if run.generation_mode in ("story-plan", "visual-development") and isinstance(
+                request, ApprovalResume
+            ):
+                raise WorkflowConflictError("workflow recipe does not accept legacy approvals")
             if session.checkpointer is not None:
                 graph = self._graph(session, run, script_path, continuity_input_path, cancellation)
                 return self._resume_with_graph(graph, run, request, session)
@@ -331,7 +379,10 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             attempts = session.generation_store.attempts_for_run(run_id)
             results = session.generation_store.results_for_run(run_id)
             input_ceiling, output_ceiling = _policy_ceilings(binding)
-            if binding is not None and binding.generation_mode == "story-plan":
+            if binding is not None and binding.generation_mode in (
+                "story-plan",
+                "visual-development",
+            ):
                 return build_story_plan_usage(
                     run_id,
                     binding,
@@ -340,6 +391,9 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                     results,
                     input_ceiling=input_ceiling,
                     output_ceiling=output_ceiling,
+                    stage_order=("concept_brief",)
+                    if binding.generation_mode == "visual-development"
+                    else REPORT_STAGES,
                 )
             return build_usage_report(
                 run_id,
@@ -383,11 +437,22 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         values = dict(getattr(snapshot, "values", {}) or {})
         if values:
             self._validate_values(values, run)
+            if run.concept is not None:
+                self._validate_concept_checkpoint(session, run, values)
             if values.get("outcome") in ("completed", "rejected", "failed"):
                 raise WorkflowConflictError("workflow is already terminal")
 
         interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
         if interrupts:
+            if run.concept is not None and isinstance(request, ContinueRun):
+                prompt = self._concept_prompt(interrupts, run, session, values)
+                intent = session.concept_store.find_round_decision(run.run_id, prompt.round)
+                if intent is None or intent.interrupt_id != prompt.interrupt_id:
+                    raise WorkflowConflictError("concept review has no stored decision intent")
+                self._resume_concept_interrupt(graph, run, intent)
+                return self._project(
+                    graph, _get_state(graph, config), run, history_limit=0, session=session
+                )
             if not isinstance(request, ApprovalResume):
                 raise WorkflowConflictError("workflow is waiting for approval")
             target = next(
@@ -432,6 +497,72 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             session=session,
         )
 
+    def _resume_concept_interrupt(
+        self, graph: object, run: StartWorkflow, record: ConceptDecisionRecordV1
+    ) -> None:
+        _LOGGER.debug(
+            "concept round resumed",
+            extra={
+                "event": "concept_round_resumed",
+                "run_id": str(run.run_id),
+                "round": record.round,
+            },
+        )
+        with tracing_context(enabled=False):
+            graph.invoke(  # type: ignore[attr-defined]
+                Command(
+                    resume={record.interrupt_id: {"decision_id": str(record.command.decision_id)}}
+                ),
+                _config(run.run_id),
+                durability="sync",
+            )
+
+    def concept_decide(
+        self,
+        run_id: UUID,
+        interrupt_id: str,
+        command: ConceptReviewCommandV1,
+        *,
+        cancellation: CancellationToken | None = None,
+    ) -> ConceptDecisionResultV1:
+        run_id = canonical_uuid(run_id)
+        descriptor = self._runtime.open_reader().descriptor()
+        with self._runtime.open_session(initialize=False, migrate=True) as session:
+            run = self._registered_run(session, run_id, descriptor)
+            if run.concept is None or self._runtime.concept_review is None:
+                raise WorkflowConflictError("workflow is not a concept run")
+            service = self._runtime.concept_review(session)
+            prior = session.concept_store.get_decision(command.decision_id)
+            if prior is not None and (
+                prior.run_id != run_id
+                or prior.interrupt_id != interrupt_id
+                or prior.command != command
+            ):
+                raise WorkflowConflictError("concept decision conflicts with prior use")
+            graph = self._graph(session, run, None, None, cancellation)
+            snapshot = _get_state(graph, _config(run_id))
+            if _checkpoint_id(snapshot) is None and self._has_progress(session, run_id):
+                raise StorageError("workflow progress exists without a checkpoint")
+            values = dict(getattr(snapshot, "values", {}) or {})
+            if values:
+                self._validate_values(values, run)
+                self._validate_concept_checkpoint(session, run, values)
+            interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
+            prompt = self._concept_prompt(interrupts, run, session, values) if interrupts else None
+            active = prompt is not None and prompt.interrupt_id == interrupt_id
+            if prior is not None and not active:
+                if prior.result is None:
+                    raise WorkflowConflictError("concept intent has no active interrupt")
+                return service.apply(prior)
+            if not active or prompt is None or command.review_id != prompt.review_id:
+                raise WorkflowConflictError("concept review interrupt is stale")
+            record = service.reserve(run_id, prompt.round, interrupt_id, command)
+            self._resume_concept_interrupt(graph, run, record)
+            stored = session.concept_store.get_decision(command.decision_id)
+            if stored is None or stored.result is None:
+                raise StorageError("concept decision result is missing")
+            return service.apply(stored)
+
     def _registered_run(
         self,
         session: WorkflowSessionPort,
@@ -449,6 +580,8 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         script_path: str | None,
         continuity_input_path: str | None,
     ) -> None:
+        if run.concept is not None and script_path is not None:
+            raise InvalidDataError("concept runs reject a script path")
         if run.generation_mode == "visual-continuity":
             if script_path is not None:
                 raise InvalidDataError("continuity runs reject a script path")
@@ -496,7 +629,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             return None
         if binding is not None and binding.generation_mode != run.generation_mode:
             raise StorageError("generation binding does not match the run")
-        if run.generation_mode in ("structured", "story-plan"):
+        if run.generation_mode in ("structured", "story-plan", "visual-development"):
             if binding is None:
                 raise StorageError("generation binding is missing")
             if binding.generation_mode != run.generation_mode:
@@ -506,6 +639,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         return binding
 
     def _has_progress(self, session: WorkflowSessionPort, run_id: UUID) -> bool:
+        run = session.run_store.get(run_id)
         return (
             session.effect_store.has_receipts(run_id)
             or session.generation_store.has_generation_progress(run_id)
@@ -513,6 +647,11 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             or session.story_plan_store.get_parse(run_id) is not None
             or session.story_plan_store.get_failure(run_id) is not None
             or session.continuity_store.has_publication(run_id)
+            or (
+                run is not None
+                and run.concept is not None
+                and session.concept_store.has_progress(run_id)
+            )
         )
 
     def _graph(
@@ -525,6 +664,11 @@ class LangGraphWorkflowRunService(WorkflowRunService):
     ) -> object:
         if session.checkpointer is None:
             raise StorageError("workflow checkpoint storage is unavailable")
+        if run.concept is not None:
+            if self._runtime.concept_factory is None:
+                raise StorageError("concept workflow is not configured")
+            concept_deps = self._runtime.concept_factory(run, session, cancellation)
+            return build_concept_graph(run, concept_deps, session.checkpointer)
         producers: dict[Stage, StubProducer] = dict(self._runtime.producers)
         binding = None
         if run.generation_mode in ("structured", "story-plan", "visual-continuity"):
@@ -584,15 +728,27 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         warning_codes = tuple(str(code) for code in values.get("warning_codes", []))
         outcome = str(values.get("outcome", "running"))
         interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
-        next_stages = _stage_names(getattr(snapshot, "next", ()))
+        next_stages = _stage_names(getattr(snapshot, "next", ()), run)
+        concept_review = None
+        if run.concept is not None:
+            if session is None:
+                raise StorageError("concept session is missing")
+            self._validate_concept_checkpoint(session, run, values)
 
         if interrupts:
             status: RunStatus = "interrupted"
-            approval = self._approval_prompt(interrupts)
+            if run.concept is not None:
+                assert session is not None
+                concept_review = self._concept_prompt(interrupts, run, session, values)
+                approval = None
+            else:
+                approval = self._approval_prompt(interrupts)
             _LOGGER.info(
                 "workflow paused",
                 extra={
-                    "event": "workflow_paused",
+                    "event": "concept_waiting_for_review"
+                    if run.concept is not None
+                    else "workflow_paused",
                     "run_id": str(run.run_id),
                     "status": "interrupted",
                     "mode": run.mode,
@@ -607,7 +763,9 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             _LOGGER.info(
                 "workflow finished",
                 extra={
-                    "event": "workflow_finished",
+                    "event": "concept_run_completed"
+                    if run.concept is not None and status == "completed"
+                    else "workflow_finished",
                     "run_id": str(run.run_id),
                     "status": status,
                     "error_code": values.get("error_code"),
@@ -646,6 +804,86 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             error_code=cast(str | None, values.get("error_code")),
             approval=approval,
             history=history,
+            concept_review=concept_review,
+            concept_round=cast(int | None, values.get("concept_round")),
+        )
+
+    def _validate_concept_checkpoint(
+        self, session: WorkflowSessionPort, run: StartWorkflow, values: Mapping[str, object]
+    ) -> None:
+        round = cast(int, values["concept_round"])
+        markers = cast(dict[str, str], values["concept_packages"])
+        statuses = cast(dict[str, str], values["stage_statuses"])
+        for stage, key in (("concept_brief", "brief"), ("concept_candidates", "candidates")):
+            if key in markers:
+                published = session.concept_store.get_round(run.run_id, round, cast(Any, key))
+                if published is None or markers[key] != published.package_id:
+                    raise StorageError("concept checkpoint package marker does not match")
+            elif statuses[stage] == "done":
+                raise StorageError("concept checkpoint package marker is missing")
+        decision_id = values.get("concept_decision_id")
+        outcome = values.get("outcome")
+        if outcome in ("completed", "rejected") or values.get("error_code") == "workflow_conflict":
+            if not isinstance(decision_id, str):
+                raise StorageError("concept terminal decision marker is missing")
+            record = session.concept_store.get_decision(canonical_uuid(decision_id))
+            disposition = {
+                "completed": ("approve", "applied"),
+                "rejected": ("reject", "applied"),
+                "failed": ("approve", "conflict"),
+            }.get(str(outcome))
+            if (
+                record is None
+                or record.result is None
+                or record.run_id != run.run_id
+                or record.round != round
+                or (record.result.action, record.result.outcome) != disposition
+                or self._runtime.concept_review is None
+            ):
+                raise StorageError("concept terminal decision does not match the checkpoint")
+            self._runtime.concept_review(session).apply(record)
+        elif round:
+            prior = session.concept_store.find_round_decision(run.run_id, round - 1)
+            if (
+                prior is None
+                or prior.result is None
+                or prior.command.action != "revise"
+                or prior.result.outcome != "applied"
+                or str(prior.command.decision_id) != decision_id
+            ):
+                raise StorageError("concept checkpoint round has no matching predecessor")
+
+    def _concept_prompt(
+        self,
+        interrupts: tuple[Any, ...],
+        run: StartWorkflow,
+        session: WorkflowSessionPort,
+        values: Mapping[str, object],
+    ) -> ConceptReviewPrompt:
+        if len(interrupts) != 1:
+            raise StorageError("concept checkpoint must have one review interrupt")
+        item = interrupts[0]
+        round = cast(int, values["concept_round"])
+        published = session.concept_store.get_round(run.run_id, round, "candidates")
+        if published is None or not isinstance(published.package, CandidatePackageV1):
+            raise StorageError("concept review package is missing")
+        review_id = concept_review_id(run.run_id, round, published.package_id)
+        expected = {
+            "kind": "visual_development_review",
+            "round": round,
+            "review_id": str(review_id),
+            "package_id": published.package_id,
+        }
+        if item.value != expected or not isinstance(item.id, str) or not item.id:
+            raise StorageError("concept review interrupt does not match the checkpoint")
+        revision = self._runtime.open_reader().load_project_revision(run.revision_id)
+        return ConceptReviewPrompt(
+            item.id,
+            review_id,
+            round,
+            published.package_id,
+            run.revision_id,
+            current_entry(revision.assets, brief_subject(published.package)),
         )
 
     def _validate_story_plan_completion(
@@ -738,6 +976,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             error_code=None,
             approval=None,
             history=history,
+            concept_round=0 if run.concept is not None else None,
         )
 
     def _approval_prompt(self, interrupts: tuple[Any, ...]) -> ApprovalPrompt:
@@ -786,7 +1025,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             entries.append(
                 CheckpointSummary(
                     checkpoint_id=checkpoint_id,
-                    next_stages=_stage_names(getattr(snapshot, "next", ())),
+                    next_stages=_stage_names(getattr(snapshot, "next", ()), run),
                     status=self._history_status(snapshot, run),
                 )
             )
@@ -795,7 +1034,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
     def _history_status(self, snapshot: object, run: StartWorkflow) -> RunStatus:
         values = dict(getattr(snapshot, "values", {}) or {})
         interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
-        next_stages = _stage_names(getattr(snapshot, "next", ()))
+        next_stages = _stage_names(getattr(snapshot, "next", ()), run)
         if interrupts:
             return "interrupted"
         if next_stages:

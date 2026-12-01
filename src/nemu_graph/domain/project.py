@@ -8,11 +8,11 @@ from uuid import UUID
 from pydantic import field_validator, model_validator
 
 from nemu_graph.domain.values import (
+    CreativeProvenance,
     DomainModel,
     NonBlankText,
     NonNegativeInt,
     PositiveInt,
-    SourceProvenance,
 )
 
 DialogueKind = Literal["speech", "narration", "unspecified"]
@@ -62,7 +62,7 @@ class SFX(DomainModel):
     """One sound-effect line with stable identity."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     text: NonBlankText
     meaning: NonBlankText | None = None
 
@@ -71,7 +71,7 @@ class Dialogue(DomainModel):
     """One verbatim dialogue or narration line."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     text: str
     kind: DialogueKind = "unspecified"
     speaker_id: UUID | None = None
@@ -112,7 +112,7 @@ class NarrativeBeat(DomainModel):
     """One narrative unit that panels may illustrate."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     intent: NonBlankText
     spatial_state: SpatialState | None = None
 
@@ -121,7 +121,7 @@ class Panel(DomainModel):
     """Narrative intent, camera direction, layout, and words for one panel."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     intent: NonBlankText
     beat_id: UUID | None = None
     camera: CameraDirection | None = None
@@ -134,7 +134,7 @@ class Page(DomainModel):
     """One page whose panel sequence is explicit and independent of layout."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     panels: tuple[Panel, ...] = ()
     reading_order: ReadingOrder
     canvas: Canvas | None = None
@@ -179,7 +179,7 @@ class Scene(DomainModel):
     """A scene grouping narrative beats and an optional location reference."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     intent: NonBlankText
     beats: tuple[NarrativeBeat, ...] = ()
     location_id: UUID | None = None
@@ -189,7 +189,7 @@ class Chapter(DomainModel):
     """A chapter owning its scenes, beats, pages, and panels."""
 
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     title: NonBlankText
     scenes: tuple[Scene, ...] = ()
     pages: tuple[Page, ...] = ()
@@ -209,7 +209,7 @@ class Project(DomainModel):
 
     schema_version: Literal[2]
     id: UUID
-    source: SourceProvenance
+    source: CreativeProvenance
     title: NonBlankText
     locale: Literal["ja-JP"] = "ja-JP"
     chapters: tuple[Chapter, ...] = ()

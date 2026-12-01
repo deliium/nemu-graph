@@ -9,8 +9,10 @@ from __future__ import annotations
 import hashlib
 from typing import Literal, TypedDict
 
+from nemu_graph.domain.concepts import concept_digest
 from nemu_graph.services.workflow_effects import canonical_json_bytes
 from nemu_graph.services.workflow_runs import (
+    CONCEPT_STAGES,
     MAX_WARNING_CODES,
     STAGES,
     ArtifactPointer,
@@ -55,6 +57,10 @@ class WorkflowState(TypedDict, total=False):
     outcome: WorkflowOutcome
     error_code: str | None
     continuity_binding_sha256: str | None
+    concept_binding_sha256: str
+    concept_round: int
+    concept_packages: dict[str, str]
+    concept_decision_id: str
 
 
 def pointer_payload(pointer: ArtifactPointer) -> ArtifactPointerDict:
@@ -96,6 +102,8 @@ def continuity_binding_digest(request: StartWorkflow) -> str | None:
 
 
 def initial_stage_statuses(request: StartWorkflow) -> dict[Stage, StageStatus]:
+    if request.concept is not None:
+        return dict.fromkeys(CONCEPT_STAGES, "pending")
     statuses: dict[Stage, StageStatus] = {stage: "pending" for stage in STAGES}
     if request.generation_mode == "visual-continuity":
         for stage in STAGES:
@@ -113,6 +121,8 @@ def initial_stage_statuses(request: StartWorkflow) -> dict[Stage, StageStatus]:
 
 
 def initial_warning_codes(request: StartWorkflow) -> list[str]:
+    if request.concept is not None:
+        return []
     codes: list[str] = []
     if not request.develop_concept:
         codes.append("concept_skipped")
@@ -145,7 +155,27 @@ def initialize_state(request: StartWorkflow) -> WorkflowState:
     digest = continuity_binding_digest(request)
     if digest is not None:
         state["continuity_binding_sha256"] = digest
+    if request.concept is not None:
+        state["concept_binding_sha256"] = concept_binding_digest(request)
+        state["concept_round"] = 0
+        state["concept_packages"] = {}
     return state
+
+
+def concept_binding_digest(request: StartWorkflow) -> str:
+    assert request.concept is not None
+    return concept_digest(
+        canonical_json_bytes(
+            {
+                "run_id": str(request.run_id),
+                "project_id": str(request.project_id),
+                "chapter_id": str(request.chapter_id),
+                "revision_id": str(request.revision_id),
+                "retry_budget": request.retry_budget,
+                "concept": request.concept.model_dump(mode="json"),
+            }
+        )
+    )
 
 
 def with_warning(existing: list[str], code: str) -> list[str]:
@@ -171,11 +201,56 @@ def validate_state_shape(state: WorkflowState) -> None:
     if type(version) is not int or version != WORKFLOW_STATE_SCHEMA_VERSION:
         raise ValueError("checkpoint schema version is unsupported")
     statuses = state.get("stage_statuses")
-    if not isinstance(statuses, dict) or set(statuses) != set(STAGES):
+    is_concept = "concept_binding_sha256" in state
+    if not isinstance(statuses, dict) or set(statuses) != set(
+        CONCEPT_STAGES if is_concept else STAGES
+    ):
         raise ValueError("checkpoint stage statuses are incomplete")
+    if is_concept:
+        round = state.get("concept_round")
+        packages = state.get("concept_packages")
+        if (
+            type(round) is not int
+            or not 0 <= round <= 2
+            or not isinstance(packages, dict)
+            or set(packages) - {"brief", "candidates"}
+            or not all(_sha(value) for value in packages.values())
+            or not _sha(state["concept_binding_sha256"])
+            or state.get("artifact_refs")
+            or state.get("continuity_binding_sha256") is not None
+            or any(
+                value not in {"pending", "done", "failed", "rejected"}
+                for value in statuses.values()
+            )
+            or not _decision_id_is_valid(state.get("concept_decision_id"))
+        ):
+            raise ValueError("concept checkpoint fields are invalid")
+    elif any(key.startswith("concept_") for key in state):
+        raise ValueError("unexpected concept checkpoint fields")
     outcome = state.get("outcome")
     if outcome not in ("running", "completed", "rejected", "failed"):
         raise ValueError("checkpoint outcome is invalid")
+
+
+def _sha(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _decision_id_is_valid(value: object) -> bool:
+    from uuid import UUID
+
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def completed_stages(state: WorkflowState) -> set[Stage]:

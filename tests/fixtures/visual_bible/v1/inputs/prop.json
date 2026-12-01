@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "story_plan_id": "0000000000000000000000000000000000000000000000000000000000000000",
+  "track": "prop",
+  "subject": {"kind": "prop", "ref": {"id": "80000000-0000-4000-8000-000000000999", "version": 1}},
+  "sheet_kinds": ["object"],
+  "constraints": ["Keep the curved handle."]
+}

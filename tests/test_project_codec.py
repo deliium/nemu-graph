@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from nemu_graph.domain.assets import AssetManifest
 from nemu_graph.domain.project import Project
 from nemu_graph.domain.project_codec import (
     decode_json_object,
     decode_project,
+    encode_json,
     encode_project,
     validated_for_write,
 )
@@ -21,6 +23,30 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "example-project"
 PROJECT_ID = "11111111-1111-4111-8111-111111111111"
 PAGE_ID = "22222222-2222-4222-8222-222222222222"
 PANEL_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def test_historical_v2_catalog_bytes_survive_new_optional_fields() -> None:
+    raw = (FIXTURES.with_name("example-project-v2") / "assets.json").read_bytes()
+    manifest = AssetManifest.model_validate(decode_json_object(raw))
+    encoded = encode_json(validated_for_write(manifest))
+    assert hashlib.sha256(encoded).hexdigest() == (
+        "ec09fc280ffd6604cdea30490407b4369707b5a8d46f6a97fc5ddfc5c3d22657"
+    )
+    assert encode_json(AssetManifest.model_validate(decode_json_object(encoded))) == encoded
+
+
+def test_empty_synthesized_catalog_retains_original_defaults() -> None:
+    manifest = AssetManifest(
+        schema_version=1,
+        project_id=_descriptor().project_id,
+        revision_id=_descriptor().project_id,
+    )
+    assert encode_json(validated_for_write(manifest)) == (
+        b'{"concepts":[],"pages":[],"project_id":"11111111-1111-4111-8111-111111111111",'
+        b'"references":[],"renders":[],"revision_id":"11111111-1111-4111-8111-111111111111",'
+        b'"schema_version":1,"sources":[],"visual_bible":{"appearances":[],"approvals":[],'
+        b'"briefs":[],"characters":[],"entries":[],"locations":[],"variants":[]}}\n'
+    )
 
 
 def _descriptor() -> ProjectDescriptor:

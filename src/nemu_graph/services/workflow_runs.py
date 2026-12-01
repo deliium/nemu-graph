@@ -12,6 +12,13 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import UUID
 
+from pydantic import Field, model_validator
+
+from nemu_graph.domain.concepts import (
+    ConceptDecisionResultV1,
+    ConceptRegistrationV1,
+    ConceptReviewCommandV1,
+)
 from nemu_graph.domain.continuity import (
     CONTINUITY_RECIPE_VERSION,
     CONTINUITY_SCHEMA_VERSION,
@@ -19,6 +26,14 @@ from nemu_graph.domain.continuity import (
 )
 from nemu_graph.domain.execution import CancellationToken
 from nemu_graph.domain.story_plan import StoryPlan, StoryPlanOptions
+from nemu_graph.domain.values import FrozenDomainModel, Sha256, VersionRef
+from nemu_graph.domain.visual_bible import (
+    ConceptTrack,
+    ConceptVersion,
+    EntrySubject,
+    SheetKind,
+    validate_track,
+)
 from nemu_graph.errors import InvalidDataError
 
 WORKFLOW_SCHEMA_VERSION = 1
@@ -40,11 +55,16 @@ Stage = Literal[
     "compose",
     "review",
     "export",
+    "concept_brief",
+    "concept_candidates",
+    "concept_review",
 ]
 StageStatus = Literal["pending", "done", "skipped", "retry_pending", "failed", "rejected"]
 RunStatus = Literal["ready", "interrupted", "recoverable", "completed", "rejected", "failed"]
 WorkflowMode = Literal["structural", "comfyui"]
-GenerationMode = Literal["offline", "structured", "story-plan", "visual-continuity"]
+GenerationMode = Literal[
+    "offline", "structured", "story-plan", "visual-continuity", "visual-development"
+]
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 StoryPlanUnitKind = Literal["segmentation", "scene"]
 ApprovalDecision = Literal["approve", "reject"]
@@ -87,6 +107,13 @@ ARTIFACT_STAGES: tuple[Stage, ...] = (
     "review",
     "export",
 )
+CONCEPT_STAGES: tuple[Stage, ...] = (
+    "load",
+    "concept_brief",
+    "concept_candidates",
+    "concept_review",
+)
+CONCEPT_ARTIFACT_STAGES: tuple[Stage, ...] = ("concept_brief", "concept_candidates")
 
 
 def canonical_uuid(value: object) -> UUID:
@@ -139,6 +166,39 @@ class ContinuityRunInputs:
             raise InvalidDataError("continuity recipe version is unsupported")
 
 
+ConceptPlanner = Literal["structured", "fixture"]
+ConceptMedia = Literal["artist", "fixture"]
+
+
+class ConceptRunInputsV1(FrozenDomainModel):
+    """Immutable public selectors for the standalone concept recipe."""
+
+    recipe_version: ConceptVersion = 1
+    story_plan_id: Sha256
+    story_plan_base: UUID
+    storyboard_sha256: Sha256
+    track: ConceptTrack
+    subject: EntrySubject
+    sheet_kinds: tuple[SheetKind, ...]
+    input_sha256: Sha256
+    planner: ConceptPlanner
+    media: ConceptMedia
+    fixture_replies_sha256: Sha256 | None = None
+    artist_manifest_sha256: Sha256 | None = None
+    reference_fingerprints: tuple[Sha256, ...] = Field(default=(), max_length=8)
+
+    @model_validator(mode="after")
+    def _validate_selectors(self) -> ConceptRunInputsV1:
+        validate_track(self.track, self.subject.kind, self.sheet_kinds)
+        if (self.planner == "fixture") != (self.fixture_replies_sha256 is not None):
+            raise ValueError("concept: fixture_planner_digest")
+        if (self.media == "artist") != (self.artist_manifest_sha256 is not None):
+            raise ValueError("concept: artist_media_digest")
+        if self.reference_fingerprints != tuple(sorted(set(self.reference_fingerprints))):
+            raise ValueError("concept: unordered_reference_fingerprints")
+        return self
+
+
 @dataclass(frozen=True, slots=True)
 class StartWorkflow:
     """Immutable caller inputs for one chapter run."""
@@ -154,6 +214,7 @@ class StartWorkflow:
     generation_mode: GenerationMode = "offline"
     story_options: StoryPlanOptions | None = None
     continuity: ContinuityRunInputs | None = None
+    concept: ConceptRunInputsV1 | None = None
 
     def __post_init__(self) -> None:
         for name in ("run_id", "project_id", "chapter_id", "revision_id"):
@@ -165,6 +226,7 @@ class StartWorkflow:
             "structured",
             "story-plan",
             "visual-continuity",
+            "visual-development",
         ):
             raise InvalidDataError("generation mode is invalid")
         if type(self.develop_concept) is not bool:
@@ -195,6 +257,15 @@ class StartWorkflow:
                 raise InvalidDataError("continuity inputs are required")
         elif self.continuity is not None:
             raise InvalidDataError("continuity inputs require the continuity mode")
+        if self.generation_mode == "visual-development":
+            if self.mode != "structural":
+                raise InvalidDataError("visual development requires structural composition")
+            if self.develop_concept or self.require_concept_approval:
+                raise InvalidDataError("visual development forbids legacy concept selectors")
+            if not isinstance(self.concept, ConceptRunInputsV1):
+                raise InvalidDataError("visual development inputs are required")
+        elif self.concept is not None:
+            raise InvalidDataError("visual development inputs require the visual-development mode")
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +292,29 @@ class ApprovalPrompt:
     interrupt_id: str
     kind: Literal["concept_approval"]
     concept: ArtifactPointer
+
+
+@dataclass(frozen=True, slots=True)
+class ConceptReviewPrompt:
+    interrupt_id: str
+    review_id: UUID
+    round: int
+    package_id: str
+    expected_head: UUID
+    expected_entry: VersionRef | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "kind": "visual_development_review",
+            "interrupt_id": self.interrupt_id,
+            "review_id": str(self.review_id),
+            "round": self.round,
+            "package_id": self.package_id,
+            "expected_head": str(self.expected_head),
+            "expected_entry": (
+                None if self.expected_entry is None else self.expected_entry.model_dump(mode="json")
+            ),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,7 +404,7 @@ class UnitUsage:
 
     stage: Stage
     slot: int
-    kind: StoryPlanUnitKind
+    kind: StoryPlanUnitKind | Literal["concept_brief"]
     usage: StageUsage
 
     def to_dict(self) -> dict[str, object]:
@@ -371,6 +465,8 @@ class WorkflowStatus:
     error_code: str | None
     approval: ApprovalPrompt | None = None
     history: tuple[CheckpointSummary, ...] = ()
+    concept_review: ConceptReviewPrompt | None = None
+    concept_round: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Render the stable JSON shape used by the CLI."""
@@ -388,7 +484,7 @@ class WorkflowStatus:
             "next_stages": list(self.next_stages),
             "stage_statuses": {
                 stage: self.stage_statuses[stage]
-                for stage in STAGES
+                for stage in (STAGES if self.concept_round is None else CONCEPT_STAGES)
                 if stage in self.stage_statuses
             },
             "retries_remaining": self.retries_remaining,
@@ -422,6 +518,11 @@ class WorkflowStatus:
                 for entry in self.history
             ],
         }
+        if self.concept_round is not None:
+            payload["concept_round"] = self.concept_round
+            payload["concept_review"] = (
+                None if self.concept_review is None else self.concept_review.to_dict()
+            )
         return payload
 
 
@@ -472,6 +573,7 @@ class WorkflowRunService(Protocol):
         *,
         script_path: str | None = None,
         continuity_input_path: str | None = None,
+        concept_registration: ConceptRegistrationV1 | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus: ...
 
@@ -488,6 +590,17 @@ class WorkflowRunService(Protocol):
     ) -> WorkflowStatus: ...
 
     def usage(self, run_id: UUID) -> WorkflowUsage: ...
+
+    def registered_request(self, run_id: UUID) -> StartWorkflow | None: ...
+
+    def concept_decide(
+        self,
+        run_id: UUID,
+        interrupt_id: str,
+        command: ConceptReviewCommandV1,
+        *,
+        cancellation: CancellationToken | None = None,
+    ) -> ConceptDecisionResultV1: ...
 
     def story_plan(
         self,
@@ -510,6 +623,7 @@ __all__ = [
     "ArtifactPointer",
     "AttemptUsage",
     "CheckpointSummary",
+    "ConceptRunInputsV1",
     "ContinueRun",
     "ContinuityResult",
     "ContinuityRunInputs",

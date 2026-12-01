@@ -36,6 +36,8 @@ _ALLOWED_CONTEXT = (
     "variant",
     "disposition",
     "completeness",
+    "round",
+    "omitted_count",
 )
 _LEVELS = {
     "DEBUG": logging.DEBUG,
