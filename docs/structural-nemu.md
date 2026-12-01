@@ -38,6 +38,16 @@ stderr diagnostic with `error_code`, fixed `message`, and ordered `failed_pages`
 (findings plus `omitted_count` per page), leaves stdout empty, and writes no new
 manifest.
 
+## Relationship to optional rendering
+
+Structural Nemu is the default, fully offline storyboard path; it needs no
+renderer, model, GPU, or network. `nemu render panel` can later consume a
+published structural page strictly as a placement reference while requesting an
+independent raster size. Disabling or failing the optional ComfyUI backend never
+blocks structural export, and a missing backend fails closed with
+`render_unavailable` pointing back to this command. See
+[ComfyUI Render Drafts](comfyui-rendering.md).
+
 ## Geometry contract
 
 All geometry is integer, top-left, half-open `[x, x+width) × [y, y+height)`.

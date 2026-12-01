@@ -36,10 +36,11 @@ src/nemu_graph/
 ├── services/        # Ports and reusable use cases (projects, workflow DTOs,
 │                    # effect contracts) — transport-neutral
 ├── repositories/    # Filesystem and SQLite adapters, revision publication,
-│                    # workflow runtime storage
+│                    # workflow runtime storage, render journal and artifacts
 ├── workflows/       # LangGraph graphs, checkpoint state, nodes, run service
-├── integrations/    # Replaceable external adapters (DeepSeek provider)
-├── transport/       # Composition root; in-process assembly, future local API
+├── integrations/    # Replaceable external adapters (DeepSeek, ComfyUI)
+├── transport/       # Composition root; in-process assembly, render commands,
+│                    # future local API
 ├── layout/          # Pure structural input projection, templates, validation
 ├── composition/     # Deterministic structural SVG assembly
 ├── export/          # Reserved: layered/flattened output conversion
@@ -103,6 +104,12 @@ Dependencies point inward. The allowlist is executable, not aspirational:
    unless explicitly selected, and tests run with sockets disabled.
 7. **Replaceable boundaries:** layout and composition implement only the pure
    structural Nemu path; layering and `.kra` export stay separate future work.
+8. **Optional rendering is a discrete command:** ComfyUI drafts live in a
+   versioned render-only journal and immutable overlay, never in graph
+   checkpoints, creative revisions, or artist files. `domain/render_drafts.py`
+   and `domain/render_recipes.py` are IO-free; `services/render_inputs.py` and
+   `services/render_jobs.py` are transport-neutral; `integrations/comfyui.py`
+   holds the loopback adapter; `transport/render_runtime.py` assembles it.
 
 ## Code Organization Note
 

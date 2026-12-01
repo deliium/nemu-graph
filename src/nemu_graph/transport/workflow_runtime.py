@@ -212,6 +212,54 @@ from nemu_graph.services.workflow_runs import (
     WorkflowUsage,
 )
 from nemu_graph.settings import Settings, load_settings
+from nemu_graph.transport.render_runtime import (  # noqa: F401
+    ConceptRenderSourceV1 as ConceptRenderSourceV1,
+)
+from nemu_graph.transport.render_runtime import (
+    ConceptRenderTargetV1 as ConceptRenderTargetV1,
+)
+from nemu_graph.transport.render_runtime import (
+    PanelRenderTargetV1 as PanelRenderTargetV1,
+)
+from nemu_graph.transport.render_runtime import (
+    PlannedConceptBriefLookup as PlannedConceptBriefLookup,
+)
+from nemu_graph.transport.render_runtime import (
+    RenderCommandResult as RenderCommandResult,
+)
+from nemu_graph.transport.render_runtime import (
+    RenderJobV1 as RenderJobV1,
+)
+from nemu_graph.transport.render_runtime import (
+    RenderManifestV1 as RenderManifestV1,
+)
+from nemu_graph.transport.render_runtime import (
+    RenderStartOptions as RenderStartOptions,
+)
+from nemu_graph.transport.render_runtime import (
+    prepare_concept_render as prepare_concept_render,
+)
+from nemu_graph.transport.render_runtime import (
+    prepare_panel_render as prepare_panel_render,
+)
+from nemu_graph.transport.render_runtime import (
+    read_planned_concept_brief as read_planned_concept_brief,
+)
+from nemu_graph.transport.render_runtime import (
+    render_cancel as render_cancel,
+)
+from nemu_graph.transport.render_runtime import (
+    render_media as render_media,
+)
+from nemu_graph.transport.render_runtime import (
+    render_resume as render_resume,
+)
+from nemu_graph.transport.render_runtime import (
+    render_start as render_start,
+)
+from nemu_graph.transport.render_runtime import (
+    render_status as render_status,
+)
 from nemu_graph.workflows.checkpoints import make_checkpointer
 from nemu_graph.workflows.concept_workflow import ConceptWorkflowDeps
 from nemu_graph.workflows.workflow_nodes import (

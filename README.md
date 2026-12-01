@@ -6,13 +6,15 @@ generation boundaries, and deterministic structural composition. Krita remains
 the editor; the Core does not embed a canvas or GUI.
 
 This repository contains the foundation, domain/persistence, workflow-runtime,
-panel-direction, and structural-composition milestones: an installable offline
-Core, typed configuration, versioned v2 creative and sidecar schemas, JSON/SQLite
-local storage with v1 read-through migration, a read-only project-status graph, a
-durable checkpointed chapter workflow runtime with offline stubs, a replaceable
-DeepSeek adapter behind a bounded structured-generation gateway, and an offline
-Structural Nemu SVG layout engine. There is no live renderer, localhost server,
-Krita plugin, layered `.kra` export, or custom UI yet.
+panel-direction, structural-composition, and optional ComfyUI render milestones:
+an installable offline Core, typed configuration, versioned v2 creative and
+sidecar schemas, JSON/SQLite local storage with v1 read-through migration, a
+read-only project-status graph, a durable checkpointed chapter workflow runtime
+with offline stubs, a replaceable DeepSeek adapter behind a bounded
+structured-generation gateway, an offline Structural Nemu SVG layout engine, and
+an opt-in loopback ComfyUI render-draft backend. Rendering is disabled by default
+and never replaces artist files, revisions, approvals, or dialogue. There is no
+localhost API, Krita plugin, layered `.kra` export, or custom UI yet.
 
 ## Requirements
 
@@ -36,6 +38,9 @@ nemu --version
 nemu config-check --env-file .env.example
 nemu workflow status --project-root ./project --run-id <uuid> --history 5
 nemu structural-nemu --project-root ./project --direction-id <sha256>
+nemu render panel --help
+nemu render concept --help
+nemu render status --project-root ./project --draft-id <uuid>
 python -m nemu_graph --help
 ```
 
@@ -63,11 +68,20 @@ content fingerprint, and writes an immutable chapter manifest under
 no GPU, Krita, ComfyUI, provider, or concept approval is involved. See
 [Structural Nemu](docs/structural-nemu.md).
 
+`nemu render panel|concept|status|resume|cancel|media` creates or inspects one
+immutable render-only draft. Starts require an explicit draft UUID, an exact
+panel or brief selector, a checkpoint, an operator model-version label, seed, and
+dimensions; `--regenerate-from` links an optional published parent without
+replaying unrelated work. Published media is scrubbed, hash-verified, and read
+back locally even when the backend is disabled. See [ComfyUI Render
+Drafts](docs/comfyui-rendering.md).
+
 Exit codes: `0` when the command returned a durable run status (including
 `failed`; inspect `status`), `2` usage/validation/configuration failure, `1`
 provider or storage failure outside the graph, `130` cancellation. The
 structural command uses `2` for invalid/not-found/not-ready inputs and `1` for
-storage or other operational failures.
+storage or other operational failures. Render starts and resumes use `2` for a
+pending/unresolved deadline as well as validation failures.
 
 ## Offline by default
 
@@ -82,7 +96,12 @@ selects one. Defaults are:
 | `NEMU_DEEPSEEK_API_KEY` | unset | Required only when DeepSeek is selected. |
 | `NEMU_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | HTTPS, no credentials, query, or fragment. |
 | `NEMU_DEEPSEEK_MODEL` | `deepseek-chat` | Nonblank. |
-| `NEMU_RENDER_BACKEND` | `disabled` | `comfyui` is reserved and rejected in this milestone. |
+| `NEMU_RENDER_BACKEND` | `disabled` | `disabled` or opt-in `comfyui`. |
+| `NEMU_COMFYUI_BASE_URL` | `http://127.0.0.1:8188` | HTTP loopback literal, explicit port, no credentials/path/query/fragment. |
+| `NEMU_RENDER_CONNECT_TIMEOUT_SECONDS` | `3` | Bounded connect timeout. |
+| `NEMU_RENDER_REQUEST_TIMEOUT_SECONDS` | `15` | Per-request bound. |
+| `NEMU_RENDER_POLL_INTERVAL_SECONDS` | `1` | Observation/WS wait slice. |
+| `NEMU_RENDER_TOTAL_WAIT_SECONDS` | `120` | Absolute command wait budget. |
 | `NEMU_GENERATION_INPUT_TOKEN_CEILING` | `4096` | Conservative admission estimate per stage attempt. |
 | `NEMU_GENERATION_OUTPUT_TOKEN_CEILING` | `1024` | `max_tokens` per attempt. |
 | `NEMU_GENERATION_STAGE_TIMEOUT_SECONDS` | `30` | Includes waits and repairs. |
@@ -116,7 +135,9 @@ project/
   pages/exported/                  # generated exports
   krita/                           # artist-owned .kra working files (never written)
   .nemu/assets/                    # immutable reference/concept blobs
-  .nemu/state.sqlite3              # publication and head state
+  .nemu/render-recipes/            # optional trusted project API recipes
+  .nemu/renders/live/              # immutable render objects and draft manifests
+  .nemu/state.sqlite3              # publication, head, and render-draft journal
 ```
 
 Creative structure lives in `storyboard/revisions/<revision_id>/storyboard.json`.
@@ -159,6 +180,7 @@ credentials, model downloads, services, or live AI requests are required.
 | [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
 | [Workflow Runtime](docs/workflow-runtime.md) | Durable chapter runs, resume, effects, recovery |
 | [Structural Nemu](docs/structural-nemu.md) | Offline SVG layout command, geometry, manifests, selective reuse |
+| [ComfyUI Render Drafts](docs/comfyui-rendering.md) | Optional local renderer, recipes, draft journal, hashes, retries, cancellation |
 | [Project Format](docs/project-format.md) | Schemas, sidecars, migration, paths, artist ownership |
 | [Krita Contract](docs/krita-contract.md) | Future loopback API and editor mapping contract |
 

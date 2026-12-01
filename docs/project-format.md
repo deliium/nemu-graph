@@ -421,6 +421,33 @@ restore a consistent backup instead of editing rows or reconstructing history.
 Future renderer (`v1-10`) and editor (`v1-13`) integrations consume these
 contracts; they do not add write routes to API v1.
 
+## Render-only draft overlay (v1-10)
+
+Rendering never edits a creative revision, approval, dialogue record, editor map,
+or artist file. Each published generation is an immutable overlay:
+
+```
+.nemu/renders/live/
+  objects/<png_sha256>.png          # scrubbed, pixel-verified PNG
+  drafts/<draft_uuid>/manifest.json # canonical render manifest
+```
+
+The manifest binds the draft and prompt UUIDs, exact target selectors and request
+fingerprints, source and prompt digests, recipe/model/version, seed and requested
+dimensions, ordered consumed reference pins, the committed bound-workflow digest,
+the sanitized PNG digest/media ID, the original response digest, size, media
+type, expected head, and the panel art frame or brief/sheet. It contains no
+timestamps, endpoint, raw graph, prompt text, source text, or backend filename.
+
+`objects/<sha>.png` may be shared by multiple drafts when bytes are identical;
+draft and manifest identities remain distinct. The render journal in
+`.nemu/state.sqlite3` is an additive, versioned extension (`render_schema` and
+`render_jobs`). A job is visible only after its local `published` link is
+committed at the pinned head; `stale` and `cancelled` rows never link media.
+Reads verify the journal link, manifest digest, PNG digest, and dimensions. An
+orphan object, a manifest without a link, or a digest mismatch is
+`storage_error`; it is never adopted or regenerated automatically.
+
 ## Errors
 
 Stable categories:

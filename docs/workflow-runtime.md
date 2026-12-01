@@ -845,6 +845,26 @@ and `direction_page_redirected` carry only run/stage/status/artifact fields.
 There is no image generation, geometric layout, composition, or editor write in
 this recipe.
 
+## Render drafts (v1-10)
+
+Rendering is deliberately outside the LangGraph scheduler. `nemu render panel`
+and `nemu render concept` are synchronous, single-target commands over already
+published direction, structural, continuity, and concept artifacts. They use an
+independent project-side journal in `.nemu/state.sqlite3`, not graph checkpoint
+state, and never start a background worker or a new graph run.
+
+A draft pins its exact selectors, current head, recipe/model/seed/size, endpoint
+digest, prompt UUID, and the final bound workflow digest before dispatch. The
+journal is additive and versioned: legacy projects have no render tables until
+the first explicit start, and partial or unsupported tables fail closed.
+Duplicate starts with the same selectors replay the existing draft; changed
+selectors conflict. Claimed jobs reconcile by their stored prompt UUID and never
+rebuild or resend an ambiguous prompt. `status` is local and read-only;
+`resume` advances exactly one existing draft; `cancel` persists no-publication
+intent before contacting the backend. See
+[ComfyUI Render Drafts](comfyui-rendering.md) for commands, states, timeouts,
+hash verification, metadata scrubbing, and the offline fallback.
+
 ## Version matrix
 
 Verified locally with the repository's two test environments:

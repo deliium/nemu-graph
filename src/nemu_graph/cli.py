@@ -30,10 +30,15 @@ from nemu_graph.settings import load_settings
 from nemu_graph.transport.workflow_runtime import (
     ApprovalResume,
     CancellationToken,
+    ConceptRenderSourceV1,
+    ConceptRenderTargetV1,
     ConceptStartOptions,
     ContinueRun,
     DirectionRedirectOptions,
     DirectionStartOptions,
+    PanelRenderTargetV1,
+    RenderJobV1,
+    RenderStartOptions,
     StartWorkflow,
     StoryPlanOptions,
     VisualSelector,
@@ -48,9 +53,15 @@ from nemu_graph.transport.workflow_runtime import (
     read_concept_package,
     read_continuity,
     read_direction,
+    read_planned_concept_brief,
     read_story_plan,
     read_visual_freshness,
     redirect_panel_direction,
+    render_cancel,
+    render_media,
+    render_resume,
+    render_start,
+    render_status,
     start_concept_workflow,
     start_panel_direction,
 )
@@ -70,6 +81,11 @@ _VALIDATION_CODES = frozenset(
         "direction_not_ready",
         "continuity_output_limit",
         "generation_input_too_large",
+        "render_unavailable",
+        "render_rejected",
+        "render_failed",
+        "render_unresolved",
+        "render_cancel_unsupported",
     }
 )
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -327,6 +343,89 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     continuity.add_argument("--project-root", type=Path, required=True, metavar="PATH")
     continuity.add_argument("--run-id", required=True, metavar="UUID")
 
+    brief = commands.add_parser(
+        "concept-brief",
+        help="read one exact planned concept brief without a provider",
+    )
+    brief.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    brief.add_argument("run_id", metavar="RUN_ID")
+    brief.add_argument("--round", type=int, choices=(0, 1, 2), required=True)
+
+
+def _build_render_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    render = subparsers.add_parser(
+        "render",
+        help="render one exact panel or concept brief through an optional backend",
+    )
+    render.add_argument(
+        "--log-level",
+        choices=_LOG_LEVELS,
+        default="WARNING",
+        help="stderr log level for this command (default: WARNING)",
+    )
+    commands = render.add_subparsers(dest="render_command")
+
+    def start_common(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+        parser.add_argument("--draft-id", required=True, metavar="UUID")
+        parser.add_argument("--recipe", default="baseline-v1", metavar="ID")
+        parser.add_argument("--model", required=True, metavar="CHECKPOINT")
+        parser.add_argument("--model-version", required=True, metavar="LABEL")
+        parser.add_argument("--seed", type=int, required=True, metavar="N")
+        parser.add_argument("--width", type=int, required=True, metavar="N")
+        parser.add_argument("--height", type=int, required=True, metavar="N")
+        parser.add_argument("--regenerate-from", metavar="UUID")
+        parser.add_argument("--env-file", type=Path, metavar="PATH")
+
+    panel = commands.add_parser("panel", help="render one panel of a published direction")
+    start_common(panel)
+    panel.add_argument("--direction-id", required=True, metavar="SHA256")
+    panel.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
+    panel.add_argument("--page", type=int, required=True, metavar="N")
+    panel.add_argument("--panel-id", required=True, metavar="UUID")
+
+    concept = commands.add_parser("concept", help="render one exact concept brief")
+    start_common(concept)
+    concept.add_argument("--brief-id", required=True, metavar="UUID")
+    concept.add_argument("--brief-version", type=int, required=True, metavar="N")
+    concept.add_argument(
+        "--sheet",
+        required=True,
+        choices=(
+            "general",
+            "turnaround",
+            "expressions",
+            "costume",
+            "environment",
+            "object",
+            "style_sample",
+        ),
+    )
+    source = concept.add_mutually_exclusive_group(required=True)
+    source.add_argument("--visual-revision-id", metavar="UUID")
+    source.add_argument("--concept-run-id", metavar="UUID")
+    concept.add_argument("--round", type=int, choices=(0, 1, 2), metavar="N")
+    concept.add_argument("--planned-brief-package-id", metavar="SHA256")
+
+    status = commands.add_parser("status", help="inspect one render draft")
+    status.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    status.add_argument("--draft-id", required=True, metavar="UUID")
+
+    resume = commands.add_parser("resume", help="resume one existing render draft")
+    resume.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    resume.add_argument("--draft-id", required=True, metavar="UUID")
+    resume.add_argument("--env-file", type=Path, metavar="PATH")
+
+    cancel = commands.add_parser("cancel", help="request local cancellation of one draft")
+    cancel.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    cancel.add_argument("--draft-id", required=True, metavar="UUID")
+    cancel.add_argument("--env-file", type=Path, metavar="PATH")
+
+    media = commands.add_parser("media", help="stream one published PNG to stdout")
+    media.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    media.add_argument("--draft-id", required=True, metavar="UUID")
+    media.add_argument("--media-id", required=True, metavar="SHA256")
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -369,6 +468,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="stderr log level for this command (default: WARNING)",
     )
     _build_workflow_parser(subparsers)
+    _build_render_parser(subparsers)
     return parser
 
 
@@ -646,6 +746,26 @@ def _start_concept(args: argparse.Namespace, token: CancellationToken) -> int:
 def _workflow(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     if args.workflow_command is None:
+        return 0
+    if args.workflow_command == "concept-brief":
+        lookup = read_planned_concept_brief(
+            args.project_root,
+            run_id=_uuid(args.run_id),
+            round=args.round,
+        )
+        print(
+            json.dumps(
+                {
+                    "package_id": lookup.package_id,
+                    "brief_id": str(lookup.brief_id),
+                    "brief_version": lookup.brief_version,
+                    "round": lookup.round,
+                    "sheet_kinds": list(lookup.sheet_kinds),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
         return 0
 
     token = CancellationToken()
@@ -955,6 +1075,126 @@ def _workflow(args: argparse.Namespace) -> int:
     return 2
 
 
+def _render_payload(job: RenderJobV1) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "draft_id": str(job.draft_id),
+        "prompt_id": str(job.prompt_id),
+        "target_kind": job.target_kind,
+        "state": job.state,
+        "parent_draft_id": None if job.parent_draft_id is None else str(job.parent_draft_id),
+        "manifest_id": job.manifest_id,
+        "media_id": job.media_sha256,
+        "last_code": job.last_code,
+        "cancel_requested": job.cancel_requested,
+        "cancel_acknowledged": job.cancel_acknowledged,
+    }
+    return payload
+
+
+def _render_failure(error: NemuError, log_level: str) -> int:
+    configure_logging(log_level)
+    _LOGGER.error(
+        "render command failed",
+        extra={
+            "event": "render_command_failed",
+            "command": "render",
+            "error_code": error.code,
+        },
+    )
+    print(f"nemu: {error.code}: {error.message}", file=sys.stderr)
+    return 2 if error.code in _VALIDATION_CODES else 1
+
+
+def _render(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    if args.render_command is None:
+        return 0
+    try:
+        if args.render_command in ("panel", "concept"):
+            settings = load_settings(args.env_file)
+            target: PanelRenderTargetV1 | ConceptRenderTargetV1
+            if args.render_command == "panel":
+                target = PanelRenderTargetV1(
+                    direction_id=args.direction_id,
+                    structural_manifest_id=args.structural_manifest_id,
+                    page_number=args.page,
+                    panel_id=_uuid(args.panel_id),
+                )
+            else:
+                planned = (
+                    args.concept_run_id is not None
+                    or args.round is not None
+                    or args.planned_brief_package_id is not None
+                )
+                if planned and (
+                    args.concept_run_id is None
+                    or args.round is None
+                    or args.planned_brief_package_id is None
+                ):
+                    raise InvalidDataError("planned concept selectors are incomplete")
+                source = ConceptRenderSourceV1(
+                    visual_revision_id=(
+                        None if args.visual_revision_id is None else _uuid(args.visual_revision_id)
+                    ),
+                    concept_run_id=(
+                        None if args.concept_run_id is None else _uuid(args.concept_run_id)
+                    ),
+                    round=args.round,
+                    planned_brief_package_id=args.planned_brief_package_id,
+                )
+                target = ConceptRenderTargetV1(
+                    source=source,
+                    brief_id=_uuid(args.brief_id),
+                    brief_version=args.brief_version,
+                    sheet=args.sheet,
+                )
+            options = RenderStartOptions(
+                draft_id=_uuid(args.draft_id),
+                target=target,
+                recipe_id=args.recipe,
+                model=args.model,
+                model_version=args.model_version,
+                seed=args.seed,
+                width=args.width,
+                height=args.height,
+                parent_draft_id=(
+                    None if args.regenerate_from is None else _uuid(args.regenerate_from)
+                ),
+            )
+            result = render_start(args.project_root, options, settings)
+            print(
+                json.dumps(
+                    _render_payload(result.job),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0 if result.job.state in {"published", "stale", "failed", "cancelled"} else 2
+        if args.render_command == "status":
+            job = render_status(args.project_root, _uuid(args.draft_id))
+            print(json.dumps(_render_payload(job), ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.render_command == "resume":
+            settings = load_settings(args.env_file)
+            result = render_resume(args.project_root, _uuid(args.draft_id), settings)
+            print(json.dumps(_render_payload(result.job), ensure_ascii=False, sort_keys=True))
+            return 0 if result.job.state in {"published", "stale", "failed", "cancelled"} else 2
+        if args.render_command == "cancel":
+            settings = load_settings(args.env_file)
+            job = render_cancel(args.project_root, _uuid(args.draft_id), settings)
+            print(json.dumps(_render_payload(job), ensure_ascii=False, sort_keys=True))
+            return 0 if job.state == "cancelled" else 2
+        if args.render_command == "media":
+            data = render_media(args.project_root, _uuid(args.draft_id), args.media_id)
+            sys.stdout.buffer.write(data)
+            return 0
+        raise InvalidDataError("render command is invalid")
+    except NemuError as error:
+        return _render_failure(error, args.log_level)
+    except ValueError:
+        return _render_failure(InvalidDataError("render request is invalid"), args.log_level)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
 
@@ -968,6 +1208,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _config_check(args.env_file)
     if args.command == "workflow":
         return _workflow(args)
+    if args.command == "render":
+        return _render(args)
     if args.command == "structural-nemu":
         return _structural_nemu(args)
 

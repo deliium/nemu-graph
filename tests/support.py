@@ -1594,3 +1594,114 @@ def publish_structural_direction_fixture(
         redirected = read_direction(root, run_id=STRUCTURAL_REDIRECT_RUN_ID)
         ctx["redirected_direction_id"] = redirected.direction_id
     return ctx
+
+
+def make_png(width: int, height: int, *, color: tuple[int, int, int] = (10, 20, 30)) -> bytes:
+    """Build a minimal valid RGB PNG without external codecs."""
+
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    row = b"\x00" + bytes(color) * width
+    raw = row * height
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+class FakeRenderJobBackend:
+    """Scripted durable backend used by offline render tests."""
+
+    def __init__(
+        self,
+        png: bytes,
+        *,
+        observations: tuple[str, ...] = ("queued", "running", "output_ready"),
+        cancel_ack: bool = True,
+        submit_uncertain: bool = False,
+    ) -> None:
+        self.png = png
+        self.submit_uncertain = submit_uncertain
+        self.endpoint_digest = "e" * 64
+        self._observations = list(observations)
+        self.cancel_ack = cancel_ack
+        self.calls: dict[str, int] = {}
+        self.submitted: list[str] = []
+        self.cancelled: list[str] = []
+        self.preflight_inputs: list[object] = []
+
+    def _count(self, name: str) -> None:
+        self.calls[name] = self.calls.get(name, 0) + 1
+
+    async def preflight(self, prepared, recipe, prompt_id):
+        import hashlib
+
+        from nemu_graph.domain.render_recipes import materialize_graph
+        from nemu_graph.integrations.comfyui import canonical_workflow
+        from nemu_graph.services.ports import RenderPreflight
+
+        self._count("preflight")
+        self.preflight_inputs.append(prepared)
+        graph = materialize_graph(
+            recipe,
+            checkpoint=prepared.parameters.model,
+            positive=prepared.positive,
+            negative=prepared.negative,
+            seed=prepared.parameters.seed,
+            width=prepared.parameters.width,
+            height=prepared.parameters.height,
+            output_prefix=f"nemu/{prompt_id}",
+            reference_names={
+                f"{item.asset.id}@{item.asset.version}": f"nemu-references/{prompt_id}/"
+                f"{item.sha256}.png"
+                for item in prepared.references
+            },
+        )
+        digest = hashlib.sha256(canonical_workflow(graph)).hexdigest()
+        return RenderPreflight(
+            bound_workflow=graph,
+            workflow_sha256=digest,
+            endpoint_digest=self.endpoint_digest,
+        )
+
+    async def submit(self, preflight, prompt_id, draft_id):
+        from nemu_graph.services.ports import RenderSubmission
+
+        self._count("submit")
+        self.submitted.append(str(prompt_id))
+        if self.submit_uncertain:
+            return RenderSubmission(accepted=False, uncertain=True)
+        return RenderSubmission(accepted=True)
+
+    async def observe(self, prompt_id):
+        from nemu_graph.services.ports import RenderObservation, RenderOutputRef
+
+        self._count("observe")
+        state = self._observations.pop(0) if self._observations else "unknown"
+        if state == "output_ready":
+            return RenderObservation(
+                state=state,
+                output=RenderOutputRef(
+                    filename=f"{prompt_id}_00001_.png",
+                    subfolder="nemu",
+                ),
+            )
+        return RenderObservation(state=state)
+
+    async def fetch_output(self, prompt_id, output):
+        self._count("fetch_output")
+        return self.png
+
+    async def cancel(self, prompt_id):
+        self._count("cancel")
+        self.cancelled.append(str(prompt_id))
+        return self.cancel_ack
