@@ -154,6 +154,18 @@ def test_dimension_mismatch_and_animation_are_rejected(tmp_path: Path) -> None:
         sanitize_png(oversize, width=64, height=64)
 
 
+def test_corrupt_pixel_data_is_rejected(tmp_path: Path) -> None:
+    ihdr = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+    corrupt = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+    with pytest.raises(InvalidDataError):
+        sanitize_png(corrupt, width=64, height=64)
+
+
 def test_manifest_workflow_tampering_is_detected(tmp_path: Path) -> None:
     draft_id = UUID("aaaaaaaa-0000-4000-8000-000000000003")
     workspace, _store, job = _output_ready(tmp_path, draft_id)
@@ -161,6 +173,18 @@ def test_manifest_workflow_tampering_is_detected(tmp_path: Path) -> None:
     manifest = artifacts.stage_candidate(job, support.make_png(64, 64))
     path = workspace.root / ".nemu/renders/live/drafts" / str(draft_id) / "manifest.json"
     tampered = manifest.model_copy(update={"workflow_sha256": "f" * 64})
+    path.write_bytes(canonical_bytes(tampered))
+    with pytest.raises(StorageError):
+        artifacts.verify_candidate(job)
+
+
+def test_manifest_parameter_tampering_is_detected(tmp_path: Path) -> None:
+    draft_id = UUID("aaaaaaaa-0000-4000-8000-000000000007")
+    workspace, _store, job = _output_ready(tmp_path, draft_id)
+    artifacts = FilesystemRenderArtifactStore(workspace)
+    manifest = artifacts.stage_candidate(job, support.make_png(64, 64))
+    path = workspace.root / ".nemu/renders/live/drafts" / str(draft_id) / "manifest.json"
+    tampered = manifest.model_copy(update={"seed": manifest.seed + 1})
     path.write_bytes(canonical_bytes(tampered))
     with pytest.raises(StorageError):
         artifacts.verify_candidate(job)

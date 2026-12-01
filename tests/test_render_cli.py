@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
+import time
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 import support
+from test_concept_planning import evidence as evidence  # noqa: F401
+from test_concept_storage import _publish
 
+from nemu_graph.cli import main
 from nemu_graph.domain.render_drafts import (
     ConceptRenderSourceV1,
     ConceptRenderTargetV1,
     PanelRenderTargetV1,
 )
-from nemu_graph.errors import NotFoundError, RenderUnavailableError
+from nemu_graph.errors import NotFoundError, RenderUnavailableError, WorkflowConflictError
 from nemu_graph.integrations.comfyui import endpoint_digest
 from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.settings import load_settings
 from nemu_graph.transport.render_runtime import (
     RenderStartOptions,
+    read_planned_concept_brief,
     render_cancel,
     render_media,
     render_resume,
@@ -132,6 +140,115 @@ def test_completed_replay_needs_no_live_backend_or_settings(panel_source) -> Non
     assert first.job.media_sha256 == replay.job.media_sha256
 
 
+def test_duplicate_start_with_changed_selectors_conflicts(panel_source) -> None:
+    root = panel_source["root"]
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111118")
+    first = render_start(
+        root,
+        _panel_options(panel_source, draft_id, seed=7),
+        _settings(),
+        backend=_fake(support.make_png(64, 64)),
+    )
+    assert first.job.state == "published"
+    with pytest.raises(WorkflowConflictError):
+        render_start(
+            root,
+            _panel_options(panel_source, draft_id, seed=8),
+            _settings(),
+            backend=_fake(support.make_png(64, 64)),
+        )
+
+
+def test_cli_completed_replay_ignores_invalid_live_settings(
+    panel_source, monkeypatch, capsys
+) -> None:
+    root = panel_source["root"]
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111119")
+    published = render_start(
+        root,
+        _panel_options(panel_source, draft_id, seed=7),
+        _settings(),
+        backend=_fake(support.make_png(64, 64)),
+    )
+    assert published.job.state == "published"
+    monkeypatch.setenv("NEMU_COMFYUI_BASE_URL", "not-a-loopback-url")
+    code = main(
+        [
+            "render",
+            "panel",
+            "--project-root",
+            str(root),
+            "--draft-id",
+            str(draft_id),
+            "--direction-id",
+            panel_source["ctx"]["direction_id"],
+            "--structural-manifest-id",
+            panel_source["exported"].manifest_id,
+            "--page",
+            "3",
+            "--panel-id",
+            str(panel_source["panel"].id),
+            "--model",
+            "model.safetensors",
+            "--model-version",
+            "operator-1",
+            "--seed",
+            "7",
+            "--width",
+            "64",
+            "--height",
+            "64",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state"] == "published"
+    assert payload["media_id"] == published.job.media_sha256
+
+
+def test_local_cancel_before_dispatch_needs_no_live_settings(panel_source) -> None:
+    root = panel_source["root"]
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111120")
+
+    class UnavailableBackend(support.FakeRenderJobBackend):
+        async def preflight(self, prepared, recipe, prompt_id):
+            raise RenderUnavailableError()
+
+    with pytest.raises(RenderUnavailableError):
+        render_start(
+            root,
+            _panel_options(panel_source, draft_id),
+            _settings(),
+            backend=UnavailableBackend(support.make_png(64, 64)),
+        )
+    cancelled = render_cancel(root, draft_id)
+    assert cancelled.state == "cancelled"
+    assert cancelled.cancel_requested is True
+
+
+def test_start_deadline_bounds_slow_preflight(panel_source) -> None:
+    root = panel_source["root"]
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111121")
+
+    class SlowBackend(support.FakeRenderJobBackend):
+        async def preflight(self, prepared, recipe, prompt_id):
+            await asyncio.sleep(1)
+            return await super().preflight(prepared, recipe, prompt_id)
+
+    settings = _settings(render_total_wait_seconds=0.01)
+    started = time.monotonic()
+    result = render_start(
+        root,
+        _panel_options(panel_source, draft_id),
+        settings,
+        backend=SlowBackend(support.make_png(64, 64)),
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert result.job.state == "prepared"
+    assert result.job.last_code == "render_unresolved"
+
+
 def test_single_target_regeneration_submits_once_and_preserves_siblings(
     panel_source,
 ) -> None:
@@ -177,6 +294,92 @@ def test_cancel_keeps_intent_and_acknowledgement_distinct(panel_source) -> None:
     assert cancelled.cancel_acknowledged is True
     assert cancelled.state == "running"
     assert cancelled_backend.cancelled
+
+
+def test_lost_cancel_ack_keeps_intent_pending(panel_source) -> None:
+    root = panel_source["root"]
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111122")
+    settings = _settings(render_total_wait_seconds=0.005, render_poll_interval_seconds=0.001)
+    result = render_start(
+        root,
+        _panel_options(panel_source, draft_id),
+        settings,
+        backend=_fake(support.make_png(64, 64), observations=("running",) * 4),
+    )
+    assert result.job.state == "running"
+    lost = _fake(support.make_png(64, 64), observations=("unknown",), ack=False)
+    lost.endpoint_digest = endpoint_digest(settings.comfyui_base_url)
+    cancelled = render_cancel(root, draft_id, settings, backend=lost)
+    assert cancelled.cancel_requested is True
+    assert cancelled.cancel_acknowledged is False
+    assert cancelled.state == "running"
+
+
+def test_planned_brief_cli_lookup_and_candidate_rejection(evidence, capsys) -> None:
+    request, candidate_round, *_ = _publish(evidence)
+    root = evidence[0].root
+    lookup = read_planned_concept_brief(root, run_id=request.run_id, round=0)
+    assert lookup.package_id != candidate_round.package_id
+
+    code = main(
+        [
+            "workflow",
+            "concept-brief",
+            "--project-root",
+            str(root),
+            str(request.run_id),
+            "--round",
+            "0",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["package_id"] == lookup.package_id
+    assert payload["brief_id"] == str(lookup.brief_id)
+
+    sheet = lookup.sheet_kinds[0]
+    target = ConceptRenderTargetV1(
+        source=ConceptRenderSourceV1(
+            concept_run_id=request.run_id,
+            round=0,
+            planned_brief_package_id=lookup.package_id,
+        ),
+        brief_id=lookup.brief_id,
+        brief_version=lookup.brief_version,
+        sheet=sheet,
+    )
+    options = RenderStartOptions(
+        draft_id=UUID("33333333-aaaa-4aaa-8aaa-333333333333"),
+        target=target,
+        recipe_id="baseline-v1",
+        model="model.safetensors",
+        model_version="operator-1",
+        seed=3,
+        width=64,
+        height=64,
+    )
+    result = render_start(root, options, _settings(), backend=_fake(support.make_png(64, 64)))
+    assert result.job.state == "published"
+
+    bad_target = target.model_copy(
+        update={
+            "source": target.source.model_copy(
+                update={"planned_brief_package_id": candidate_round.package_id}
+            )
+        }
+    )
+    bad_options = replace(
+        options,
+        draft_id=UUID("33333333-aaaa-4aaa-8aaa-333333333334"),
+        target=bad_target,
+    )
+    with pytest.raises(WorkflowConflictError):
+        render_start(
+            root,
+            bad_options,
+            _settings(),
+            backend=_fake(support.make_png(64, 64)),
+        )
 
 
 def test_concept_render_uses_the_published_brief_catalog(tmp_path: Path) -> None:

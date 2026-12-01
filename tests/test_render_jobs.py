@@ -109,6 +109,20 @@ def test_claim_is_compare_and_swap_and_survives_reload(tmp_path: Path) -> None:
         )
 
 
+def test_only_one_caller_claims_dispatch(tmp_path: Path) -> None:
+    workspace, _revision = support.publish_example_project(tmp_path)
+    draft_id = UUID("aaaaaaaa-0000-4000-8000-00000000000a")
+    store = SQLiteRenderJobStore(workspace)
+    job, _ = _reserve(store, draft_id)
+    first = store.claim_dispatch(draft_id, expected_revision=job.revision, workflow_sha256="6" * 64)
+    assert first is not None
+    assert first.state == "dispatching"
+    second = store.claim_dispatch(
+        draft_id, expected_revision=job.revision, workflow_sha256="6" * 64
+    )
+    assert second is None
+
+
 def test_prepared_cancellation_seals_locally_without_a_prompt(tmp_path: Path) -> None:
     workspace, _revision = support.publish_example_project(tmp_path)
     draft_id = UUID("aaaaaaaa-0000-4000-8000-000000000004")
@@ -142,6 +156,27 @@ def test_late_success_after_cancellation_never_publishes(tmp_path: Path) -> None
     )
     assert stale.state == "cancelled"
     assert stale.manifest_id is None
+
+
+def test_cancellation_after_publication_is_a_no_op(tmp_path: Path) -> None:
+    workspace, _revision = support.publish_example_project(tmp_path)
+    draft_id = UUID("aaaaaaaa-0000-4000-8000-00000000000b")
+    store = SQLiteRenderJobStore(workspace)
+    job, _ = _reserve(store, draft_id)
+    job = store.claim_dispatch(draft_id, expected_revision=job.revision, workflow_sha256="6" * 64)
+    assert job is not None
+    job = store.record_observation(draft_id, expected_revision=job.revision, state="output_ready")
+    job = store.publish(
+        draft_id,
+        expected_revision=job.revision,
+        manifest_id="9" * 64,
+        media_sha256="8" * 64,
+        expected_head=job.expected_head,
+    )
+    assert job.state == "published"
+    still = store.request_cancel(draft_id)
+    assert still.state == "published"
+    assert still.cancel_requested is False
 
 
 def test_publish_at_a_changed_head_becomes_stale(tmp_path: Path) -> None:

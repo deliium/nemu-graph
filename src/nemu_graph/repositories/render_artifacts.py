@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import struct
 import zlib
 from pathlib import Path
@@ -34,12 +35,21 @@ _DEPTHS = {
 
 
 def sanitize_png(data: bytes, *, width: int, height: int) -> bytes:
-    """Validate one bounded PNG and drop ancillary backend metadata chunks."""
+    """Validate, pixel-decode and re-encode one bounded non-animated PNG.
+
+    Pillow is used when the optional rendering extra is installed. A
+    standard-library fallback handles the common 8-bit RGB/RGBA and palette
+    outputs produced by ComfyUI, so the core verifier can still reject corrupt
+    or unsupported pixels without importing an optional codec.
+    """
 
     if not 33 <= len(data) <= _MAX_PNG_BYTES or not data.startswith(_PNG_SIGNATURE):
         raise InvalidDataError("render output is not a bounded PNG")
     offset = 8
-    chunks: list[bytes] = []
+    header: tuple[int, int, int, int, int, int, int] | None = None
+    palette: bytes | None = None
+    transparency: bytes | None = None
+    compressed: list[bytes] = []
     seen_header = False
     seen_end = False
     while offset < len(data):
@@ -60,9 +70,8 @@ def sanitize_png(data: bytes, *, width: int, height: int) -> bytes:
             if seen_header or length != 13:
                 raise InvalidDataError("render PNG header is invalid")
             seen_header = True
-            actual_width, actual_height, depth, color, compression, filtering, interlace = (
-                struct.unpack(">IIBBBBB", payload)
-            )
+            header = struct.unpack(">IIBBBBB", payload)
+            actual_width, actual_height, depth, color, compression, filtering, interlace = header
             if (actual_width, actual_height) != (width, height):
                 raise InvalidDataError("render PNG dimensions do not match the request")
             if (
@@ -74,14 +83,189 @@ def sanitize_png(data: bytes, *, width: int, height: int) -> bytes:
                 raise InvalidDataError("render PNG header is invalid")
         elif not seen_header:
             raise InvalidDataError("render PNG header is missing")
-        if chunk_type == b"IEND":
+        elif chunk_type == b"PLTE":
+            if palette is not None or length % 3 != 0:
+                raise InvalidDataError("render PNG palette is invalid")
+            palette = payload
+        elif chunk_type == b"tRNS":
+            if transparency is not None:
+                raise InvalidDataError("render PNG transparency is invalid")
+            transparency = payload
+        elif chunk_type == b"IDAT":
+            compressed.append(payload)
+        elif chunk_type == b"IEND":
+            if length != 0:
+                raise InvalidDataError("render PNG trailer is invalid")
             seen_end = True
-        if chunk_type in _PNG_CRITICAL:
-            chunks.append(data[offset:end])
+            offset = end
+            break
+        elif chunk_type[:1].isupper() and chunk_type not in _PNG_CRITICAL:
+            raise InvalidDataError("render PNG has an unknown critical chunk")
         offset = end
-    if not seen_header or not seen_end:
+    if not seen_header or header is None or not seen_end or not compressed:
         raise InvalidDataError("render PNG framing is incomplete")
-    return _PNG_SIGNATURE + b"".join(chunks)
+    if offset != len(data):
+        raise InvalidDataError("render PNG has trailing bytes")
+    return _reencode_png(
+        data,
+        header=header,
+        compressed=b"".join(compressed),
+        palette=palette,
+        transparency=transparency,
+    )
+
+
+def _reencode_png(
+    data: bytes,
+    *,
+    header: tuple[int, int, int, int, int, int, int],
+    compressed: bytes,
+    palette: bytes | None,
+    transparency: bytes | None,
+) -> bytes:
+    try:
+        from PIL import Image
+    except ModuleNotFoundError:
+        return _stdlib_reencode(
+            header=header,
+            compressed=compressed,
+            palette=palette,
+            transparency=transparency,
+        )
+    width, height, _depth, _color, _compression, _filter, _interlace = header
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.load()
+            if image.size != (width, height):
+                raise InvalidDataError("render PNG dimensions do not match the request")
+            has_alpha = image.mode in {"RGBA", "LA", "PA"} or (
+                image.mode == "P" and "transparency" in image.info
+            )
+            target = "RGBA" if has_alpha else "RGB"
+            converted = image.convert(target)
+            clean = Image.new(target, image.size)
+            clean.putdata(list(converted.getdata()))
+            output = io.BytesIO()
+            clean.save(output, format="PNG")
+            return output.getvalue()
+    except InvalidDataError:
+        raise
+    except Exception:
+        raise InvalidDataError("render PNG pixels are invalid") from None
+
+
+def _stdlib_reencode(
+    *,
+    header: tuple[int, int, int, int, int, int, int],
+    compressed: bytes,
+    palette: bytes | None,
+    transparency: bytes | None,
+) -> bytes:
+    width, height, depth, color, compression, filtering, interlace = header
+    if compression != 0 or filtering != 0 or interlace != 0 or depth != 8:
+        raise InvalidDataError("render PNG pixel format is unsupported")
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+    if channels is None:
+        raise InvalidDataError("render PNG pixel format is unsupported")
+    try:
+        raw = zlib.decompress(compressed)
+    except zlib.error:
+        raise InvalidDataError("render PNG pixels are invalid") from None
+    stride = width * channels
+    if len(raw) != height * (stride + 1):
+        raise InvalidDataError("render PNG pixels are invalid")
+    rows: list[bytes] = []
+    previous = bytearray(stride)
+    offset = 0
+    for _ in range(height):
+        filter_type = raw[offset]
+        offset += 1
+        line = bytearray(raw[offset : offset + stride])
+        offset += stride
+        if filter_type == 0:
+            pass
+        elif filter_type == 1:
+            for index in range(channels, stride):
+                line[index] = (line[index] + line[index - channels]) & 0xFF
+        elif filter_type == 2:
+            for index in range(stride):
+                line[index] = (line[index] + previous[index]) & 0xFF
+        elif filter_type == 3:
+            for index in range(stride):
+                left = line[index - channels] if index >= channels else 0
+                line[index] = (line[index] + ((left + previous[index]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for index in range(stride):
+                left = line[index - channels] if index >= channels else 0
+                up = previous[index]
+                up_left = previous[index - channels] if index >= channels else 0
+                line[index] = (line[index] + _paeth(left, up, up_left)) & 0xFF
+        else:
+            raise InvalidDataError("render PNG filter is invalid")
+        rows.append(bytes(line))
+        previous = line
+    if color == 2 or color == 6:
+        pixels = rows
+        output_color = color
+    elif color == 0:
+        pixels = [b"".join(bytes((value, value, value)) for value in row) for row in rows]
+        output_color = 2
+    elif color == 4:
+        pixels = [
+            b"".join(
+                bytes((row[index], row[index], row[index], row[index + 1]))
+                for index in range(0, len(row), 2)
+            )
+            for row in rows
+        ]
+        output_color = 6
+    else:
+        if palette is None:
+            raise InvalidDataError("render PNG palette is missing")
+        entries = [palette[index : index + 3] for index in range(0, len(palette), 3)]
+        alpha = transparency or b""
+        has_alpha = bool(alpha)
+        expanded: list[bytes] = []
+        for row in rows:
+            parts: list[bytes] = []
+            for index in row:
+                if index >= len(entries):
+                    raise InvalidDataError("render PNG palette index is invalid")
+                parts.append(entries[index])
+                if has_alpha:
+                    parts.append(bytes((alpha[index] if index < len(alpha) else 255,)))
+            expanded.append(b"".join(parts))
+        pixels = expanded
+        output_color = 6 if has_alpha else 2
+    scanlines = b"".join(b"\x00" + row for row in pixels)
+    new_header = struct.pack(">IIBBBBB", width, height, 8, output_color, 0, 0, 0)
+    return (
+        _PNG_SIGNATURE
+        + _chunk(b"IHDR", new_header)
+        + _chunk(b"IDAT", zlib.compress(scanlines))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _paeth(left: int, up: int, up_left: int) -> int:
+    estimate = left + up - up_left
+    left_distance = abs(estimate - left)
+    up_distance = abs(estimate - up)
+    up_left_distance = abs(estimate - up_left)
+    if left_distance <= up_distance and left_distance <= up_left_distance:
+        return left
+    if up_distance <= up_left_distance:
+        return up
+    return up_left
+
+
+def _chunk(kind: bytes, payload: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(payload))
+        + kind
+        + payload
+        + struct.pack(">I", zlib.crc32(kind + payload))
+    )
 
 
 def png_dimensions(data: bytes) -> tuple[int, int]:
@@ -205,14 +389,37 @@ class FilesystemRenderArtifactStore:
         return manifest
 
     def _verify_manifest(self, job: RenderJobV1, manifest: RenderManifestV1) -> None:
+        provenance = job.provenance
         if (
             manifest.draft_id != job.draft_id
             or manifest.project_id != job.project_id
+            or manifest.parent_draft_id != job.parent_draft_id
+            or manifest.target_kind != job.target_kind
             or manifest.prompt_id != job.prompt_id
             or manifest.target_key != job.target_key
+            or manifest.selector_fingerprint != job.selector_fingerprint
+            or manifest.request_fingerprint != job.request_fingerprint
+            or manifest.source_sha256 != provenance.source_sha256
+            or manifest.prompt_sha256 != provenance.prompt_sha256
             or manifest.png_sha256 != manifest.media_id
+            or manifest.expected_head != job.expected_head
+            or manifest.panel_art_frame != provenance.panel_art_frame
+            or manifest.brief_id != provenance.brief_id
+            or manifest.brief_version != provenance.brief_version
+            or manifest.sheet != provenance.sheet
         ):
             raise StorageError("render manifest does not match its draft")
+        if (
+            manifest.recipe_id != job.parameters.recipe_id
+            or manifest.recipe_version != job.parameters.recipe_version
+            or manifest.model != job.parameters.model
+            or manifest.model_version != job.parameters.model_version
+            or manifest.seed != job.parameters.seed
+            or manifest.width != job.parameters.width
+            or manifest.height != job.parameters.height
+            or manifest.references != job.references
+        ):
+            raise StorageError("render manifest parameters are inconsistent")
         if job.workflow_sha256 is not None and manifest.workflow_sha256 != job.workflow_sha256:
             raise StorageError("render manifest workflow digest is inconsistent")
 
@@ -248,8 +455,11 @@ class FilesystemRenderArtifactStore:
             raise WorkflowConflictError("render draft is not published")
         if media_id != job.media_sha256:
             raise StorageError("published render media id does not match")
+        manifest = self.read_published_manifest(job)
+        if media_id != manifest.media_id:
+            raise StorageError("published render media id does not match")
         data = self._read(self._object_path(media_id), "published render media is missing")
-        if _sha256(data) != media_id:
+        if _sha256(data) != media_id or len(data) != manifest.size_bytes:
             raise StorageError("published render media digest is inconsistent")
         return data
 

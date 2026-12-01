@@ -128,6 +128,33 @@ def test_unbound_load_image_is_rejected() -> None:
         parse_render_recipe(json.dumps(payload).encode(), expected_id="baseline-v1")
 
 
+def test_oversize_project_recipe_is_rejected(tmp_path: Path) -> None:
+    workspace = Workspace(tmp_path)
+    directory = tmp_path / ".nemu" / "render-recipes"
+    directory.mkdir(parents=True)
+    (directory / "project-large.json").write_bytes(b"{" + b" " * (512 * 1024) + b"}")
+    with pytest.raises(InvalidDataError):
+        RenderRecipeRepository(workspace).load("project-large")
+
+
+def test_project_recipe_symlink_is_rejected(tmp_path: Path) -> None:
+    workspace = Workspace(tmp_path)
+    directory = tmp_path / ".nemu" / "render-recipes"
+    directory.mkdir(parents=True)
+    target = tmp_path / "outside.json"
+    target.write_text(json.dumps(_baseline_payload()), encoding="utf-8")
+    (directory / "project-link.json").symlink_to(target)
+    with pytest.raises(InvalidDataError):
+        RenderRecipeRepository(workspace).load("project-link")
+
+
+def test_conflicting_binding_is_rejected() -> None:
+    payload = _baseline_payload()
+    payload["bindings"]["seed"] = {"node_id": "7", "input_name": "filename_prefix"}
+    with pytest.raises(ValueError):
+        parse_render_recipe(json.dumps(payload).encode(), expected_id="baseline-v1")
+
+
 def test_duplicate_json_keys_are_rejected() -> None:
     text = '{"id":"baseline-v1","id":"baseline-v1","version":1}'
     with pytest.raises(ValueError):

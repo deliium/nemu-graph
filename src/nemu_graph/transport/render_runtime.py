@@ -40,6 +40,7 @@ from nemu_graph.domain.render_drafts import (
     RenderParametersV1,
     RenderProvenanceV1,
     RenderReferenceV1,
+    selector_fingerprint,
     target_key,
     value_digest,
 )
@@ -81,7 +82,7 @@ from nemu_graph.services.render_inputs import (
     selected_capture,
 )
 from nemu_graph.services.render_jobs import RenderJobCoordinator
-from nemu_graph.settings import Settings
+from nemu_graph.settings import Settings, load_settings
 
 _LOGGER = logging.getLogger("nemu_graph.transport.render_runtime")
 
@@ -557,12 +558,14 @@ class RenderCommandService:
     def __init__(
         self,
         project_root: Path,
-        settings: Settings,
+        settings: Settings | None = None,
         *,
         backend: RenderJobBackend | None = None,
+        env_file: Path | None = None,
     ) -> None:
         self._root = project_root
         self._settings = settings
+        self._env_file = env_file
         self._workspace = Workspace(project_root)
         self._store = SQLiteRenderJobStore(self._workspace)
         self._artifacts = FilesystemRenderArtifactStore(self._workspace)
@@ -570,10 +573,16 @@ class RenderCommandService:
         self._owned_backend = backend is None
         self._client: httpx.AsyncClient | None = None
 
+    @property
+    def settings(self) -> Settings:
+        if self._settings is None:
+            self._settings = load_settings(self._env_file)
+        return self._settings
+
     def _endpoint_digest(self) -> str:
         from nemu_graph.integrations.comfyui import endpoint_digest
 
-        return endpoint_digest(self._settings.comfyui_base_url)
+        return endpoint_digest(self.settings.comfyui_base_url)
 
     def _coordinator(self) -> RenderJobCoordinator:
         backend = self._backend
@@ -584,8 +593,8 @@ class RenderCommandService:
             self._store,
             backend,
             self._artifacts,
-            total_wait_seconds=self._settings.render_total_wait_seconds,
-            poll_interval_seconds=self._settings.render_poll_interval_seconds,
+            total_wait_seconds=self.settings.render_total_wait_seconds,
+            poll_interval_seconds=self.settings.render_poll_interval_seconds,
         )
 
     def _build_backend(self) -> RenderJobBackend:
@@ -598,8 +607,8 @@ class RenderCommandService:
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(
-                self._settings.render_request_timeout_seconds,
-                connect=self._settings.render_connect_timeout_seconds,
+                self.settings.render_request_timeout_seconds,
+                connect=self.settings.render_connect_timeout_seconds,
             ),
         )
         self._client = client
@@ -615,14 +624,14 @@ class RenderCommandService:
             )
 
         return ComfyUIRenderBackend(
-            self._settings.comfyui_base_url,
+            self.settings.comfyui_base_url,
             client=client,
             read_reference=read_reference,
             ws_connector=_websocket_connector(),
-            connect_timeout=self._settings.render_connect_timeout_seconds,
-            request_timeout=self._settings.render_request_timeout_seconds,
-            poll_interval=self._settings.render_poll_interval_seconds,
-            total_wait=self._settings.render_total_wait_seconds,
+            connect_timeout=self.settings.render_connect_timeout_seconds,
+            request_timeout=self.settings.render_request_timeout_seconds,
+            poll_interval=self.settings.render_poll_interval_seconds,
+            total_wait=self.settings.render_total_wait_seconds,
         )
 
     def close(self) -> None:
@@ -643,8 +652,20 @@ class RenderCommandService:
     def start(self, options: RenderStartOptions) -> RenderCommandResult:
         job = self._store.get(options.draft_id)
         if job is not None:
+            expected = selector_fingerprint(
+                target=options.target,
+                recipe_id=options.recipe_id,
+                model=options.model,
+                model_version=options.model_version,
+                seed=options.seed,
+                width=options.width,
+                height=options.height,
+                parent_draft_id=options.parent_draft_id,
+            )
+            if job.selector_fingerprint != expected:
+                raise WorkflowConflictError("render draft selectors conflict")
             return self._resume_existing(job)
-        if self._settings.render_backend != "comfyui" and self._backend is None:
+        if self.settings.render_backend != "comfyui" and self._backend is None:
             from nemu_graph.errors import RenderUnavailableError
 
             raise RenderUnavailableError()
@@ -658,7 +679,7 @@ class RenderCommandService:
                 draft_id=options.draft_id,
                 prompt_id=self._prompt_for(options),
                 parent_draft_id=options.parent_draft_id,
-                endpoint_digest=_backend_endpoint_digest(self._backend, self._settings),
+                endpoint_digest=_backend_endpoint_digest(self._backend, self.settings),
             )
         )
         return RenderCommandResult(result.job, result.manifest)
@@ -674,7 +695,7 @@ class RenderCommandService:
         job = self._store.request_cancel(draft_id)
         if job.state in {"published", "stale", "failed", "cancelled"}:
             return job
-        if self._settings.render_backend != "comfyui" and self._backend is None:
+        if self.settings.render_backend != "comfyui" and self._backend is None:
             return job
         return _run(self._coordinator().cancel(job))
 
@@ -697,14 +718,14 @@ class RenderCommandService:
             try:
                 manifest = self._artifacts.verify_candidate(job)
             except StorageError:
-                if self._settings.render_backend != "comfyui" and self._backend is None:
+                if self.settings.render_backend != "comfyui" and self._backend is None:
                     raise
                 result = _run(
                     self._coordinator().resume(
                         job=job,
                         prepared=None,
                         recipe=None,
-                        endpoint_digest=_backend_endpoint_digest(self._backend, self._settings),
+                        endpoint_digest=_backend_endpoint_digest(self._backend, self.settings),
                     )
                 )
                 return RenderCommandResult(result.job, result.manifest)
@@ -721,7 +742,7 @@ class RenderCommandService:
         prepared = None
         recipe = None
         if job.state == "prepared":
-            if self._settings.render_backend != "comfyui" and self._backend is None:
+            if self.settings.render_backend != "comfyui" and self._backend is None:
                 from nemu_graph.errors import RenderUnavailableError
 
                 raise RenderUnavailableError()
@@ -734,7 +755,7 @@ class RenderCommandService:
                 job=job,
                 prepared=prepared,
                 recipe=recipe,
-                endpoint_digest=_backend_endpoint_digest(self._backend, self._settings),
+                endpoint_digest=_backend_endpoint_digest(self._backend, self.settings),
             )
         )
         return RenderCommandResult(result.job, result.manifest)
@@ -743,11 +764,12 @@ class RenderCommandService:
 def render_start(
     project_root: Path,
     options: RenderStartOptions,
-    settings: Settings,
+    settings: Settings | None = None,
     *,
     backend: RenderJobBackend | None = None,
+    env_file: Path | None = None,
 ) -> RenderCommandResult:
-    service = RenderCommandService(project_root, settings, backend=backend)
+    service = RenderCommandService(project_root, settings, backend=backend, env_file=env_file)
     try:
         return service.start(options)
     finally:
@@ -757,11 +779,12 @@ def render_start(
 def render_resume(
     project_root: Path,
     draft_id: UUID,
-    settings: Settings,
+    settings: Settings | None = None,
     *,
     backend: RenderJobBackend | None = None,
+    env_file: Path | None = None,
 ) -> RenderCommandResult:
-    service = RenderCommandService(project_root, settings, backend=backend)
+    service = RenderCommandService(project_root, settings, backend=backend, env_file=env_file)
     try:
         return service.resume(draft_id)
     finally:
@@ -775,11 +798,12 @@ def render_status(project_root: Path, draft_id: UUID) -> RenderJobV1:
 def render_cancel(
     project_root: Path,
     draft_id: UUID,
-    settings: Settings,
+    settings: Settings | None = None,
     *,
     backend: RenderJobBackend | None = None,
+    env_file: Path | None = None,
 ) -> RenderJobV1:
-    service = RenderCommandService(project_root, settings, backend=backend)
+    service = RenderCommandService(project_root, settings, backend=backend, env_file=env_file)
     try:
         return service.cancel(draft_id)
     finally:

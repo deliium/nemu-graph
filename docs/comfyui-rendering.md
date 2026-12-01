@@ -129,20 +129,25 @@ acquires a new prompt or submits again. Different selectors for the same draft
 ID are `workflow_conflict`.
 
 Published output is `.nemu/renders/live/objects/<sha256>.png` plus
-`.nemu/renders/live/drafts/<draft>/manifest.json`. The PNG is validated as a
-non-animated image of the requested dimensions and stripped of ancillary chunks
-(including ComfyUI `prompt`/`workflow` text); the manifest records the sanitized
-and original response digests. The local `published` link in
+`.nemu/renders/live/drafts/<draft>/manifest.json`. The PNG is pixel-decoded and
+re-encoded as a fresh image of the requested dimensions, dropping all ancillary
+chunks (including ComfyUI `prompt`/`workflow` text). Pillow is used when the
+`comfyui` extra is installed; a standard-library fallback covers the common
+8-bit RGB/RGBA and palette outputs. The manifest records the sanitized and
+original response digests. The local `published` link in
 `.nemu/state.sqlite3` is the visibility point. Identical image bytes may be
 shared between drafts, but draft and manifest identities stay distinct.
 
 Draft reads (`status`, `media`, completed replay, and complete-candidate
 adoption) resolve locally and need neither ComfyUI nor the optional extras.
+Local cancellation before dispatch and completed replay also avoid loading live
+settings, so an invalid or unavailable ComfyUI configuration cannot block them.
 Corruption is a `storage_error`; it never triggers regeneration.
 
 ## Retry, timeout, and cancellation
 
-One total deadline bounds connection, HTTP reads, WebSocket waits, and retries.
+One total deadline bounds the dispatcher's preflight, reference uploads,
+`POST /prompt`, HTTP reads, WebSocket waits, output fetch, and retry sleeps.
 Defaults are 3 s connect, 15 s request, 1 s poll, and 120 s total wait. HTTP
 preflight/read operations retry at most three times; `POST /prompt` is never
 retried automatically, including after a lost acknowledgement or a 5xx. An
@@ -151,11 +156,13 @@ prompt UUID for later inspection.
 
 `cancel` persists no-publication intent first. Before dispatch it seals the draft
 locally. After dispatch it calls the targeted
-`POST /api/jobs/<prompt_id>/cancel` route and records an acknowledgement flag;
-that acknowledgement means "dequeued or interrupt issued", not confirmed remote
-termination. Missing history cannot prove cancellation and never permits a blind
-resubmit. If the route is unsupported, the command returns
-`render_cancel_unsupported` while retaining the durable no-publication intent.
+`POST /api/jobs/<prompt_id>/cancel` route and records an acknowledgement flag
+only when the response says `{"cancelled": true}`; that acknowledgement means
+"dequeued or interrupt issued", not confirmed remote termination. A lost or
+negative ACK leaves the intent pending for a later resume, and absence from
+history never permits a blind resubmit. If the route is unsupported, the command
+returns `render_cancel_unsupported` while retaining the durable no-publication
+intent.
 
 ## Regeneration
 

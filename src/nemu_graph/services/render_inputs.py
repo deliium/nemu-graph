@@ -255,10 +255,21 @@ def continuity_fragments(
 def selected_capture(
     page: PageDirectionV1, panel: PanelDirectionV1
 ) -> DirectionBeatSnapshotV1 | None:
-    """Resolve the one verified capture bound to a v2 panel segment."""
+    """Resolve the one verified capture bound to a panel segment.
+
+    Canonical v1 pages name no segment, so they keep the existing
+    first-covered-beat selection. A v1 page without a historical capture
+    contributes no continuity claims.
+    """
 
     if page.schema_version < 2:
-        return None
+        if not panel.beat_ids:
+            return None
+        first = panel.beat_ids[0]
+        return next(
+            (snapshot for snapshot in page.continuity if snapshot.beat_id == first),
+            None,
+        )
     if panel.segment is None:
         raise StorageError("v2 panel has no selected segment")
     segment = next((item for item in page.segments if item.alias == panel.segment), None)

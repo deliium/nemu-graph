@@ -239,10 +239,19 @@ def test_v2_panel_without_a_matching_capture_is_a_storage_error(panel_context) -
         selected_capture(page.model_copy(update={"continuity": ()}), panel)
 
 
-def test_v1_panel_has_no_continuity_capture(panel_context) -> None:
+def test_v1_panel_uses_the_first_covered_capture(panel_context) -> None:
     from nemu_graph.services.render_inputs import selected_capture
 
     page = panel_context["page"]
     v1 = page.model_copy(update={"schema_version": 1, "segments": ()})
+    panel = page.panels[0].model_copy(update={"segment": None})
+    assert selected_capture(v1, panel) == page.continuity[0]
+
+
+def test_v1_panel_without_a_capture_has_no_continuity(panel_context) -> None:
+    from nemu_graph.services.render_inputs import selected_capture
+
+    page = panel_context["page"]
+    v1 = page.model_copy(update={"schema_version": 1, "segments": (), "continuity": ()})
     panel = page.panels[0].model_copy(update={"segment": None})
     assert selected_capture(v1, panel) is None

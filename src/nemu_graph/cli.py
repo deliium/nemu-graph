@@ -1111,7 +1111,6 @@ def _render(args: argparse.Namespace) -> int:
         return 0
     try:
         if args.render_command in ("panel", "concept"):
-            settings = load_settings(args.env_file)
             target: PanelRenderTargetV1 | ConceptRenderTargetV1
             if args.render_command == "panel":
                 target = PanelRenderTargetV1(
@@ -1161,7 +1160,7 @@ def _render(args: argparse.Namespace) -> int:
                     None if args.regenerate_from is None else _uuid(args.regenerate_from)
                 ),
             )
-            result = render_start(args.project_root, options, settings)
+            result = render_start(args.project_root, options, env_file=args.env_file)
             print(
                 json.dumps(
                     _render_payload(result.job),
@@ -1175,13 +1174,11 @@ def _render(args: argparse.Namespace) -> int:
             print(json.dumps(_render_payload(job), ensure_ascii=False, sort_keys=True))
             return 0
         if args.render_command == "resume":
-            settings = load_settings(args.env_file)
-            result = render_resume(args.project_root, _uuid(args.draft_id), settings)
+            result = render_resume(args.project_root, _uuid(args.draft_id), env_file=args.env_file)
             print(json.dumps(_render_payload(result.job), ensure_ascii=False, sort_keys=True))
             return 0 if result.job.state in {"published", "stale", "failed", "cancelled"} else 2
         if args.render_command == "cancel":
-            settings = load_settings(args.env_file)
-            job = render_cancel(args.project_root, _uuid(args.draft_id), settings)
+            job = render_cancel(args.project_root, _uuid(args.draft_id), env_file=args.env_file)
             print(json.dumps(_render_payload(job), ensure_ascii=False, sort_keys=True))
             return 0 if job.state == "cancelled" else 2
         if args.render_command == "media":

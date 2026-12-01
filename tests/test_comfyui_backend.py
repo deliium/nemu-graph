@@ -20,7 +20,11 @@ from nemu_graph.domain.render_drafts import (
     RenderReferenceV1,
 )
 from nemu_graph.domain.values import VersionRef
-from nemu_graph.errors import RenderCancelUnsupportedError, RenderUnavailableError
+from nemu_graph.errors import (
+    RenderCancelUnsupportedError,
+    RenderFailedError,
+    RenderUnavailableError,
+)
 from nemu_graph.integrations.comfyui import (
     SUPPORTED_COMFYUI_VERSION,
     ComfyUIRenderBackend,
@@ -39,8 +43,10 @@ class Server:
         self.queue_pending: list[list[object]] = []
         self.fail_prompt = False
         self.fail_history = False
+        self.bad_model = False
         self.oversize = False
         self.cancel_404 = False
+        self.cancel_false = False
         self.input_bytes = support.make_png(64, 64, color=(1, 2, 3))
         self.output_bytes = support.make_png(64, 64, color=(4, 5, 6))
         self.existing_inputs: dict[str, bytes] = {}
@@ -59,7 +65,10 @@ class Server:
             if self.oversize:
                 return httpx.Response(200, content=b"x" * (9 * 1024 * 1024))
             class_type = path.split("/")[-1]
-            return httpx.Response(200, json={class_type: _info(class_type)})
+            info = _info(class_type)
+            if class_type == "CheckpointLoaderSimple" and self.bad_model:
+                info["input"]["required"]["ckpt_name"] = [["other.safetensors"], {}]
+            return httpx.Response(200, json={class_type: info})
         if path == "/upload/image":
             form = request.read()
             self.uploads.append(path)
@@ -111,6 +120,8 @@ class Server:
         if path.startswith("/api/jobs/") and path.endswith("/cancel"):
             if self.cancel_404:
                 return httpx.Response(404)
+            if self.cancel_false:
+                return httpx.Response(200, json={"cancelled": False})
             return httpx.Response(200, json={"cancelled": True})
         return httpx.Response(404)
 
@@ -401,6 +412,45 @@ def test_websocket_failure_falls_back_to_http_without_error(tmp_path: Path) -> N
     asyncio.run(scenario())
 
 
+def test_missing_model_choice_fails_before_upload_or_submit(tmp_path: Path) -> None:
+    import asyncio
+
+    server = Server()
+    server.bad_model = True
+    backend, client = _backend(server)
+    recipe, _ = _recipe(tmp_path)
+
+    async def scenario():
+        try:
+            with pytest.raises(RenderUnavailableError):
+                await backend.preflight(
+                    _prepared(), recipe, UUID("dddddddd-0000-4000-8000-000000000011")
+                )
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+    assert server.uploads == []
+    assert server.prompts == []
+
+
+def test_history_failure_is_unknown_not_terminal_failure(tmp_path: Path) -> None:
+    import asyncio
+
+    server = Server()
+    server.fail_history = True
+    backend, client = _backend(server)
+    prompt_id = UUID("dddddddd-0000-4000-8000-000000000012")
+
+    async def scenario():
+        try:
+            return await backend.observe(prompt_id)
+        finally:
+            await client.aclose()
+
+    assert asyncio.run(scenario()).state == "unknown"
+
+
 def test_reference_upload_binds_verified_bytes(tmp_path: Path) -> None:
     import asyncio
 
@@ -455,6 +505,79 @@ def test_cancel_route_is_targeted_and_unsupported_route_is_distinct(tmp_path: Pa
             server.cancel_404 = True
             with pytest.raises(RenderCancelUnsupportedError):
                 await backend.cancel(prompt_id)
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_cancel_false_is_not_acknowledged(tmp_path: Path) -> None:
+    import asyncio
+
+    server = Server()
+    server.cancel_false = True
+    backend, client = _backend(server)
+
+    async def scenario():
+        try:
+            assert await backend.cancel(UUID("dddddddd-0000-4000-8000-000000000008")) is False
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_history_output_must_match_the_prompt_and_be_unique(tmp_path: Path) -> None:
+    import asyncio
+
+    prompt_id = UUID("dddddddd-0000-4000-8000-000000000009")
+
+    def history(images: list[dict[str, str]]) -> dict[str, object]:
+        return {
+            "status": {"status_str": "success", "completed": True},
+            "outputs": {"7": {"images": images}},
+        }
+
+    async def observe(server: Server):
+        backend, client = _backend(server)
+        try:
+            return await backend.observe(prompt_id)
+        finally:
+            await client.aclose()
+
+    good = {
+        "filename": f"{prompt_id}_00001_.png",
+        "subfolder": "nemu",
+        "type": "output",
+    }
+    server = Server()
+    server.history = history([good])
+    assert asyncio.run(observe(server)).state == "output_ready"
+
+    server = Server()
+    server.history = history([{**good, "filename": "other_00001_.png"}])
+    assert asyncio.run(observe(server)).state == "failed"
+
+    server = Server()
+    server.history = history([good, {**good, "filename": f"{prompt_id}_00002_.png"}])
+    assert asyncio.run(observe(server)).state == "failed"
+
+
+def test_fetch_output_rejects_a_foreign_prompt_result(tmp_path: Path) -> None:
+    import asyncio
+
+    from nemu_graph.services.ports import RenderOutputRef
+
+    server = Server()
+    backend, client = _backend(server)
+
+    async def scenario():
+        try:
+            with pytest.raises(RenderFailedError):
+                await backend.fetch_output(
+                    UUID("dddddddd-0000-4000-8000-000000000010"),
+                    RenderOutputRef(filename="other_00001_.png", subfolder="nemu"),
+                )
         finally:
             await client.aclose()
 

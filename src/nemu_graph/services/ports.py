@@ -243,7 +243,7 @@ class RenderJobStore(Protocol):
         *,
         expected_revision: int,
         workflow_sha256: str,
-    ) -> RenderJobV1: ...
+    ) -> RenderJobV1 | None: ...
 
     def record_observation(
         self,

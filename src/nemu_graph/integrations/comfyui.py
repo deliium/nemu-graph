@@ -13,6 +13,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -61,6 +62,30 @@ def endpoint_digest(base_url: str) -> str:
     return _sha256(base_url.encode("utf-8"))
 
 
+def _validated_base_url(value: str) -> str:
+    """Revalidate the loopback HTTP authority at the adapter boundary."""
+
+    parts = urlsplit(value)
+    if (
+        parts.scheme != "http"
+        or parts.username
+        or parts.password
+        or parts.hostname not in {"127.0.0.1", "::1", "localhost"}
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        raise RenderUnavailableError()
+    try:
+        port = parts.port
+    except ValueError:
+        raise RenderUnavailableError() from None
+    if port is None or not 1 <= port <= 65535:
+        raise RenderUnavailableError()
+    host = f"[{parts.hostname}]" if ":" in (parts.hostname or "") else parts.hostname
+    return f"http://{host}:{port}"
+
+
 class ComfyUIRenderBackend:
     def __init__(
         self,
@@ -76,7 +101,7 @@ class ComfyUIRenderBackend:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
+        self._base_url = _validated_base_url(base_url)
         self._client = client
         self._read_reference = read_reference
         self._ws_connector = ws_connector
@@ -186,7 +211,8 @@ class ComfyUIRenderBackend:
         return RenderObservation(state="unknown")
 
     async def fetch_output(self, prompt_id: UUID, output: RenderOutputRef) -> bytes:
-        del prompt_id
+        if not _output_is_ours(str(prompt_id), output):
+            raise RenderFailedError()
         try:
             response = await self._client.get(
                 f"{self._base_url}/view",
@@ -219,7 +245,13 @@ class ComfyUIRenderBackend:
             return False
         if response.status_code in (404, 405):
             raise RenderCancelUnsupportedError()
-        return response.status_code < 400
+        if response.status_code != 200:
+            return False
+        try:
+            payload = await _read_json(response, MAX_JSON_BYTES)
+        except (ValueError, httpx.HTTPError):
+            return False
+        return payload.get("cancelled") is True
 
     async def _server_version(self) -> str:
         data = await self._get_json("/system_stats")
@@ -338,45 +370,41 @@ class ComfyUIRenderBackend:
             return None
 
     async def _history(self, prompt_id: str) -> RenderObservation | None:
-        for _ in range(_READ_ATTEMPTS):
-            try:
-                data = await self._get_json(f"/history/{prompt_id}")
-            except RenderUnavailableError:
-                return None
-            entry = data.get(prompt_id) if isinstance(data, dict) else None
-            if not isinstance(entry, dict):
-                return None
-            status = entry.get("status")
-            if isinstance(status, dict):
-                status_str = status.get("status_str")
-                if status_str == "error":
-                    return RenderObservation(state="failed")
-                if status.get("completed") is False:
-                    return RenderObservation(state="running")
-            outputs = entry.get("outputs")
-            output = _select_output(outputs)
-            if output is not None:
-                return RenderObservation(state="output_ready", output=output)
-            if isinstance(status, dict) and status.get("completed") is True:
+        try:
+            data = await self._get_json(f"/history/{prompt_id}")
+        except RenderUnavailableError:
+            return None
+        entry = data.get(prompt_id) if isinstance(data, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        status = entry.get("status")
+        if isinstance(status, dict):
+            status_str = status.get("status_str")
+            if status_str == "error":
                 return RenderObservation(state="failed")
-            return RenderObservation(state="running")
-        return None
+            if status.get("completed") is False:
+                return RenderObservation(state="running")
+        outputs = entry.get("outputs")
+        output = _select_output(outputs, prompt_id)
+        if output is not None:
+            return RenderObservation(state="output_ready", output=output)
+        if isinstance(status, dict) and status.get("completed") is True:
+            return RenderObservation(state="failed")
+        return RenderObservation(state="running")
 
     async def _queue(self, prompt_id: str) -> RenderObservation | None:
-        for _ in range(_READ_ATTEMPTS):
-            try:
-                data = await self._get_json("/queue")
-            except RenderUnavailableError:
-                return None
-            if not isinstance(data, dict):
-                return None
-            for key, state in (("queue_running", "running"), ("queue_pending", "queued")):
-                rows = data.get(key)
-                if not isinstance(rows, list):
-                    continue
-                if any(_queue_id(row) == prompt_id for row in rows):
-                    return RenderObservation(state=state)
+        try:
+            data = await self._get_json("/queue")
+        except RenderUnavailableError:
             return None
+        if not isinstance(data, dict):
+            return None
+        for key, state in (("queue_running", "running"), ("queue_pending", "queued")):
+            rows = data.get(key)
+            if not isinstance(rows, list):
+                continue
+            if any(_queue_id(row) == prompt_id for row in rows):
+                return RenderObservation(state=state)
         return None
 
     async def _wait_for_event(self, prompt_id: str) -> dict[str, object] | None:
@@ -500,9 +528,30 @@ def _queue_id(row: object) -> str | None:
     return None
 
 
-def _select_output(outputs: object) -> RenderOutputRef | None:
+def _output_is_ours(prompt_id: str, output: RenderOutputRef) -> bool:
+    """Accept only one exact output filename bound to this prompt prefix."""
+
+    if output.type != "output":
+        return False
+    filename = output.filename
+    subfolder = output.subfolder
+    if not filename or filename.startswith("/") or ".." in filename.split("/"):
+        return False
+    if subfolder not in ("", "nemu"):
+        return False
+    if subfolder == "" and filename.startswith("nemu/"):
+        stem = filename[len("nemu/") :]
+    elif "/" not in filename:
+        stem = filename
+    else:
+        return False
+    return stem == f"{prompt_id}.png" or stem.startswith(f"{prompt_id}_")
+
+
+def _select_output(outputs: object, prompt_id: str) -> RenderOutputRef | None:
     if not isinstance(outputs, dict):
         return None
+    matches: list[RenderOutputRef] = []
     for node in outputs.values():
         if not isinstance(node, dict):
             continue
@@ -510,17 +559,25 @@ def _select_output(outputs: object) -> RenderOutputRef | None:
         if not isinstance(images, list):
             continue
         for image in images:
-            if not isinstance(image, dict) or image.get("type") != "output":
+            if not isinstance(image, dict):
                 continue
             filename = image.get("filename")
             subfolder = image.get("subfolder", "")
-            if not isinstance(filename, str) or not isinstance(subfolder, str):
+            type_value = image.get("type")
+            if (
+                not isinstance(filename, str)
+                or not isinstance(subfolder, str)
+                or not isinstance(type_value, str)
+            ):
                 continue
-            if subfolder == "nemu" or filename.startswith("nemu/"):
-                if "/" in filename and not filename.startswith("nemu/"):
-                    continue
-                return RenderOutputRef(filename=filename, subfolder=subfolder)
-    return None
+            candidate = RenderOutputRef(
+                filename=filename,
+                subfolder=subfolder,
+                type=type_value,
+            )
+            if _output_is_ours(prompt_id, candidate):
+                matches.append(candidate)
+    return matches[0] if len(matches) == 1 else None
 
 
 async def _read_json(response: httpx.Response, limit: int) -> dict[str, object]:

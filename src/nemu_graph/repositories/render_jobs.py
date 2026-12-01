@@ -387,7 +387,14 @@ class SQLiteRenderJobStore:
         *,
         expected_revision: int,
         workflow_sha256: str,
-    ) -> RenderJobV1:
+    ) -> RenderJobV1 | None:
+        """Claim the one dispatch slot, or return ``None`` to a losing caller.
+
+        A concurrent caller that finds the row already ``dispatching`` with the
+        same bound workflow must not submit; ``None`` tells the coordinator to
+        observe the existing claim instead.
+        """
+
         with self._write() as connection:
             self._validate_schema(connection)
             row = self._row(connection, draft_id)
@@ -404,7 +411,7 @@ class SQLiteRenderJobStore:
             if job.state == "dispatching":
                 if job.workflow_sha256 != workflow_sha256:
                     raise WorkflowConflictError("render dispatch digest conflicts")
-                return job
+                return None
             if job.state != "prepared" or job.revision != expected_revision:
                 raise WorkflowConflictError("render draft is not claimable")
             return self._cas(

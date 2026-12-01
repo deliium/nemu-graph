@@ -23,7 +23,7 @@ from nemu_graph.domain.render_drafts import (
     selector_fingerprint,
     value_digest,
 )
-from nemu_graph.domain.render_recipes import RenderRecipeV1
+from nemu_graph.domain.render_recipes import RenderRecipeV1, recipe_digest
 from nemu_graph.errors import WorkflowConflictError
 from nemu_graph.services.ports import (
     RenderArtifactStore,
@@ -92,6 +92,7 @@ class RenderJobCoordinator:
             from nemu_graph.errors import RenderUnavailableError
 
             raise RenderUnavailableError()
+        deadline = self._clock() + self._total_wait
         selector = selector_fingerprint(
             target=prepared.target,
             recipe_id=prepared.parameters.recipe_id,
@@ -102,7 +103,7 @@ class RenderJobCoordinator:
             height=prepared.parameters.height,
             parent_draft_id=parent_draft_id,
         )
-        request = _request_fingerprint(prepared, endpoint_digest)
+        request = _request_fingerprint(prepared, endpoint_digest, recipe)
         job, created = self._store.reserve(
             draft_id=draft_id,
             prompt_id=prompt_id,
@@ -130,8 +131,10 @@ class RenderJobCoordinator:
         if job.request_fingerprint != request:
             raise WorkflowConflictError("render draft configuration changed")
         if job.state == "prepared":
-            job = await self._dispatch(job, prepared, recipe, prompt_id, endpoint_digest)
-        return await self._advance(job)
+            job = await self._dispatch(
+                job, prepared, recipe, prompt_id, endpoint_digest, deadline=deadline
+            )
+        return await self._advance(job, deadline=deadline)
 
     async def resume(
         self,
@@ -145,16 +148,22 @@ class RenderJobCoordinator:
             return RenderRunResult(job, self._artifacts.read_published_manifest(job))
         if job.state in _TERMINAL:
             return RenderRunResult(job)
+        deadline = self._clock() + self._total_wait
         if job.state == "prepared":
             if self._backend is None or prepared is None or recipe is None:
                 from nemu_graph.errors import RenderUnavailableError
 
                 raise RenderUnavailableError()
-            request = _request_fingerprint(prepared, endpoint_digest)
+            request = _request_fingerprint(prepared, endpoint_digest, recipe)
             if job.request_fingerprint != request:
                 raise WorkflowConflictError("render draft configuration changed")
-            job = await self._dispatch(job, prepared, recipe, job.prompt_id, endpoint_digest)
-        return await self._advance(job)
+            job = await self._dispatch(
+                job, prepared, recipe, job.prompt_id, endpoint_digest, deadline=deadline
+            )
+        return await self._advance(job, deadline=deadline)
+
+    def _remaining(self, deadline: float) -> float:
+        return max(0.0, deadline - self._clock())
 
     async def _dispatch(
         self,
@@ -163,19 +172,54 @@ class RenderJobCoordinator:
         recipe: RenderRecipeV1,
         prompt_id: UUID,
         endpoint_digest: str,
+        *,
+        deadline: float,
     ) -> RenderJobV1:
         assert self._backend is not None
-        preflight = await self._backend.preflight(prepared, recipe, prompt_id)
+        try:
+            async with asyncio.timeout(self._remaining(deadline)):
+                preflight = await self._backend.preflight(prepared, recipe, prompt_id)
+        except TimeoutError:
+            return self._store.record_observation(
+                job.draft_id,
+                expected_revision=job.revision,
+                state=job.state,
+                last_code="render_unresolved",
+            )
         if preflight.endpoint_digest != endpoint_digest:
             raise WorkflowConflictError("render endpoint configuration changed")
-        job = self._store.claim_dispatch(
+        claimed = self._store.claim_dispatch(
             job.draft_id,
             expected_revision=job.revision,
             workflow_sha256=preflight.workflow_sha256,
         )
+        if claimed is None:
+            latest = self._store.get(job.draft_id)
+            return job if latest is None else latest
+        job = claimed
         if job.state in _TERMINAL:
             return job
-        submission = await self._backend.submit(preflight, prompt_id, job.draft_id)
+        latest = self._store.get(job.draft_id)
+        if latest is not None:
+            if latest.cancel_requested and latest.state not in _TERMINAL:
+                return self._store.record_observation(
+                    latest.draft_id,
+                    expected_revision=latest.revision,
+                    state="cancelled",
+                    last_code="render_cancelled",
+                )
+            if latest.state != "dispatching":
+                return latest
+        try:
+            async with asyncio.timeout(self._remaining(deadline)):
+                submission = await self._backend.submit(preflight, prompt_id, job.draft_id)
+        except TimeoutError:
+            return self._store.record_observation(
+                job.draft_id,
+                expected_revision=job.revision,
+                state=job.state,
+                last_code="render_unresolved",
+            )
         if submission.uncertain:
             return self._store.record_observation(
                 job.draft_id,
@@ -196,14 +240,13 @@ class RenderJobCoordinator:
             state="accepted",
         )
 
-    async def _advance(self, job: RenderJobV1) -> RenderRunResult:
+    async def _advance(self, job: RenderJobV1, *, deadline: float) -> RenderRunResult:
         assert self._backend is not None
-        deadline = self._clock() + self._total_wait
         pending_logged = False
         while True:
             if job.state in _TERMINAL:
                 return RenderRunResult(job)
-            if job.cancel_requested and job.state in {"output_ready", "running", "queued"}:
+            if job.cancel_requested and job.state == "output_ready":
                 return RenderRunResult(
                     self._store.record_observation(
                         job.draft_id,
@@ -212,7 +255,38 @@ class RenderJobCoordinator:
                         last_code="render_cancelled",
                     )
                 )
-            observation = await self._backend.observe(job.prompt_id)
+            if (
+                job.cancel_requested
+                and job.state in {"queued", "running"}
+                and not job.cancel_acknowledged
+            ):
+                try:
+                    async with asyncio.timeout(self._remaining(deadline)):
+                        acknowledged = await self._backend.cancel(job.prompt_id)
+                except TimeoutError:
+                    acknowledged = False
+                if acknowledged:
+                    job = self._store.acknowledge_cancel(
+                        job.draft_id, outcome="cancel_action_acknowledged"
+                    )
+            if self._remaining(deadline) <= 0:
+                job = self._record_unresolved(job)
+                return RenderRunResult(job)
+            try:
+                async with asyncio.timeout(self._remaining(deadline)):
+                    observation = await self._backend.observe(job.prompt_id)
+            except TimeoutError:
+                job = self._record_unresolved(job)
+                return RenderRunResult(job)
+            if job.cancel_requested and job.cancel_acknowledged and observation.state == "unknown":
+                return RenderRunResult(
+                    self._store.record_observation(
+                        job.draft_id,
+                        expected_revision=job.revision,
+                        state="cancelled",
+                        last_code="render_cancel_acknowledged",
+                    )
+                )
             if observation.state == "output_ready" and observation.output is not None:
                 if job.cancel_requested:
                     return RenderRunResult(
@@ -228,7 +302,11 @@ class RenderJobCoordinator:
                     expected_revision=job.revision,
                     state="output_ready",
                 )
-                output = await self._backend.fetch_output(job.prompt_id, observation.output)
+                try:
+                    async with asyncio.timeout(self._remaining(deadline)):
+                        output = await self._backend.fetch_output(job.prompt_id, observation.output)
+                except TimeoutError:
+                    return RenderRunResult(self._record_unresolved(job))
                 self._artifacts.stage_candidate(job, output)
                 verified = self._artifacts.verify_candidate(job)
                 job = self._store.publish(
@@ -277,14 +355,17 @@ class RenderJobCoordinator:
                         stacklevel=2,
                     )
                     pending_logged = True
-                job = self._store.record_observation(
-                    job.draft_id,
-                    expected_revision=job.revision,
-                    state=job.state,
-                    last_code="render_unresolved",
-                )
+                job = self._record_unresolved(job)
                 return RenderRunResult(job)
             await self._sleep(self._poll)
+
+    def _record_unresolved(self, job: RenderJobV1) -> RenderJobV1:
+        return self._store.record_observation(
+            job.draft_id,
+            expected_revision=job.revision,
+            state=job.state,
+            last_code="render_unresolved",
+        )
 
     async def cancel(self, job: RenderJobV1) -> RenderJobV1:
         job = self._store.request_cancel(job.draft_id)
@@ -292,20 +373,26 @@ class RenderJobCoordinator:
             return job
         if self._backend is None or job.state not in _CLAIMED:
             return job
-        acknowledged = await self._backend.cancel(job.prompt_id)
+        try:
+            async with asyncio.timeout(self._total_wait):
+                acknowledged = await self._backend.cancel(job.prompt_id)
+        except TimeoutError:
+            acknowledged = False
         if acknowledged:
-            job = self._store.acknowledge_cancel(job.draft_id, outcome="cancel_action_acknowledged")
-        else:
-            from nemu_graph.errors import RenderCancelUnsupportedError
+            return self._store.acknowledge_cancel(
+                job.draft_id, outcome="cancel_action_acknowledged"
+            )
+        latest = self._store.get(job.draft_id)
+        return job if latest is None else latest
 
-            raise RenderCancelUnsupportedError()
-        return job
 
-
-def _request_fingerprint(prepared: PreparedRenderInputV1, endpoint_digest: str) -> str:
+def _request_fingerprint(
+    prepared: PreparedRenderInputV1, endpoint_digest: str, recipe: RenderRecipeV1
+) -> str:
     payload = {
         "input": value_digest(prepared),
         "endpoint": endpoint_digest,
+        "recipe": recipe_digest(recipe),
     }
     text = json.dumps(
         payload,
