@@ -213,6 +213,28 @@ def test_measurement_wraps_greedily_and_rejects_overwide_clusters() -> None:
         measure_text(combining, 96)
 
 
+def test_measurement_wraps_a_tab_at_the_boundary() -> None:
+    lines = measure_text("abcdefg\thi", 216)
+    assert [(line.display_text, line.cell_count) for line in lines] == [
+        ("abcdefg", 7),
+        ("    hi", 6),
+    ]
+
+
+def test_excessive_text_stack_reports_height_capacity() -> None:
+    page = _page(1, preset="compact", texts={0: ("x\n" * 35,)})
+    result = layout_page(page)
+    assert result.layout is None
+    assert any(
+        item.code == "text_unfit"
+        and item.capacity_unit == "height_px"
+        and item.required is not None
+        and item.available is not None
+        and item.required > item.available
+        for item in result.findings
+    )
+
+
 def test_compact_fit_failure_uses_safe_fallback() -> None:
     combining = "あ" + "\u0301" * 18
     page = _page(3, preset="compact", texts={1: (combining,)})

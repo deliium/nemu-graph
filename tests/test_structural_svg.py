@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from uuid import UUID, uuid5
 
 from nemu_graph.composition.structural_svg import render_structural_svg
-from nemu_graph.domain.project_codec import encode_json
 from nemu_graph.domain.structural_nemu import (
     ProjectedBlockingV1,
     ProjectedEyelineV1,
@@ -199,11 +199,36 @@ def _paths(number: int) -> tuple[Path, Path, Path]:
 def _write_goldens() -> None:
     FIXTURES.mkdir(parents=True, exist_ok=True)
     for number in range(1, 5):
-        page, layout, svg = _materialize(number)
-        input_path, layout_path, svg_path = _paths(number)
-        input_path.write_bytes(encode_json(page))
+        _page, layout, svg = _materialize(number)
+        _input_path, layout_path, svg_path = _paths(number)
         layout_path.write_bytes(encode_structural_layout(layout))
         svg_path.write_bytes(svg)
+
+
+def test_golden_update_rewrites_only_layout_and_svg(tmp_path: Path, monkeypatch) -> None:
+    page, layout, svg = _materialize(1)
+    module = sys.modules[__name__]
+    paths = {
+        number: (
+            tmp_path / f"page-0{number}.input.json",
+            tmp_path / f"page-0{number}.layout.json",
+            tmp_path / f"page-0{number}.svg",
+        )
+        for number in range(1, 5)
+    }
+    monkeypatch.setattr(module, "FIXTURES", tmp_path)
+    monkeypatch.setattr(module, "_materialize", lambda _number: (page, layout, svg))
+    monkeypatch.setattr(module, "_paths", lambda number: paths[number])
+    sentinel = b"reviewed-input-must-not-change\n"
+    for number in range(1, 5):
+        paths[number][0].write_bytes(sentinel)
+
+    _write_goldens()
+
+    for number in range(1, 5):
+        assert paths[number][0].read_bytes() == sentinel
+        assert paths[number][1].is_file()
+        assert paths[number][2].is_file()
 
 
 def test_structural_svg_goldens_are_exact_and_reviewable() -> None:

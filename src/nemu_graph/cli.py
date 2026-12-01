@@ -373,17 +373,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _structural_diagnostic(
-    error: NemuError, log_level: str, *, failed_pages: tuple[dict[str, object], ...] = ()
+    error: NemuError,
+    log_level: str,
+    *,
+    failed_pages: tuple[dict[str, object], ...] = (),
+    log_failure: bool = True,
 ) -> int:
     configure_logging(log_level)
-    _LOGGER.error(
-        "structural nemu command failed",
-        extra={
-            "event": "structural_nemu_failed",
-            "command": "structural-nemu",
-            "error_code": error.code,
-        },
-    )
+    if log_failure:
+        _LOGGER.error(
+            "structural nemu command failed",
+            extra={
+                "event": "structural_nemu_failed",
+                "command": "structural-nemu",
+                "error_code": error.code,
+            },
+        )
     if failed_pages:
         payload: dict[str, object] = {
             "error_code": "invalid_data",
@@ -405,6 +410,7 @@ def _structural_diagnostic(
 
 
 def _structural_nemu(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
     try:
         result = export_structural_nemu(
             args.project_root,
@@ -416,6 +422,7 @@ def _structural_nemu(args: argparse.Namespace) -> int:
             error,
             args.log_level,
             failed_pages=error.failed_pages,
+            log_failure=False,
         )
     except NemuError as error:
         return _structural_diagnostic(error, args.log_level)

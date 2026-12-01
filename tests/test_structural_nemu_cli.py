@@ -128,6 +128,81 @@ def test_cli_svg_order_matches_direction_and_ledger(tmp_path: Path) -> None:
     assert len(chapter.pages) == len(manifest.pages)
 
 
+def test_cli_log_level_emits_allowlisted_structural_events(tmp_path: Path) -> None:
+    ctx = support.publish_structural_direction_fixture(tmp_path)
+    root = ctx["workspace"].root
+    code, _stdout, stderr = _run(root, ctx["direction_id"], "--log-level", "DEBUG")
+    assert code == 0, stderr
+    events = [json.loads(line)["event"] for line in stderr.splitlines()]
+    assert "structural_input_verified" in events
+    assert "structural_page_cache" in events
+    assert "structural_svg_rendered" in events
+    assert "structural_manifest_published" in events
+
+    quiet_code, _quiet_stdout, quiet_stderr = _run(root, ctx["direction_id"])
+    assert quiet_code == 0
+    assert quiet_stderr == ""
+
+
+def test_cli_layout_failure_emits_one_event_and_one_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = support.publish_structural_direction_fixture(tmp_path)
+    root = ctx["workspace"].root
+    import nemu_graph.transport.workflow_runtime as runtime
+
+    real_layout = runtime.layout_page
+
+    def failing(page):
+        if page.page_number == 2:
+            return StructuralPageResultV1(
+                findings=(
+                    LayoutDiagnosticV1(
+                        code="page_overfull",
+                        severity="blocking",
+                        page_number=2,
+                        message="page cannot fit all panels and lettering",
+                        remedy="choose the manga preset or revise page size",
+                        capacity_unit="panels",
+                        required=9,
+                        available=8,
+                    ),
+                )
+            )
+        return real_layout(page)
+
+    monkeypatch.setattr(runtime, "layout_page", failing)
+    code, stdout, stderr = _run(root, ctx["direction_id"], "--log-level", "ERROR")
+    assert code == 2
+    assert stdout == ""
+    lines = stderr.splitlines()
+    assert len(lines) == 2
+    records = [json.loads(line) for line in lines]
+    assert records[0]["event"] == "structural_nemu_failed"
+    assert records[0]["error_code"] == "invalid_data"
+    assert records[1]["error_code"] == "invalid_data"
+    assert records[1]["failed_pages"][0]["page_number"] == 2
+
+
+def test_cli_verified_cache_hit_skips_layout_and_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = support.publish_structural_direction_fixture(tmp_path)
+    root = ctx["workspace"].root
+    _payload, _manifest, _store = _exported(root, ctx["direction_id"])
+
+    import nemu_graph.transport.workflow_runtime as runtime
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("layout or SVG generation ran for a verified cache hit")
+
+    monkeypatch.setattr(runtime, "layout_page", forbidden)
+    monkeypatch.setattr(runtime, "render_structural_svg", forbidden)
+    code, stdout, stderr = _run(root, ctx["direction_id"])
+    assert code == 0, stderr
+    assert json.loads(stdout)["page_count"] >= 2
+
+
 def test_cli_overfull_page_emits_bounded_diagnostic_without_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -164,6 +239,7 @@ def test_cli_overfull_page_emits_bounded_diagnostic_without_writes(
     assert payload["failed_pages"][0]["page_number"] == 2
     assert payload["failed_pages"][0]["findings"][0]["code"] == "page_overfull"
     assert _manifest_files(root) == []
+    assert _all_export_files(root) == []
 
 
 def test_cli_fixed_error_before_writes_for_tampered_seed(tmp_path: Path) -> None:

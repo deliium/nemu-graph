@@ -549,6 +549,47 @@ def publish_example_project_without_approvals(tmp_path: Path) -> tuple[Workspace
     return workspace, REVISION_ID
 
 
+def publish_example_project_with_mixed_approvals(tmp_path: Path) -> tuple[Workspace, UUID]:
+    """Publish the v2 fixture with one approved and one draft visual-bible entry."""
+
+    from nemu_graph.domain.assets import AssetManifest
+
+    workspace = fixture_workspace(tmp_path)
+    artifacts = FilesystemArtifactStore(workspace)
+    store = SQLiteProjectStore.open(workspace, artifacts)
+    project = decode_project(fixture_storyboard_bytes(), fixture_descriptor())
+    assets = bind_fixture_assets(workspace, artifacts)
+    payload = assets.model_dump(mode="json")
+    visual_bible = payload["visual_bible"]
+    location = visual_bible["locations"][0]
+    visual_bible["entries"].append(
+        {
+            "id": "90000000-0000-4000-8000-000000000006",
+            "version": 1,
+            "source": {"kind": "authored"},
+            "subject": {
+                "kind": "location",
+                "ref": {"id": location["id"], "version": location["version"]},
+            },
+            "status": "draft",
+            "approval": None,
+        }
+    )
+    assets = AssetManifest.model_validate(payload)
+    editor = bind_fixture_editor()
+    write_krita_sentinel(workspace)
+    publish_fixture_revision(
+        store,
+        artifacts,
+        project,
+        assets,
+        editor,
+        REVISION_ID,
+        None,
+    )
+    return workspace, REVISION_ID
+
+
 def structured_reply_factory(request, execution):
     """Deterministically derive a valid stage reply from the rendered input.
 

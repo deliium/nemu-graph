@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import support
@@ -183,6 +184,39 @@ def test_non_projected_evidence_does_not_change_page_fingerprint(
         preset="manga",
     )
     assert page_input_fingerprint(chapter.pages[0]) != page_input_fingerprint(shot_changed.pages[0])
+
+
+def test_page_fingerprint_changes_for_text_and_panel_uuid(tmp_path: Path) -> None:
+    ctx = support.publish_structural_direction_fixture(tmp_path)
+    chapter = load_structural_inputs(
+        ctx["workspace"].root,
+        direction_id=ctx["direction_id"],
+        preset="manga",
+    )
+    page = next(item for item in chapter.pages if any(panel.texts for panel in item.panels))
+    panel = next(item for item in page.panels if item.texts)
+    baseline = page_input_fingerprint(page)
+
+    changed_text = panel.texts[0].model_copy(update={"text": panel.texts[0].text + "!"})
+    text_page = page.model_copy(
+        update={
+            "panels": (
+                panel.model_copy(update={"texts": (changed_text, *panel.texts[1:])}),
+                *page.panels[1:],
+            )
+        }
+    )
+    assert page_input_fingerprint(text_page) != baseline
+
+    uuid_page = page.model_copy(
+        update={
+            "panels": (
+                panel.model_copy(update={"panel_id": uuid4()}),
+                *page.panels[1:],
+            )
+        }
+    )
+    assert page_input_fingerprint(uuid_page) != baseline
 
 
 def test_manifest_pin_rejects_rewritten_seed_bytes(tmp_path: Path) -> None:

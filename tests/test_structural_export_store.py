@@ -82,15 +82,15 @@ def _publish_pages(store, pages):
     return refs
 
 
-def _manifest(refs):
+def _manifest(refs, preset: str = "manga"):
     draft = StructuralManifestV1(
         project_id=PROJECT_ID,
         chapter_id=CHAPTER_ID,
         base_revision_id=uuid4(),
         direction_id=DIRECTION_ID,
         story_plan_id=PLAN_ID,
-        preset="manga",
-        geometry=preset_geometry("manga"),
+        preset=preset,  # type: ignore[arg-type]
+        geometry=preset_geometry(preset),  # type: ignore[arg-type]
         input_sha256="0" * 64,
         pages=tuple(refs),
     )
@@ -214,6 +214,58 @@ def test_earlier_manifests_remain_readable(tmp_path: Path) -> None:
     assert first_id != second_id
     assert store.read_manifest(first_id) == first
     assert store.read_manifest(second_id) == second
+
+
+def test_racing_identical_page_publication_is_idempotent(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    root = tmp_path / "project"
+    page = _page(1, 1)
+    layout, svg = _materialize(page)
+    input_sha = page_input_fingerprint(page)
+    barrier = Barrier(4)
+
+    def publish(_index: int):
+        barrier.wait()
+        return StructuralExportRepository(Workspace(root)).publish_page(
+            layout,
+            input_sha256=input_sha,
+            svg_bytes=svg,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        blobs = list(pool.map(publish, range(4)))
+    assert len({(blob.input_sha256, blob.layout_sha256, blob.svg_sha256) for blob in blobs}) == 1
+
+
+def test_failed_manifest_write_retries_to_the_same_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = StructuralExportRepository(Workspace(tmp_path / "project"))
+    refs = _publish_pages(store, (_page(1, 1),))
+    manifest = _manifest(refs)
+    real_publish = store.publish_manifest
+
+    def failing(_manifest):
+        raise StorageError("injected manifest failure")
+
+    monkeypatch.setattr(store, "publish_manifest", failing)
+    with pytest.raises(StorageError):
+        store.publish_manifest(manifest)
+    manifest_dir = store.root / "pages" / "exported" / "structural-nemu" / "manifests"
+    assert not manifest_dir.exists() or list(manifest_dir.glob("*.json")) == []
+
+    monkeypatch.setattr(store, "publish_manifest", real_publish)
+    manifest_id = store.publish_manifest(manifest)
+    assert store.read_manifest(manifest_id) == manifest
+
+
+def test_manifest_rejects_preset_frame_mismatch(tmp_path: Path) -> None:
+    store = StructuralExportRepository(Workspace(tmp_path / "project"))
+    refs = _publish_pages(store, (_page(1, 1),))
+    with pytest.raises(StorageError):
+        store.publish_manifest(_manifest(refs, preset="compact"))
 
 
 def test_cross_root_bytes_and_digests_match(tmp_path: Path) -> None:
