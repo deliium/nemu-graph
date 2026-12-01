@@ -202,6 +202,15 @@ class ContinuityNotReadyError(NemuError):
         super().__init__("continuity artifact is not ready")
 
 
+class DirectionNotReadyError(NemuError):
+    """A known panel-direction run has not published an artifact yet."""
+
+    code = "direction_not_ready"
+
+    def __init__(self) -> None:
+        super().__init__("panel direction artifact is not ready")
+
+
 class ContinuityOutputLimitError(NemuError):
     """The canonical continuity artifact exceeds the publication ceiling."""
 

@@ -475,7 +475,7 @@ def test_v4_layout_is_inspected_read_only_then_migrated(tmp_path: Path) -> None:
         connection.close()
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 7
+        assert session.state.effects_schema_version == 8
         unit = session.generation_store.get_unit(uuid4(), "script_parse", 1)
         assert unit is None
     connection = sqlite3.connect(effects)
@@ -485,6 +485,6 @@ def test_v4_layout_is_inspected_read_only_then_migrated(tmp_path: Path) -> None:
             for row in connection.execute("PRAGMA table_info(workflow_generation_stage_start)")
         }
         assert "unit_slot" in columns
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 7
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 8
     finally:
         connection.close()

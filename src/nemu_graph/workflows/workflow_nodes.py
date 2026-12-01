@@ -10,7 +10,7 @@ import hashlib
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import NoReturn, Protocol
+from typing import NoReturn, Protocol, cast
 from uuid import UUID
 
 from langgraph.types import interrupt
@@ -29,6 +29,7 @@ from nemu_graph.services.workflow_effects import (
     ContinuityStore,
     EffectReceipt,
     GenerationBinding,
+    PanelDirectionStore,
     StoryPlanStore,
     UpstreamRef,
     WorkflowEffectStore,
@@ -88,6 +89,8 @@ def _prerequisites(
 
     if request.generation_mode == "visual-continuity" and stage == "continuity":
         return ("load",)
+    if request.generation_mode == "panel-direction" and stage == "direction":
+        return ("load",)
     if stage == "direction":
         required: list[Stage] = ["continuity"]
         if state.get("develop_concept"):
@@ -143,6 +146,7 @@ class StageDeps:
     generation_binding: GenerationBinding | None = None
     story_plan: StoryPlanStore | None = None
     continuity: ContinuityStore | None = None
+    direction: PanelDirectionStore | None = None
 
 
 def _marker(
@@ -300,6 +304,18 @@ def _validate_marker(
                 raise InvalidDataError("producer marker does not match its stage contract")
             if marker.get("continuity_schema_version") != 1:
                 raise InvalidDataError("producer marker does not match its stage contract")
+        elif kind == "panel_direction_v1":
+            if stage != "direction" or request.generation_mode != "panel-direction":
+                raise InvalidDataError("producer marker does not match its stage contract")
+            direction_id = marker.get("direction_id")
+            if (
+                not isinstance(direction_id, str)
+                or len(direction_id) != 64
+                or any(character not in "0123456789abcdef" for character in direction_id)
+            ):
+                raise InvalidDataError("producer marker does not match its stage contract")
+            if marker.get("direction_schema_version") != 1:
+                raise InvalidDataError("producer marker does not match its stage contract")
     else:
         raise InvalidDataError("producer marker does not match its stage contract")
     expected = {
@@ -424,10 +440,16 @@ class StageNodes:
             storyboard_sha256 = revision.manifest.storyboard_sha256
             receipts = self._upstream_receipts(stage, state)
             upstream = tuple(receipt.pointer() for receipt in receipts)
+            effect_storyboard = (
+                self._deps.request.direction.continuity_id
+                if self._deps.request.generation_mode == "panel-direction"
+                and self._deps.request.direction is not None
+                else storyboard_sha256
+            )
             effect_key = compute_effect_key(
                 self._deps.request,
                 stage,
-                storyboard_sha256=storyboard_sha256,
+                storyboard_sha256=effect_storyboard,
                 upstream=tuple(
                     UpstreamRef(
                         artifact_id=str(receipt.artifact_id),
@@ -484,6 +506,7 @@ class StageNodes:
                 )
                 self._validate_story_plan_backing(stage, existing)
                 self._validate_continuity_backing(stage, existing)
+                self._validate_direction_backing(stage, existing)
         except NemuError as error:
             return self._fail(state, stage, error.code)
         if existing is not None:
@@ -501,6 +524,13 @@ class StageNodes:
         if stage == "continuity" and self._deps.request.generation_mode == "visual-continuity":
             try:
                 recovered = self._recover_continuity_publication(state, context, effect_key)
+            except NemuError as error:
+                return self._fail(state, stage, error.code)
+            if recovered is not None:
+                return recovered
+        if stage == "direction" and self._deps.request.generation_mode == "panel-direction":
+            try:
+                recovered = self._recover_direction_publication(state, context, effect_key)
             except NemuError as error:
                 return self._fail(state, stage, error.code)
             if recovered is not None:
@@ -555,6 +585,13 @@ class StageNodes:
                 and self._deps.request.generation_mode == "visual-continuity"
                 and self._deps.continuity is not None
                 and self._deps.continuity.has_publication(self._deps.request.run_id)
+            ):
+                self._raise_interrupted(stage)
+            if (
+                stage == "direction"
+                and self._deps.request.generation_mode == "panel-direction"
+                and self._deps.direction is not None
+                and self._deps.direction.has_publication(self._deps.request.run_id)
             ):
                 self._raise_interrupted(stage)
             return self._fail(state, stage, error.code)
@@ -671,6 +708,76 @@ class StageNodes:
         )
         return self._mark_done(struct_state, "continuity", stored.pointer())
 
+    def _validate_direction_backing(self, stage: Stage, receipt: EffectReceipt) -> None:
+        if self._deps.request.generation_mode != "panel-direction" or stage != "direction":
+            return
+        store = self._deps.direction
+        if store is None:
+            raise StorageError("direction storage is unavailable")
+        marker = receipt.decoded()
+        published = store.get_for_run(self._deps.request.run_id)
+        if published is None:
+            raise StorageError("direction publication is missing")
+        if (
+            marker.get("direction_id") != published.direction_id
+            or marker.get("direction_schema_version") != published.schema_version
+        ):
+            raise StorageError("direction marker does not match its publication")
+
+    def _recover_direction_publication(
+        self,
+        struct_state: WorkflowState,
+        context: StageContext,
+        effect_key: str,
+    ) -> WorkflowState | None:
+        store = self._deps.direction
+        if store is None:
+            raise StorageError("direction storage is unavailable")
+        published = store.get_pending_for_run(context.request.run_id)
+        if published is None:
+            return None
+        if published.effect_key != effect_key:
+            raise StorageError("direction publication does not match its effect key")
+        marker = _marker(
+            context,
+            kind="panel_direction_v1",
+            extra={
+                "direction_id": published.direction_id,
+                "direction_schema_version": published.schema_version,
+            },
+        )
+        _validate_marker(
+            marker,
+            stage="direction",
+            request=context.request,
+            storyboard_sha256=context.storyboard_sha256,
+            upstream=context.upstream,
+        )
+        encoded = canonical_json_bytes(marker)
+        receipt = EffectReceipt(
+            effect_key=effect_key,
+            artifact_id=derive_artifact_id(effect_key),
+            run_id=context.request.run_id,
+            revision_id=context.request.revision_id,
+            stage="direction",
+            payload_sha256=hashlib.sha256(encoded).hexdigest(),
+            payload=encoded,
+        )
+        try:
+            stored = self._deps.effects.put(receipt)
+        except NemuError:
+            self._raise_interrupted("direction")
+        _LOGGER.debug(
+            "direction publication recovered",
+            extra={
+                "event": "direction_replayed",
+                "run_id": str(context.request.run_id),
+                "stage": "direction",
+                "artifact_id": published.direction_id,
+            },
+        )
+        return self._mark_done(struct_state, "direction", stored.pointer())
+
     def _mark_done(
         self,
         state: WorkflowState,
@@ -688,6 +795,23 @@ class StageNodes:
         if stage == "continuity" and self._deps.request.generation_mode == "visual-continuity":
             update["outcome"] = "completed"
             return update
+        if stage == "direction" and self._deps.request.generation_mode == "panel-direction":
+            for downstream in (
+                "script_parse",
+                "narrative_plan",
+                "continuity",
+                "concept",
+                "concept_approval",
+                "layout",
+                "render",
+                "compose",
+                "review",
+                "export",
+            ):
+                statuses[downstream] = "skipped"
+            update["stage_statuses"] = statuses
+            update["outcome"] = "completed"
+            return update
         if stage == "export" or (
             stage == "narrative_plan" and self._deps.request.generation_mode == "story-plan"
         ):
@@ -703,7 +827,7 @@ class StageNodes:
                     "review",
                     "export",
                 ):
-                    statuses[downstream] = "skipped"
+                    statuses[cast(Stage, downstream)] = "skipped"
                 update["stage_statuses"] = statuses
             update["outcome"] = "completed"
         return update

@@ -47,6 +47,13 @@ stub stages. `--generation structured` replaces `script_parse`,
 cost are available with `nemu workflow usage --project-root ./project --run-id
 <uuid>`. See [Durable Workflow Runtime](docs/workflow-runtime.md).
 
+`nemu workflow direction-start|direction-redirect|direction` produces typed,
+renderer-neutral panel direction from a published story plan and continuity
+artifact, stages each panel in one depicted segment, recomputes exactly one page
+from a published parent, and reads only receipt-backed immutable manifests or
+pages without a provider. See [Panel direction
+(v1-08)](docs/workflow-runtime.md#panel-direction-v1-08).
+
 Exit codes: `0` when the command returned a durable run status (including
 `failed`; inspect `status`), `2` usage/validation/configuration failure, `1`
 provider or storage failure outside the graph, `130` cancellation.

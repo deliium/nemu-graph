@@ -24,6 +24,7 @@ from nemu_graph.domain.concepts import (
     version_key,
 )
 from nemu_graph.domain.continuity import ContinuityArtifactV1, ContinuitySnapshotV1
+from nemu_graph.domain.panel_direction import DirectionBeatSnapshotV1
 from nemu_graph.domain.revision_bundle import ProjectRevision
 from nemu_graph.domain.values import VersionRef
 from nemu_graph.domain.visual_bible import EntrySubject
@@ -119,7 +120,8 @@ def _prop_refs(
 
 
 def _subject_slots(
-    snapshot: ContinuitySnapshotV1, props: Mapping[UUID, VersionRef]
+    snapshot: ContinuitySnapshotV1 | DirectionBeatSnapshotV1,
+    props: Mapping[UUID, VersionRef],
 ) -> list[tuple[EntrySubject, ...]]:
     slots: list[tuple[EntrySubject, ...]] = [(EntrySubject(kind="project_style"),)]
     confirmed = {item.slot.identity(): item.slot for item in snapshot.state.confirmed}
@@ -218,6 +220,40 @@ def _direction_records(
     return tuple(kept)
 
 
+@dataclass(frozen=True, slots=True)
+class ResolvedDesign:
+    """One exact approval-only slot resolution shared by projections."""
+
+    dependency: ConceptDependencyV1
+    applicable: ApplicableConceptV1 | None
+
+
+def resolve_design(manifest: AssetManifest, subject: EntrySubject) -> ResolvedDesign:
+    """Resolve one exact slot; absent approval is a normal fallback outcome."""
+
+    try:
+        dependency, applicable = resolve_dependency(manifest, subject)
+    except ValueError:
+        raise StorageError("visual design dependencies could not be resolved") from None
+    return ResolvedDesign(dependency=dependency, applicable=applicable)
+
+
+def direction_records(
+    manifest: AssetManifest, applicable: ApplicableConceptV1
+) -> tuple[dict[str, str], ...]:
+    """Expose the bounded approved-design guidance used by renderer handoff."""
+
+    return _direction_records(manifest, applicable)
+
+
+def direction_subject_chains(
+    snapshot: ContinuitySnapshotV1 | DirectionBeatSnapshotV1,
+) -> tuple[tuple[EntrySubject, ...], ...]:
+    """Return the ordered style/location/character slots for one snapshot."""
+
+    return tuple(_subject_slots(snapshot, {}))
+
+
 def _project_snapshot(
     snapshot: ContinuitySnapshotV1, manifest: AssetManifest, prop_refs: Mapping[UUID, VersionRef]
 ) -> VisualSnapshotV1:
@@ -227,7 +263,9 @@ def _project_snapshot(
     guidance = []
     for chain in slots[:_SLOT_LIMIT]:
         for subject in chain:
-            dependency, applicable = _resolve(manifest, subject)
+            resolved = resolve_design(manifest, subject)
+            dependency = resolved.dependency
+            applicable = resolved.applicable
             dependencies[dependency_key(dependency)] = dependency
             if applicable is None:
                 continue

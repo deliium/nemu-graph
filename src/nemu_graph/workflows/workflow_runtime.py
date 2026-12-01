@@ -43,6 +43,7 @@ from nemu_graph.services.generation_report import (
     build_usage_report,
 )
 from nemu_graph.services.workflow_effects import (
+    DIRECTION_EFFECT_BINDING_VERSION,
     GenerationBinding,
     WorkflowProjectReader,
     WorkflowSessionPort,
@@ -58,6 +59,7 @@ from nemu_graph.services.workflow_runs import (
     ConceptReviewPrompt,
     ContinueRun,
     ContinuityResult,
+    DirectionResult,
     RunStatus,
     Stage,
     StageStatus,
@@ -77,6 +79,7 @@ from nemu_graph.workflows.workflow_state import (
     WorkflowState,
     concept_binding_digest,
     continuity_binding_digest,
+    direction_binding_digest,
     initialize_state,
     pointer_from_payload,
     validate_state_shape,
@@ -118,6 +121,7 @@ class WorkflowRuntime:
     producer_factory: ProducerFactory | None = None
     read_story_plan: Callable[..., StoryPlanResult] | None = None
     read_continuity: Callable[..., ContinuityResult] | None = None
+    read_direction: Callable[..., DirectionResult] | None = None
     concept_factory: (
         Callable[
             [StartWorkflow, WorkflowSessionPort, CancellationToken | None], ConceptWorkflowDeps
@@ -185,8 +189,11 @@ def _binding_matches(values: Mapping[str, object], run: StartWorkflow) -> bool:
     if "concept_binding_sha256" in values:
         return False
     expected = continuity_binding_digest(run)
+    direction = direction_binding_digest(run)
+    if direction is not None:
+        return values.get("direction_binding_sha256") == direction
     if expected is None:
-        return True
+        return "direction_binding_sha256" not in values
     return values.get("continuity_binding_sha256") == expected
 
 
@@ -203,12 +210,15 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         script_path: str | None = None,
         continuity_input_path: str | None = None,
         concept_registration: ConceptRegistrationV1 | None = None,
+        direction_registration: Any = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus:
         self._validate_project_binding(request)
         self._validate_invocation_options(request, script_path, continuity_input_path)
         if request.concept is None and concept_registration is not None:
             raise InvalidDataError("concept registration requires visual development")
+        if request.direction is None and direction_registration is not None:
+            raise InvalidDataError("direction registration requires panel direction")
         existing = self._inspect_existing(request.run_id)
         if existing is not None and existing != request:
             _LOGGER.warning(
@@ -231,18 +241,23 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                     and session.concept_store.get_seed(request.run_id) != concept_registration
                 ):
                     raise WorkflowConflictError("concept registration inputs conflict")
+                if direction_registration is not None:
+                    session.direction_store.register(request.run_id, direction_registration)
                 return self._start_with_session(
                     session,
                     request,
                     script_path,
                     continuity_input_path,
                     cancellation,
+                    direction_registration=direction_registration,
                 )
 
         binding = self._binding_for_start(request, script_path)
         with self._runtime.open_session(initialize=True, migrate=True) as session:
             if request.concept is None:
-                session.run_store.register(request, binding=binding)
+                session.run_store.register(
+                    request, binding=binding, direction=direction_registration
+                )
             else:
                 session.run_store.register(request, binding=binding, concept=concept_registration)
             return self._start_with_session(
@@ -251,6 +266,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                 script_path,
                 continuity_input_path,
                 cancellation,
+                direction_registration=direction_registration,
             )
 
     def _inspect_existing(self, run_id: UUID) -> StartWorkflow | None:
@@ -270,6 +286,8 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         script_path: str | None,
         continuity_input_path: str | None,
         cancellation: CancellationToken | None,
+        *,
+        direction_registration: Any = None,
     ) -> WorkflowStatus:
         graph = self._graph(session, request, script_path, continuity_input_path, cancellation)
         snapshot = _get_state(graph, _config(request.run_id))
@@ -382,6 +400,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             if binding is not None and binding.generation_mode in (
                 "story-plan",
                 "visual-development",
+                "panel-direction",
             ):
                 return build_story_plan_usage(
                     run_id,
@@ -393,7 +412,11 @@ class LangGraphWorkflowRunService(WorkflowRunService):
                     output_ceiling=output_ceiling,
                     stage_order=("concept_brief",)
                     if binding.generation_mode == "visual-development"
-                    else REPORT_STAGES,
+                    else (
+                        ("direction",)
+                        if binding.generation_mode == "panel-direction"
+                        else REPORT_STAGES
+                    ),
                 )
             return build_usage_report(
                 run_id,
@@ -422,6 +445,19 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if self._runtime.read_continuity is None:
             raise StorageError("continuity reads are not configured")
         return self._runtime.read_continuity(run_id=run_id)
+
+    def direction(
+        self,
+        *,
+        run_id: UUID | None = None,
+        direction_id: str | None = None,
+        page: int | None = None,
+    ) -> DirectionResult:
+        if self._runtime.read_direction is None:
+            raise StorageError("direction reads are not configured")
+        return self._runtime.read_direction(
+            run_id=run_id, direction_id=direction_id, page=page
+        )
 
     def _resume_with_graph(
         self,
@@ -586,6 +622,10 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             if script_path is not None:
                 raise InvalidDataError("continuity runs reject a script path")
             return
+        if run.generation_mode == "panel-direction":
+            if script_path is not None or continuity_input_path is not None:
+                raise InvalidDataError("direction runs reject authoring input paths on resume")
+            return
         if continuity_input_path is not None:
             raise InvalidDataError("continuity input requires the continuity mode")
 
@@ -629,13 +669,23 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             return None
         if binding is not None and binding.generation_mode != run.generation_mode:
             raise StorageError("generation binding does not match the run")
-        if run.generation_mode in ("structured", "story-plan", "visual-development"):
+        if run.generation_mode in (
+            "structured",
+            "story-plan",
+            "visual-development",
+            "panel-direction",
+        ):
             if binding is None:
                 raise StorageError("generation binding is missing")
             if binding.generation_mode != run.generation_mode:
                 raise StorageError("generation binding is invalid")
             if run.generation_mode == "story-plan" and binding.story_options() != run.story_options:
                 raise StorageError("story plan options do not match the run")
+            if (
+                run.generation_mode == "panel-direction"
+                and binding.schema_version != DIRECTION_EFFECT_BINDING_VERSION
+            ):
+                raise StorageError("direction binding version does not match the run")
         return binding
 
     def _has_progress(self, session: WorkflowSessionPort, run_id: UUID) -> bool:
@@ -647,6 +697,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             or session.story_plan_store.get_parse(run_id) is not None
             or session.story_plan_store.get_failure(run_id) is not None
             or session.continuity_store.has_publication(run_id)
+            or session.direction_store.has_publication(run_id)
             or (
                 run is not None
                 and run.concept is not None
@@ -671,7 +722,12 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             return build_concept_graph(run, concept_deps, session.checkpointer)
         producers: dict[Stage, StubProducer] = dict(self._runtime.producers)
         binding = None
-        if run.generation_mode in ("structured", "story-plan", "visual-continuity"):
+        if run.generation_mode in (
+            "structured",
+            "story-plan",
+            "visual-continuity",
+            "panel-direction",
+        ):
             binding = self._require_generation_binding(session, run)
             factory = self._runtime.producer_factory
             if factory is None:
@@ -687,6 +743,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
             generation_binding=binding,
             story_plan=session.story_plan_store,
             continuity=session.continuity_store,
+            direction=session.direction_store,
         )
         return build_chapter_graph(deps, session.checkpointer)
 
@@ -725,6 +782,7 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         if session is not None:
             self._validate_story_plan_completion(session, run, values, artifact_refs)
             self._validate_continuity_completion(session, run, values, artifact_refs)
+            self._validate_direction_completion(session, run, values, artifact_refs)
         warning_codes = tuple(str(code) for code in values.get("warning_codes", []))
         outcome = str(values.get("outcome", "running"))
         interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
@@ -945,6 +1003,34 @@ class LangGraphWorkflowRunService(WorkflowRunService):
         marker = receipt.decoded()
         if marker.get("continuity_id") != published.continuity_id:
             raise StorageError("continuity marker does not match its publication")
+
+    def _validate_direction_completion(
+        self,
+        session: WorkflowSessionPort,
+        run: StartWorkflow,
+        values: Mapping[str, object],
+        artifact_refs: Mapping[Stage, ArtifactPointer],
+    ) -> None:
+        if run.generation_mode != "panel-direction":
+            return
+        if values.get("outcome") != "completed":
+            return
+        published = session.direction_store.get_for_run(run.run_id)
+        if published is None:
+            raise StorageError("direction publication is missing")
+        pointer = artifact_refs.get("direction")
+        if pointer is None:
+            raise StorageError("direction receipt is missing")
+        if pointer.revision_id != run.revision_id:
+            raise StorageError("direction receipt revision does not match")
+        receipt = session.effect_store.get_by_artifact(
+            run.run_id, pointer.revision_id, pointer.artifact_id
+        )
+        if receipt.stage != "direction" or receipt.effect_key != published.effect_key:
+            raise StorageError("direction receipt does not match its publication")
+        marker = receipt.decoded()
+        if marker.get("direction_id") != published.direction_id:
+            raise StorageError("direction marker does not match its publication")
 
     def _ready_status(
         self,

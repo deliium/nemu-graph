@@ -292,10 +292,67 @@ an approval is a valid text-only result; broken linkage is `storage_error`.
 `RenderRequest.continuity_references` is empty unless a caller explicitly opts
 in.
 
+## Panel-direction artifacts
+
+Panel direction is a runtime artifact family, not a creative revision and not
+the storyboard `Panel` schema. It lives in `.nemu/workflow-effects.sqlite3`
+(effects schema `8`) and is never written into a revision directory, a panel
+prompt, or `state.sqlite3`. Three independent contracts are content-addressed:
+
+| Artifact | Identity and content |
+|---|---|
+| Page seed (`DirectionPageSeedV1`) | Canonical bytes addressed by SHA-256. Carries exact project/chapter/base/visual revision IDs, StoryPlan and continuity IDs, one page's ordered beats/scene intersections, source excerpts, verbatim text ledger, one-based subject aliases, beat-end continuity snapshots, one depicted segment per beat/scene capture, and per-slot approved/design text evidence. Schema `2` adds explicit segments; canonical schema `1` still decodes and re-encodes byte-identically. |
+| Page direction (`PageDirectionV1`) | Canonical bytes addressed by SHA-256. Carries ordered RTL panels with creative fields, one depicted segment per panel, blocking, eyelines, semantic regions, exact text allocations, the page seed evidence, and a page-turn/reveal flag. Schema `1` pages remain canonical and readable; schema `2` adds segments and per-segment visual bindings. |
+| Chapter manifest (`PanelDirectionManifestV1`) | Ordered `(page_number, page_sha256, seed_sha256)` refs plus project/chapter/base/visual, StoryPlan, continuity, and optional parent/redirected-page lineage. Its canonical SHA-256 is the direction ID. A manifest may mix inherited schema-`1` sibling pages with a schema-`2` redirected page. |
+
+Text allocations copy each source `StoryDialogue` payload and payload digest
+verbatim. The exact author markers `SFX` and `Narrator` classify an anchored line
+as `sfx` or `caption`; other speaker labels stay `dialogue`. Panels never store
+rewritten prose, rendered prompts, image bytes, dimensions, overlap, or page
+coordinates.
+
+Each panel reserves exactly one `visual_focus` region and may reserve ordered
+`dialogue`, `caption`, and `sfx` regions. Each text allocation must own a
+distinct same-kind region and every non-focus region must be used. RTL order is
+the panel tuple order, never derived from screen position; panel identity is
+`uuid5(chapter_id, "nemu:panel-direction:v1:<story_plan_id>:<page>:<rtl_ordinal>")`.
+A page may contain multiple beats and deliberate pacing variation; a silent or
+reaction panel may echo exactly one adjacent story beat and has no text regions.
+
+A schema-`2` panel also names exactly one depicted segment, and the page stores
+one segment per verified `(beat, scene, capture event)` in narrative order. A
+segment binds its visible character aliases, confirmed location, and the exact
+approved/design fallbacks resolved for that capture. Staging therefore cannot
+combine a character who left, a different costume, or another location from a
+sibling segment. A schema-`1` page has no explicit selector; its renderer adapter
+uses the first covered beat's first capture and only evidence that can be matched
+to it. If the canonical page cannot disambiguate two approvals for one subject,
+that reference is omitted and the grounded text is used instead.
+
+Approved design evidence is pinned by exact entry/approval/variant versions and
+asset digests. A slot without an approval falls back per slot to the exact
+catalog description, then continuity declaration names/traits, then a source
+label/excerpt. Disputed or missing state is never promoted to fact. The model
+receives only a bounded alias projection; approved style `avoid` rules are the
+only later renderer negative input.
+
+Redirection creates a new immutable manifest. Exactly the selected page is
+recomputed from the parent's verified seed and note; every sibling page reuses
+the parent's verified page bytes and panel IDs. The parent and all earlier
+directions remain readable. An inherited page can be redirected again from the
+child; approvals are never rebased by a redirect. A redirected page may be
+schema `2` while inherited siblings stay schema `1`. A canonical schema-`1`
+parent seed is redirectable only when its stored beat/scene captures provide
+exact segment evidence; otherwise the command returns a fixed `invalid_data`
+and a fresh direction start is required. Page reads select the first
+receipt-backed run link in canonical UUID order, skip still-pending links, and
+verify the manifest, receipt, run link, page hash, seed digests, and provenance;
+a missing table or mismatched digest is a `storage_error`.
+
 ## Concept and visual-development artifacts
 
 Concept review is opt-in and independent of the structural workflow. Artifacts
-live in `.nemu/workflow-effects.sqlite3` (effects schema `7`) and immutable
+live in `.nemu/workflow-effects.sqlite3` (effects schema `8`) and immutable
 media lives under `.nemu/assets/`; nothing about a concept review enters
 checkpoint state or a revision directory.
 
@@ -315,12 +372,12 @@ decoded with exact-digest verification. A concept package is immutable; a round
 may contain at most three alternatives and at most nine sheets, and a run may
 contain rounds `0..2` (initial generation plus two revisions).
 
-Schema upgrade is explicit. Opening effects storage migrates `6 → 7` by
-installing the concept, decision, and visual-projection tables and advancing
-`PRAGMA user_version`; it does not rewrite existing story-plan or continuity
-rows. A v6 or earlier database is read-only until that migration succeeds, and
-a v7 database missing a concept table fails closed. `status` and `usage` never
-migrate or repair storage.
+Schema upgrade is explicit. Opening effects storage migrates `7 → 8` by
+installing the direction seed, manifest, page, redirect, and publication tables
+and advancing `PRAGMA user_version`; it does not rewrite existing story-plan,
+continuity, or concept rows. A v7 or earlier database is read-only until that
+migration succeeds, and a v8 database missing a direction table fails closed.
+`status` and `usage` never migrate or repair storage.
 
 Approval is the only operation that changes the canonical catalog. It publishes
 one immutable child revision whose ID is derived from the decision ID; the

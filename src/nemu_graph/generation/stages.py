@@ -32,6 +32,7 @@ StageName = Literal[
     "segment_unheaded_v1",
     "plan_scene_v1",
     "concept_brief",
+    "direction",
 ]
 
 FRAMING_TOKEN_ALLOWANCE = 64
@@ -76,9 +77,15 @@ class StageSpec:
     system_prompt: str
     normalize: Callable[[BaseModel, StageInput], BaseModel]
     validate_normalized: Callable[[BaseModel, StageInput], None] | None = None
+    schema_compactor: Callable[[object], object] | None = None
+    schema_bytes: bytes | None = None
 
     def schema(self) -> bytes:
-        return canonical_json_bytes(compact_schema(self.draft_model.model_json_schema()))
+        if self.schema_bytes is not None:
+            return self.schema_bytes
+        source = self.draft_model.model_json_schema()
+        compactor = self.schema_compactor or compact_schema
+        return canonical_json_bytes(compactor(source))
 
     def schema_digest(self) -> str:
         return hashlib.sha256(self.schema()).hexdigest()

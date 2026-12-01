@@ -199,7 +199,7 @@ def test_runtime_bootstrap_branches(tmp_path: Path) -> None:
 
     connection = sqlite3.connect(paths.effects)
     try:
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 7
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 8
     finally:
         connection.close()
     connection = sqlite3.connect(paths.checkpoints)
@@ -522,12 +522,12 @@ def test_v1_database_migrates_on_write_and_not_on_read(tmp_path: Path) -> None:
             session.generation_store.bind(_binding())
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 7
+        assert session.state.effects_schema_version == 8
         session.generation_store.bind(_binding())
 
     connection = sqlite3.connect(effects)
     try:
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 7
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 8
     finally:
         connection.close()
 
@@ -682,7 +682,7 @@ def test_v3_database_adds_metrics_without_losing_rows(tmp_path: Path) -> None:
         connection.close()
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 7
+        assert session.state.effects_schema_version == 8
         result = session.generation_store.get_result("c" * 64)
         assert result is not None
         assert result.cache_lookup_ms is None
@@ -720,7 +720,7 @@ def test_v2_database_upgrades_to_the_story_plan_layout(tmp_path: Path) -> None:
         assert session.state.effects_schema_version == 2
 
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 7
+        assert session.state.effects_schema_version == 8
         assert session.generation_store.get_binding(RUN_ID) is not None
 
     connection = sqlite3.connect(effects)
@@ -734,7 +734,7 @@ def test_v2_database_upgrades_to_the_story_plan_layout(tmp_path: Path) -> None:
             row[1] for row in connection.execute("PRAGMA table_info(workflow_generation_binding)")
         }
         assert {"story_options_json", "recipe_revision"} <= binding_columns
-        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 7
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 8
     finally:
         connection.close()
 

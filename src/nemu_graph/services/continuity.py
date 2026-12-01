@@ -38,6 +38,7 @@ from nemu_graph.domain.continuity import (
     encode_continuity_artifact,
     normalize_position,
 )
+from nemu_graph.domain.panel_direction import DirectionBeatSnapshotV1
 from nemu_graph.domain.project import Chapter
 from nemu_graph.domain.project_codec import encode_json
 from nemu_graph.domain.revision_bundle import ProjectRevision
@@ -376,8 +377,15 @@ class _Dispute:
 class _Reducer:
     """Deterministic single pass over scene-ordered facts."""
 
-    def __init__(self, bound: BoundContinuityInput) -> None:
+    def __init__(
+        self,
+        bound: BoundContinuityInput,
+        *,
+        capture_map: Mapping[int, tuple[str, ...]] | None = None,
+    ) -> None:
         self._bound = bound
+        self._capture_map = {} if capture_map is None else dict(capture_map)
+        self._captures: list[DirectionBeatSnapshotV1] = []
         self._confirmed: dict[tuple[str, ...], _Confirmed] = {}
         self._disputes: dict[tuple[str, ...], _Dispute] = {}
         self._missing: dict[tuple[str, ...], StateSlot] = {}
@@ -802,6 +810,31 @@ class _Reducer:
             candidates=self._candidates(scene_start, event_id),
         )
 
+    def _capture(self, scene_id: str, event_id: int, beat_id: str) -> None:
+        """Capture exact beat-end facts without history-heavy media pins."""
+
+        location = self._confirmed.get(("scene_location",))
+        location_id = None if location is None else location.slot.location_id
+        declaration = None if location_id is None else self._location(location_id)
+        self._captures.append(
+            DirectionBeatSnapshotV1(
+                beat_id=beat_id,
+                scene_id=scene_id,
+                event_id=event_id,
+                state=self._state(),
+                subject_ids=tuple(
+                    sorted({subject.id for subject in self._scope_subjects()}, key=str)
+                ),
+                scope_subjects=self._scope_subjects(),
+                location_id=location_id,
+                location_name=None if declaration is None else declaration.name,
+                location_catalog_ref=None if declaration is None else declaration.catalog_ref,
+            )
+        )
+
+    def captures(self) -> tuple[DirectionBeatSnapshotV1, ...]:
+        return tuple(self._captures)
+
     # -- main pass --------------------------------------------------------
     def evaluate(self) -> ContinuityArtifactV1:
         grouped: dict[int, list[BoundFact]] = {}
@@ -816,6 +849,8 @@ class _Reducer:
             for event_id in range(scene.event_start, scene.event_end + 1):
                 for item in grouped.get(event_id, ()):
                     self._apply(item)
+                for beat_id in self._capture_map.get(event_id, ()):
+                    self._capture(scene.scene_id, event_id, beat_id)
                 if event_id == scene.event_start:
                     self._snapshots.append(
                         self._snapshot(scene.scene_id, "entry", event_id, scene.event_start)
@@ -913,6 +948,22 @@ def evaluate_continuity(bound: BoundContinuityInput) -> ContinuityArtifactV1:
     return _Reducer(bound).evaluate()
 
 
+def evaluate_continuity_with_captures(
+    bound: BoundContinuityInput,
+    capture_map: Mapping[int, tuple[str, ...]],
+) -> tuple[ContinuityArtifactV1, tuple[DirectionBeatSnapshotV1, ...]]:
+    """Reduce continuity and capture exact beat-end evidence in one pass.
+
+    The capture map is keyed by source event and names the beat whose final
+    event it is. Existing artifact bytes are unchanged; the captures are a
+    separate page-local projection used by panel direction.
+    """
+
+    reducer = _Reducer(bound, capture_map=capture_map)
+    artifact = reducer.evaluate()
+    return artifact, reducer.captures()
+
+
 # ---------------------------------------------------------------------------
 # Approved visual-bible references
 # ---------------------------------------------------------------------------
@@ -936,7 +987,9 @@ def _entry_key(entry: VisualBibleEntry) -> tuple[str, UUID | None, int]:
     )
 
 
-def confirmed_present_characters(snapshot: ContinuitySnapshotV1) -> set[UUID]:
+def confirmed_present_characters(
+    snapshot: ContinuitySnapshotV1 | DirectionBeatSnapshotV1,
+) -> set[UUID]:
     return {
         slot.slot.character_id
         for slot in snapshot.state.confirmed
@@ -946,7 +999,9 @@ def confirmed_present_characters(snapshot: ContinuitySnapshotV1) -> set[UUID]:
     }
 
 
-def confirmed_visual_location(snapshot: ContinuitySnapshotV1) -> bool:
+def confirmed_visual_location(
+    snapshot: ContinuitySnapshotV1 | DirectionBeatSnapshotV1,
+) -> bool:
     return snapshot.location_id is not None and not any(
         slot.kind == "scene_location" for slot in snapshot.state.disputed
     )
@@ -1118,5 +1173,6 @@ __all__ = [
     "catalog_digest",
     "enrich_snapshot_pins",
     "evaluate_continuity",
+    "evaluate_continuity_with_captures",
     "resolve_approved_pins",
 ]

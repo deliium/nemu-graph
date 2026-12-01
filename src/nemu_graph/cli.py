@@ -31,6 +31,8 @@ from nemu_graph.transport.workflow_runtime import (
     CancellationToken,
     ConceptStartOptions,
     ContinueRun,
+    DirectionRedirectOptions,
+    DirectionStartOptions,
     StartWorkflow,
     StoryPlanOptions,
     VisualSelector,
@@ -43,9 +45,12 @@ from nemu_graph.transport.workflow_runtime import (
     read_concept_media,
     read_concept_package,
     read_continuity,
+    read_direction,
     read_story_plan,
     read_visual_freshness,
+    redirect_panel_direction,
     start_concept_workflow,
+    start_panel_direction,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.cli")
@@ -60,6 +65,7 @@ _VALIDATION_CODES = frozenset(
         "concept_ancestry_unverified",
         "story_plan_not_ready",
         "continuity_not_ready",
+        "direction_not_ready",
         "continuity_output_limit",
         "generation_input_too_large",
     }
@@ -218,6 +224,38 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     freshness.add_argument("--project-root", type=Path, required=True, metavar="PATH")
     freshness.add_argument("artifact_id", metavar="ARTIFACT_SHA256")
     freshness.add_argument("--against", required=True, metavar="UUID")
+
+    direction_start = commands.add_parser(
+        "direction-start", help="start a durable panel-direction chapter run"
+    )
+    direction_start.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    direction_start.add_argument("--run-id", required=True, metavar="UUID")
+    direction_start.add_argument("--continuity-run-id", required=True, metavar="UUID")
+    direction_start.add_argument("--script-input", required=True, metavar="PATH")
+    direction_start.add_argument("--continuity-input", required=True, metavar="PATH")
+    direction_start.add_argument("--visual-revision-id", metavar="UUID")
+    direction_start.add_argument("--retry-budget", type=int, default=1, metavar="N")
+    direction_start.add_argument("--env-file", type=Path, metavar="PATH")
+
+    direction_redirect = commands.add_parser(
+        "direction-redirect", help="recompute one page from a published direction"
+    )
+    direction_redirect.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    direction_redirect.add_argument("--run-id", required=True, metavar="UUID")
+    direction_redirect.add_argument("--parent-direction-id", required=True, metavar="SHA256")
+    direction_redirect.add_argument("--page", type=int, required=True, metavar="N")
+    direction_redirect.add_argument("--note", required=True, metavar="TEXT")
+    direction_redirect.add_argument("--retry-budget", type=int, default=1, metavar="N")
+    direction_redirect.add_argument("--env-file", type=Path, metavar="PATH")
+
+    direction_read = commands.add_parser(
+        "direction", help="read one verified direction manifest or page"
+    )
+    direction_read.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    direction_selection = direction_read.add_mutually_exclusive_group(required=True)
+    direction_selection.add_argument("--run-id", metavar="UUID")
+    direction_selection.add_argument("--direction-id", metavar="SHA256")
+    direction_read.add_argument("--page", type=int, metavar="N")
 
     status = commands.add_parser("status", help="inspect a workflow run")
     status.add_argument("--project-root", type=Path, required=True, metavar="PATH")
@@ -698,6 +736,71 @@ def _workflow(args: argparse.Namespace) -> int:
             except NemuError as error:
                 return _continuity_diagnostic(error.code, args.log_level)
             print(json.dumps(continuity_result.to_dict(), ensure_ascii=False, sort_keys=True))
+            return 0
+
+        if args.workflow_command == "direction-start":
+            service = open_workflow_service(
+                args.project_root,
+                env_file=args.env_file,
+            )
+            status = start_panel_direction(
+                args.project_root,
+                DirectionStartOptions(
+                    run_id=_uuid(args.run_id),
+                    continuity_run_id=_uuid(args.continuity_run_id),
+                    script_input=args.script_input,
+                    continuity_input=args.continuity_input,
+                    visual_revision_id=(
+                        None
+                        if args.visual_revision_id is None
+                        else _uuid(args.visual_revision_id)
+                    ),
+                    retry_budget=args.retry_budget,
+                ),
+                service,
+                cancellation=token,
+            )
+            if token.is_cancelled():
+                return _cancelled(args.log_level)
+            _emit_status(status)
+            if status.status == "failed":
+                return 2 if status.error_code in _VALIDATION_CODES else 1
+            return 0
+
+        if args.workflow_command == "direction-redirect":
+            service = open_workflow_service(
+                args.project_root,
+                env_file=args.env_file,
+            )
+            status = redirect_panel_direction(
+                args.project_root,
+                DirectionRedirectOptions(
+                    run_id=_uuid(args.run_id),
+                    parent_direction_id=args.parent_direction_id,
+                    page=args.page,
+                    note=args.note,
+                    retry_budget=args.retry_budget,
+                ),
+                service,
+                cancellation=token,
+            )
+            if token.is_cancelled():
+                return _cancelled(args.log_level)
+            _emit_status(status)
+            if status.status == "failed":
+                return 2 if status.error_code in _VALIDATION_CODES else 1
+            return 0
+
+        if args.workflow_command == "direction":
+            direction_result = read_direction(
+                args.project_root,
+                run_id=None if args.run_id is None else _uuid(args.run_id),
+                direction_id=args.direction_id,
+                page=args.page,
+            )
+            print(
+                json.dumps(direction_result.to_dict(), ensure_ascii=False, sort_keys=True)
+            )
             return 0
 
         if args.workflow_command == "status":

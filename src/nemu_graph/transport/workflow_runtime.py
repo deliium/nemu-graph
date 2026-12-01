@@ -33,6 +33,14 @@ from nemu_graph.domain.concepts import (
 )
 from nemu_graph.domain.continuity import decode_continuity_input
 from nemu_graph.domain.execution import CancellationToken, ExecutionControl
+from nemu_graph.domain.panel_direction import (
+    build_manifest,
+    direction_seed_digest,
+    encode_direction_seed,
+    encode_page_direction,
+    page_direction_digest,
+)
+from nemu_graph.domain.revision_bundle import ProjectRevision
 from nemu_graph.domain.story_plan import (
     ScriptMarkdownError,
     SourceSpan,
@@ -44,6 +52,7 @@ from nemu_graph.domain.values import Sha256, VersionRef
 from nemu_graph.errors import (
     ConceptAncestryUnverifiedError,
     ContinuityNotReadyError,
+    DirectionNotReadyError,
     GenerationConfigError,
     GenerationInputError,
     InvalidDataError,
@@ -56,6 +65,7 @@ from nemu_graph.errors import (
     WorkflowConflictError,
 )
 from nemu_graph.generation.models import StructuredLLMRequest, StructuredLLMResult
+from nemu_graph.generation.panel_direction_stages import PANEL_DIRECTION_SPEC
 from nemu_graph.generation.stage_outputs import NarrativePlanV1, ParsedScriptV1
 from nemu_graph.generation.stages import (
     spec_for,
@@ -116,6 +126,13 @@ from nemu_graph.services.generation_gateway import (
     GenerationPolicy,
     StructuredGenerationGateway,
 )
+from nemu_graph.services.panel_direction import (
+    build_direction_seed,
+    build_direction_stage_input,
+    creative_decision,
+    materialize_direction_page,
+    seed_digest,
+)
 from nemu_graph.services.ports import (
     ContinuitySource,
     MarkdownSource,
@@ -135,6 +152,8 @@ from nemu_graph.services.story_planning import (
     verify_plan_against_source,
 )
 from nemu_graph.services.workflow_effects import (
+    DIRECTION_EFFECT_BINDING_VERSION,
+    DIRECTION_RECIPE_REVISION,
     STORY_PLAN_EFFECT_BINDING_VERSION,
     STORY_PLAN_RECIPE_REVISION,
     STRUCTURED_EFFECT_BINDING_VERSION,
@@ -143,13 +162,17 @@ from nemu_graph.services.workflow_effects import (
     GenerationBinding,
     GenerationStore,
     GenerationUnit,
+    PanelDirectionRegistrationV1,
+    PanelDirectionStore,
     SourceKind,
     StoryPlanFailure,
     StoryPlanParseRecord,
     StoryPlanStore,
     WorkflowSessionPort,
     canonical_json_bytes,
+    compute_direction_unit_effect_key,
     compute_story_plan_unit_effect_key,
+    make_page_refs,
 )
 from nemu_graph.services.workflow_runs import (
     ApprovalResume,
@@ -159,6 +182,9 @@ from nemu_graph.services.workflow_runs import (
     ContinueRun,
     ContinuityResult,
     ContinuityRunInputs,
+    DirectionResult,
+    DirectionRunInputsV1,
+    DirectionSeedRefV1,
     Stage,
     StartWorkflow,
     StoryPlanResult,
@@ -1078,6 +1104,208 @@ class _ContinuityProducer:
         )
 
 
+def _direction_input_digest(inputs: DirectionRunInputsV1) -> str:
+    return hashlib.sha256(
+        canonical_json_bytes(inputs.model_dump(mode="json"))
+    ).hexdigest()
+
+
+class _PanelDirectionProducer:
+    """Generate every selected page, or redirect exactly one inherited page."""
+
+    def __init__(
+        self,
+        reader: SQLiteProjectStore,
+        gateway: StructuredGenerationGateway,
+        store: PanelDirectionStore,
+        binding: GenerationBinding,
+        *,
+        input_ceiling: int,
+        cancellation: CancellationToken | None,
+    ) -> None:
+        self._reader = reader
+        self._gateway = gateway
+        self._store = store
+        self._binding = binding
+        self._input_ceiling = input_ceiling
+        self._cancellation = cancellation or CancellationToken()
+
+    def __call__(
+        self,
+        context: StageContext,
+        inputs: tuple[Mapping[str, object], ...],
+    ) -> Mapping[str, object]:
+        del inputs
+        request = context.request
+        selectors = request.direction
+        if selectors is None:
+            raise InvalidDataError("direction inputs are missing")
+        existing = self._store.get_for_run(request.run_id)
+        if existing is not None:
+            return self._marker(context, existing.direction_id)
+        parent = (
+            None
+            if selectors.parent_direction_id is None
+            else self._store.get_by_id(selectors.parent_direction_id)
+        )
+        note = self._store.get_redirect_note(request.run_id)
+        seeds = tuple(
+            self._store.get_seed(request.run_id, item.page_number)
+            for item in selectors.seed_digests
+        )
+        # Preflight every selected page before the first paid dispatch.
+        for seed in seeds:
+            if parent is not None and selectors.redirected_page_number != seed.page_number:
+                continue
+            preflight_prior = (
+                None
+                if parent is None
+                else creative_decision(parent.page(seed.page_number), seed)
+            )
+            build_direction_stage_input(
+                seed,
+                self._gateway.policy,
+                redirect_note=None if parent is None else note,
+                prior_page=preflight_prior,
+            )
+        pages: list[object] = []
+        for seed in seeds:
+            if (
+                parent is not None
+                and selectors.redirected_page_number != seed.page_number
+            ):
+                pages.append(parent.page(seed.page_number))
+                continue
+            prior_page = None
+            if parent is not None:
+                prior_page = creative_decision(
+                    parent.page(seed.page_number), seed
+                )
+            stage_input = build_direction_stage_input(
+                seed,
+                self._gateway.policy,
+                redirect_note=None if parent is None else note,
+                prior_page=prior_page,
+            )
+            seed_sha = seed_digest(seed)
+            unit = GenerationUnit(
+                kind="direction_page",
+                ordinal=seed.page_number,
+                slot=seed.page_number,
+                input_digest=stage_input.digest,
+                source_digest=seed_sha,
+                spec_digest=PANEL_DIRECTION_SPEC.schema_digest(),
+                effect_key=stage_input.digest,
+                input_digests=(seed_sha, stage_input.digest),
+            )
+            effect_key = compute_direction_unit_effect_key(
+                request, self._binding, unit
+            )
+            generation = GenerationContext(
+                request=request,
+                stage="direction",
+                spec=PANEL_DIRECTION_SPEC,
+                effect_key=effect_key,
+                storyboard_sha256=context.storyboard_sha256,
+                upstream=context.upstream_refs,
+                binding=self._binding,
+                policy=self._gateway.policy,
+                stage_input=stage_input,
+                unit=replace(unit, effect_key=effect_key),
+            )
+            recovered = self._gateway.recover(generation)
+            if recovered is None:
+                if self._binding.policy_fingerprint != self._gateway.policy.fingerprint():
+                    raise WorkflowConflictError("direction generation settings changed")
+                _LOGGER.debug(
+                    "direction page dispatched",
+                    extra={
+                        "event": "direction_unit_dispatched",
+                        "run_id": str(request.run_id),
+                        "stage": "direction",
+                        "slot": seed.page_number,
+                    },
+                )
+                outcome = self._gateway.generate(
+                    generation,
+                    ExecutionControl(cancellation=self._cancellation),
+                )
+                decision = outcome.output
+                if outcome.disposition == "recovered":
+                    _LOGGER.debug(
+                        "direction unit recovered",
+                        extra={
+                            "event": "direction_unit_recovered",
+                            "run_id": str(request.run_id),
+                            "stage": "direction",
+                            "slot": seed.page_number,
+                        },
+                    )
+            else:
+                decision = recovered.output
+                _LOGGER.debug(
+                    "direction unit recovered",
+                    extra={
+                        "event": "direction_unit_recovered",
+                        "run_id": str(request.run_id),
+                        "stage": "direction",
+                        "slot": seed.page_number,
+                    },
+                )
+            page = materialize_direction_page(seed, decision)  # type: ignore[arg-type]
+            _LOGGER.debug(
+                "direction page validated",
+                extra={
+                    "event": "direction_page_validated",
+                    "run_id": str(request.run_id),
+                    "stage": "direction",
+                    "status": "validated",
+                    "slot": seed.page_number,
+                },
+            )
+            pages.append(page)
+        if not all(hasattr(page, "page_number") for page in pages):
+            raise StorageError("direction pages are invalid")
+        manifest, direction_id, _ = build_manifest(
+            project_id=request.project_id,
+            chapter_id=request.chapter_id,
+            base_revision_id=request.revision_id,
+            visual_revision_id=selectors.visual_revision_id,
+            story_plan_id=selectors.story_plan_id,
+            continuity_id=selectors.continuity_id,
+            pages=make_page_refs(seeds, tuple(pages)),  # type: ignore[arg-type]
+            parent_direction_id=selectors.parent_direction_id,
+            redirected_page_number=selectors.redirected_page_number,
+        )
+        published = self._store.publish(
+            request.run_id,
+            context.effect_key,
+            manifest,
+            tuple(pages),  # type: ignore[arg-type]
+        )
+        _LOGGER.info(
+            "direction published",
+            extra={
+                "event": "direction_published",
+                "run_id": str(request.run_id),
+                "stage": "direction",
+                "status": "completed",
+                "artifact_id": published.direction_id,
+            },
+        )
+        return self._marker(context, published.direction_id)
+
+    def _marker(self, context: StageContext, direction_id: str) -> dict[str, object]:
+        return _story_marker(
+            context,
+            kind="panel_direction_v1",
+            extra={
+                "direction_id": direction_id,
+                "direction_schema_version": 1,
+            },
+        )
+
+
 def policy_from_settings(settings: Settings, *, backend: str) -> GenerationPolicy:
     endpoint = ""
     if backend == "deepseek":
@@ -1157,6 +1385,60 @@ def read_continuity(
         )
 
 
+def read_direction(
+    project_root: Path,
+    *,
+    run_id: UUID | None = None,
+    direction_id: str | None = None,
+    page: int | None = None,
+) -> DirectionResult:
+    """Read one verified direction manifest or page without a provider or saver."""
+
+    if (run_id is None) == (direction_id is None):
+        raise InvalidDataError("exactly one run or direction identifier is required")
+    if page is not None and (type(page) is not int or page < 1):
+        raise InvalidDataError("direction page is invalid")
+    repository = WorkflowRuntimeRepository(project_root)
+    with repository.open_direction_read() as store:
+        published = (
+            store.get_for_run(run_id)
+            if run_id is not None
+            else store.get_by_id(direction_id or "")
+        )
+        if published is None:
+            raise DirectionNotReadyError()
+        if page is None:
+            return DirectionResult(
+                direction_id=published.direction_id,
+                manifest=published.manifest,
+            )
+        selected = published.page(page)
+        payload = encode_page_direction(selected)
+        return DirectionResult(
+            direction_id=published.direction_id,
+            manifest=published.manifest,
+            page=selected,
+            page_sha256=page_direction_digest(payload),
+        )
+
+
+def read_panel_direction(
+    project_root: Path,
+    *,
+    run_id: UUID | None = None,
+    direction_id: str | None = None,
+    page: int | None = None,
+) -> DirectionResult:
+    """Documented page-direction read entry point."""
+
+    return read_direction(
+        project_root,
+        run_id=run_id,
+        direction_id=direction_id,
+        page=page,
+    )
+
+
 def build_continuity_run_inputs(
     project_root: Path,
     *,
@@ -1202,6 +1484,258 @@ def build_continuity_run_inputs(
         storyboard_sha256=revision.manifest.storyboard_sha256,
         catalog_sha256=catalog_digest(revision.assets),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class DirectionStartOptions:
+    run_id: UUID
+    continuity_run_id: UUID
+    script_input: str
+    continuity_input: str
+    visual_revision_id: UUID | None = None
+    retry_budget: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class DirectionRedirectOptions:
+    run_id: UUID
+    parent_direction_id: str
+    page: int
+    note: str
+    retry_budget: int = 1
+
+
+def _load_revision(root: Path, revision_id: UUID) -> ProjectRevision:
+    workspace = Workspace(root)
+    reader = SQLiteProjectStore.open_existing(workspace, FilesystemArtifactStore(workspace))
+    return reader.load_project_revision(revision_id)
+
+
+def _redirect_input_digest(parent_direction_id: str, page: int, note: str) -> str:
+    return hashlib.sha256(
+        canonical_json_bytes(
+            {
+                "parent_direction_id": parent_direction_id,
+                "page": page,
+                "note": note,
+            }
+        )
+    ).hexdigest()
+
+
+def _replay_registered_start(
+    workspace: Workspace,
+    options: DirectionStartOptions,
+    service: WorkflowRunService,
+    existing: StartWorkflow,
+    *,
+    cancellation: CancellationToken | None,
+) -> WorkflowStatus | None:
+    """Replay a pinned direction start without rebuilding seeds or policy."""
+
+    selectors = existing.direction
+    if existing.generation_mode != "panel-direction" or selectors is None:
+        raise WorkflowConflictError("workflow run inputs conflict")
+    if selectors.continuity_run_id is None:
+        return None
+    if selectors.continuity_run_id != options.continuity_run_id:
+        raise WorkflowConflictError("workflow run inputs conflict")
+    continuity = read_continuity(workspace.root, run_id=options.continuity_run_id)
+    if continuity.continuity_id != selectors.continuity_id:
+        raise WorkflowConflictError("workflow run inputs conflict")
+    if (
+        options.visual_revision_id is not None
+        and options.visual_revision_id != selectors.visual_revision_id
+    ):
+        raise WorkflowConflictError("workflow run inputs conflict")
+    plan_source = load_markdown_source(workspace, options.script_input)
+    if hashlib.sha256(plan_source.data).hexdigest() != selectors.script_sha256:
+        raise WorkflowConflictError("workflow run inputs conflict")
+    continuity_source = load_continuity_source(workspace, options.continuity_input)
+    if hashlib.sha256(continuity_source.data).hexdigest() != selectors.continuity_input_sha256:
+        raise WorkflowConflictError("workflow run inputs conflict")
+    request = StartWorkflow(
+        run_id=existing.run_id,
+        project_id=existing.project_id,
+        chapter_id=existing.chapter_id,
+        revision_id=existing.revision_id,
+        retry_budget=existing.retry_budget,
+        generation_mode="panel-direction",
+        direction=selectors,
+    )
+    return service.start(request, cancellation=cancellation)
+
+
+def start_panel_direction(
+    root: Path,
+    options: DirectionStartOptions,
+    service: WorkflowRunService,
+    *,
+    cancellation: CancellationToken | None = None,
+) -> WorkflowStatus:
+    """Verify narrative, continuity, and visual evidence, then start direction."""
+
+    workspace = Workspace(root)
+    existing = service.registered_request(options.run_id)
+    if existing is not None:
+        replayed = _replay_registered_start(
+            workspace, options, service, existing, cancellation=cancellation
+        )
+        if replayed is not None:
+            return replayed
+    continuity = read_continuity(workspace.root, run_id=options.continuity_run_id)
+    artifact = continuity.artifact
+    plan_result = read_story_plan(workspace.root, plan_id=artifact.story_plan_id)
+    plan = plan_result.plan
+    plan_source = load_markdown_source(workspace, options.script_input)
+    continuity_source = load_continuity_source(workspace, options.continuity_input)
+    try:
+        document = decode_continuity_input(continuity_source.data)
+    except ValueError:
+        raise InvalidDataError("continuity input is invalid") from None
+    base_revision = _load_revision(workspace.root, artifact.base_revision_id)
+    visual_id = options.visual_revision_id or artifact.base_revision_id
+    visual_revision = _load_revision(workspace.root, visual_id)
+    bundle = build_direction_seed(
+        plan,
+        artifact.story_plan_id,
+        plan_source.data,
+        artifact,
+        continuity.continuity_id,
+        document,
+        continuity_source.data,
+        base_revision,
+        visual_revision,
+        lambda base, child: verify_concept_ancestry(workspace, base, child),
+    )
+    selectors = DirectionRunInputsV1(
+        story_plan_id=artifact.story_plan_id,
+        continuity_id=continuity.continuity_id,
+        visual_revision_id=visual_id,
+        seed_digests=tuple(
+            DirectionSeedRefV1(
+                page_number=seed.page_number,
+                seed_sha256=direction_seed_digest(encode_direction_seed(seed)),
+            )
+            for seed in bundle.pages
+        ),
+        continuity_run_id=options.continuity_run_id,
+        script_sha256=hashlib.sha256(plan_source.data).hexdigest(),
+        continuity_input_sha256=hashlib.sha256(continuity_source.data).hexdigest(),
+    )
+    request = StartWorkflow(
+        run_id=options.run_id,
+        project_id=artifact.project_id,
+        chapter_id=artifact.chapter_id,
+        revision_id=artifact.base_revision_id,
+        retry_budget=options.retry_budget,
+        generation_mode="panel-direction",
+        direction=selectors,
+    )
+    registration = PanelDirectionRegistrationV1(seeds=bundle.pages)
+    return service.start(
+        request,
+        direction_registration=registration,
+        cancellation=cancellation,
+    )
+
+
+def redirect_panel_direction(
+    root: Path,
+    options: DirectionRedirectOptions,
+    service: WorkflowRunService,
+    *,
+    cancellation: CancellationToken | None = None,
+) -> WorkflowStatus:
+    """Recompute exactly one page from a published parent direction."""
+
+    if not options.note.strip() or len(options.note) > 512:
+        raise InvalidDataError("direction redirect note is invalid")
+    if type(options.page) is not int or options.page < 1:
+        raise InvalidDataError("direction page is invalid")
+    existing = service.registered_request(options.run_id)
+    if existing is not None:
+        selectors = existing.direction
+        if existing.generation_mode != "panel-direction" or selectors is None:
+            raise WorkflowConflictError("workflow run inputs conflict")
+        expected_digest = _redirect_input_digest(
+            options.parent_direction_id, options.page, options.note
+        )
+        if (
+            selectors.parent_direction_id != options.parent_direction_id
+            or selectors.redirected_page_number != options.page
+            or selectors.redirect_input_digest != expected_digest
+        ):
+            raise WorkflowConflictError("workflow run inputs conflict")
+        request = StartWorkflow(
+            run_id=existing.run_id,
+            project_id=existing.project_id,
+            chapter_id=existing.chapter_id,
+            revision_id=existing.revision_id,
+            retry_budget=existing.retry_budget,
+            generation_mode="panel-direction",
+            direction=selectors,
+        )
+        return service.start(request, cancellation=cancellation)
+    repository = WorkflowRuntimeRepository(root)
+    with repository.open_direction_read() as store:
+        parent = store.get_by_id(options.parent_direction_id)
+        manifest = parent.manifest
+        if options.page > len(manifest.pages):
+            raise NotFoundError("direction page not found")
+        parent_run = parent.run_id
+        seeds = tuple(
+            store.get_seed(parent_run, page.page_number) for page in manifest.pages
+        )
+    selected = seeds[options.page - 1]
+    selected_digest = direction_seed_digest(encode_direction_seed(selected))
+    redirect_digest = _redirect_input_digest(
+        options.parent_direction_id, options.page, options.note
+    )
+    selectors = DirectionRunInputsV1(
+        story_plan_id=manifest.story_plan_id,
+        continuity_id=manifest.continuity_id,
+        visual_revision_id=manifest.visual_revision_id,
+        seed_digests=tuple(
+            DirectionSeedRefV1(
+                page_number=seed.page_number,
+                seed_sha256=(
+                    selected_digest
+                    if seed.page_number == options.page
+                    else direction_seed_digest(encode_direction_seed(seed))
+                ),
+            )
+            for seed in seeds
+        ),
+        parent_direction_id=options.parent_direction_id,
+        redirected_page_number=options.page,
+        redirect_input_digest=redirect_digest,
+    )
+    request = StartWorkflow(
+        run_id=options.run_id,
+        project_id=manifest.project_id,
+        chapter_id=manifest.chapter_id,
+        revision_id=manifest.base_revision_id,
+        retry_budget=options.retry_budget,
+        generation_mode="panel-direction",
+        direction=selectors,
+    )
+    registration = PanelDirectionRegistrationV1(seeds=seeds, redirect_note=options.note)
+    status = service.start(
+        request,
+        direction_registration=registration,
+        cancellation=cancellation,
+    )
+    _LOGGER.info(
+        "direction page redirected",
+        extra={
+            "event": "direction_page_redirected",
+            "run_id": str(options.run_id),
+            "artifact_id": options.parent_direction_id,
+            "status": status.status,
+        },
+    )
+    return status
 
 
 @dataclass(frozen=True, slots=True)
@@ -1599,6 +2133,19 @@ def open_workflow_service(
         policy = policy_from_settings(settings, backend=backend)
         if request.concept is not None:
             return concept_binding(request, concept_policy(policy))
+        if request.generation_mode == "panel-direction":
+            if script_path is not None or request.direction is None:
+                raise InvalidDataError("direction inputs are invalid")
+            return GenerationBinding(
+                run_id=request.run_id,
+                generation_mode="panel-direction",
+                source_kind="direction_input",
+                source_sha256=_direction_input_digest(request.direction),
+                policy_fingerprint=policy.fingerprint(),
+                policy_json=policy.to_json(),
+                schema_version=DIRECTION_EFFECT_BINDING_VERSION,
+                recipe_revision=DIRECTION_RECIPE_REVISION,
+            )
         if request.generation_mode == "story-plan":
             if script_path is None:
                 raise InvalidDataError("a script path is required for story planning")
@@ -1673,6 +2220,11 @@ def open_workflow_service(
             raise StorageError("structured generation policy is corrupt") from None
         if policy.fingerprint() != binding.policy_fingerprint:
             raise StorageError("structured generation policy does not match its binding")
+        if (
+            request.generation_mode == "panel-direction"
+            and backend != policy.backend
+        ):
+            raise WorkflowConflictError("direction generation settings changed")
         gateway = StructuredGenerationGateway(
             session.generation_store,
             _LazyProvider(env_file, provider_factory, backend, policy),
@@ -1690,6 +2242,17 @@ def open_workflow_service(
             return load_markdown_source(workspace, script_path)
 
         reader = open_reader()
+        if request.generation_mode == "panel-direction":
+            return {
+                "direction": _PanelDirectionProducer(
+                    reader,
+                    gateway,
+                    session.direction_store,
+                    binding,
+                    input_ceiling=policy.input_token_ceiling,
+                    cancellation=cancellation,
+                )
+            }
         if request.generation_mode == "story-plan":
             common = {
                 "reader": reader,
@@ -1794,6 +2357,7 @@ def open_workflow_service(
         producer_factory=producer_factory,
         read_story_plan=read_story_plan,
         read_continuity=read_continuity,
+        read_direction=lambda **kwargs: read_direction(workspace.root, **kwargs),
         concept_factory=concept_factory,
         concept_review=concept_review,
     )
@@ -1810,6 +2374,8 @@ __all__ = [
     "ContinueRun",
     "ConceptStartOptions",
     "ContinuityRunInputs",
+    "DirectionRedirectOptions",
+    "DirectionStartOptions",
     "StartWorkflow",
     "StoryPlanOptions",
     "WorkflowStatus",
@@ -1822,6 +2388,10 @@ __all__ = [
     "read_concept_command",
     "read_concept_media",
     "read_concept_package",
+    "read_direction",
+    "read_panel_direction",
+    "redirect_panel_direction",
     "start_concept_workflow",
+    "start_panel_direction",
     "read_story_plan",
 ]

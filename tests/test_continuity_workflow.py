@@ -330,7 +330,7 @@ def test_v5_storage_read_only_then_migrates(tmp_path: Path) -> None:
     with repository.open(initialize=False, migrate=False) as session:
         assert session.state.effects_schema_version == 5
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 7
+        assert session.state.effects_schema_version == 8
         session.run_store.register(request_for(ctx, inputs))
     connection = sqlite3.connect(effects)
     try:

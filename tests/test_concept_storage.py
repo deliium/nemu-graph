@@ -68,7 +68,7 @@ def test_concept_packages_survive_saver_loss_and_preserve_registry_shape(evidenc
     _, repository, *_ = evidence
     request, candidates, *_ = _publish(evidence)
     with sqlite3.connect(repository.paths.effects) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
         encoded = connection.execute(
             "SELECT request_json FROM workflow_run WHERE run_id=?", (str(request.run_id),)
         ).fetchone()[0]
@@ -101,7 +101,7 @@ def test_v6_and_earlier_are_read_only_until_explicit_migration(evidence) -> None
         reader.get_seed(uuid4())
     assert repository.paths.effects.read_bytes() == original
     with repository.open(initialize=False, migrate=True) as session:
-        assert session.state.effects_schema_version == 7
+        assert session.state.effects_schema_version == 8
         assert session.story_plan_store.get_for_run(uuid4()) is None
 
 

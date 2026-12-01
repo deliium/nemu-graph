@@ -52,6 +52,7 @@ from nemu_graph.generation.stages import (
 from nemu_graph.services.ports import StructuredLLMProvider
 from nemu_graph.services.workflow_effects import (
     CONCEPT_CACHE_NAMESPACE,
+    DIRECTION_CACHE_NAMESPACE,
     MAX_EFFECT_PAYLOAD_BYTES,
     STORY_PLAN_CACHE_NAMESPACE,
     AttemptRecord,
@@ -239,12 +240,14 @@ def compute_cache_key(context: GenerationContext) -> str:
     if stage_input is None:
         raise ValueError("generation context has no stage input")
     if context.unit is not None:
+        if context.unit.kind == "concept_brief":
+            namespace = CONCEPT_CACHE_NAMESPACE
+        elif context.unit.kind == "direction_page":
+            namespace = DIRECTION_CACHE_NAMESPACE
+        else:
+            namespace = STORY_PLAN_CACHE_NAMESPACE
         payload = {
-            "namespace": (
-                CONCEPT_CACHE_NAMESPACE
-                if context.unit.kind == "concept_brief"
-                else STORY_PLAN_CACHE_NAMESPACE
-            ),
+            "namespace": namespace,
             "contract_version": CONTRACT_VERSION,
             "stage": context.stage,
             "unit_kind": context.unit.kind,

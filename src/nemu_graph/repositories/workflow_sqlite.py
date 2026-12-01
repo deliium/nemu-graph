@@ -11,6 +11,7 @@ Publication state in ``state.sqlite3`` is never opened or modified here.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import sqlite3
 import stat
@@ -31,6 +32,23 @@ from nemu_graph.domain.continuity import (
     decode_continuity_artifact,
     encode_continuity_artifact,
 )
+from nemu_graph.domain.panel_direction import (
+    MAX_PAGE_DIRECTION_BYTES,
+    MAX_SEED_BYTES,
+    PANEL_DIRECTION_SCHEMA_VERSION,
+    DirectionPageSeedV1,
+    PageDirectionV1,
+    PanelDirectionManifestV1,
+    decode_direction_seed,
+    decode_page_direction,
+    decode_panel_direction_manifest,
+    direction_seed_digest,
+    encode_direction_seed,
+    encode_page_direction,
+    encode_panel_direction_manifest,
+    manifest_digest,
+    page_direction_digest,
+)
 from nemu_graph.domain.story_plan import (
     STORY_PLAN_SCHEMA_VERSION,
     StoryPlan,
@@ -40,6 +58,7 @@ from nemu_graph.domain.story_plan import (
     story_plan_digest,
 )
 from nemu_graph.errors import (
+    DirectionNotReadyError,
     InvalidDataError,
     NemuError,
     NotFoundError,
@@ -60,8 +79,10 @@ from nemu_graph.repositories.workspace import owned_path
 from nemu_graph.services.workflow_effects import (
     CONCEPT_EFFECT_BINDING_VERSION,
     CONTINUITY_RECIPE_REVISION,
+    DIRECTION_EFFECT_BINDING_VERSION,
     GENERATION_CONCEPT_STORAGE_VERSION,
     GENERATION_CONTINUITY_STORAGE_VERSION,
+    GENERATION_DIRECTION_STORAGE_VERSION,
     GENERATION_LEDGER_STORAGE_VERSION,
     GENERATION_METRICS_STORAGE_VERSION,
     GENERATION_STAGE_STORAGE_VERSION,
@@ -72,6 +93,7 @@ from nemu_graph.services.workflow_effects import (
     AttemptRecord,
     ConceptRunInputsV1,
     ContinuityRunInputs,
+    DirectionRunInputsV1,
     EffectReceipt,
     GenerationBinding,
     GenerationCache,
@@ -79,7 +101,9 @@ from nemu_graph.services.workflow_effects import (
     GenerationResult,
     GenerationStageStart,
     GenerationUnitRecord,
+    PanelDirectionRegistrationV1,
     PublishedContinuity,
+    PublishedDirection,
     RetryReason,
     Stage,
     StartWorkflow,
@@ -90,6 +114,7 @@ from nemu_graph.services.workflow_effects import (
     canonical_uuid,
     compute_effect_key,
     decode_payload,
+    derive_artifact_id,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.repositories.workflow_sqlite")
@@ -102,6 +127,7 @@ _RUN_SCHEMA_VERSION_STRUCTURED = 2
 _RUN_SCHEMA_VERSION_STORY_PLAN = 3
 _RUN_SCHEMA_VERSION_CONTINUITY = 4
 _RUN_SCHEMA_VERSION_CONCEPT = 5
+_RUN_SCHEMA_VERSION_DIRECTION = 6
 
 _EFFECTS_SCHEMA = (
     """
@@ -305,6 +331,55 @@ _CONTINUITY_SCHEMA = (
 )
 
 
+_DIRECTION_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_direction_seed (
+        run_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        seed_sha256 TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        PRIMARY KEY (run_id, page_number),
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_direction_redirect (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        note TEXT NOT NULL,
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_direction_manifest (
+        direction_id TEXT NOT NULL PRIMARY KEY,
+        schema_version INTEGER NOT NULL,
+        payload BLOB NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_direction_page (
+        direction_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        page_sha256 TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        PRIMARY KEY (direction_id, page_number),
+        FOREIGN KEY (direction_id) REFERENCES workflow_direction_manifest(direction_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_direction_publication (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        effect_key TEXT NOT NULL UNIQUE,
+        direction_id TEXT NOT NULL,
+        parent_direction_id TEXT,
+        redirected_page_number INTEGER,
+        FOREIGN KEY (run_id) REFERENCES workflow_run(run_id),
+        FOREIGN KEY (direction_id) REFERENCES workflow_direction_manifest(direction_id)
+    )
+    """,
+)
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowPaths:
     gate: Path
@@ -411,6 +486,7 @@ def _initialize_effects(connection: sqlite3.Connection) -> None:
                 _STAGE_START_SCHEMA,
                 *_STORY_PLAN_SCHEMA,
                 *_CONTINUITY_SCHEMA,
+                *_DIRECTION_SCHEMA,
             ):
                 connection.execute(statement)
             install_concept_schema(connection)
@@ -468,6 +544,9 @@ def _migrate_effects(connection: sqlite3.Connection, version: int) -> int:
                     connection.execute(statement)
             if version < GENERATION_CONCEPT_STORAGE_VERSION:
                 install_concept_schema(connection)
+            if version < GENERATION_DIRECTION_STORAGE_VERSION:
+                for statement in _DIRECTION_SCHEMA:
+                    connection.execute(statement)
             connection.execute(f"PRAGMA user_version = {STORAGE_SCHEMA_VERSION}")
             connection.commit()
         except BaseException:
@@ -533,6 +612,13 @@ def _has_any_progress(connection: sqlite3.Connection, schema_version: int) -> bo
         query += " UNION ALL SELECT 1 FROM workflow_continuity_publication"
     if schema_version >= GENERATION_CONCEPT_STORAGE_VERSION:
         query += "".join(f" UNION ALL SELECT 1 FROM {table}" for table in CONCEPT_PROGRESS_TABLES)
+    if schema_version >= GENERATION_DIRECTION_STORAGE_VERSION:
+        query += (
+            " UNION ALL SELECT 1 FROM workflow_direction_seed"
+            " UNION ALL SELECT 1 FROM workflow_direction_manifest"
+            " UNION ALL SELECT 1 FROM workflow_direction_page"
+            " UNION ALL SELECT 1 FROM workflow_direction_publication"
+        )
     try:
         return connection.execute(query + " LIMIT 1").fetchone() is not None
     except sqlite3.Error:
@@ -549,6 +635,511 @@ def _validate_checkpoint_identity(path: Path) -> None:
         raise StorageError("workflow checkpoint database could not be read") from None
     finally:
         connection.close()
+
+
+def _insert_direction_registration(
+    connection: sqlite3.Connection,
+    run_id: UUID,
+    registration: PanelDirectionRegistrationV1,
+) -> None:
+    row = connection.execute(
+        "SELECT request_json FROM workflow_run WHERE run_id = ?", (str(run_id),)
+    ).fetchone()
+    if row is None:
+        raise StorageError("direction run is not registered")
+    request = _decode_request(bytes(row["request_json"]))
+    inputs = request.direction
+    if inputs is None or request.generation_mode != "panel-direction":
+        raise InvalidDataError("direction registration requires a direction run")
+    if len(registration.seeds) != len(inputs.seed_digests):
+        raise InvalidDataError("direction seeds do not match the run")
+    for seed, selector in zip(registration.seeds, inputs.seed_digests, strict=True):
+        if seed.page_number != selector.page_number:
+            raise InvalidDataError("direction seed page does not match the run")
+        if (
+            seed.project_id != request.project_id
+            or seed.chapter_id != request.chapter_id
+            or seed.base_revision_id != request.revision_id
+            or seed.visual_revision_id != inputs.visual_revision_id
+            or seed.story_plan_id != inputs.story_plan_id
+            or seed.continuity_id != inputs.continuity_id
+            or seed.page_count != len(registration.seeds)
+        ):
+            raise InvalidDataError("direction seed scope does not match the run")
+        payload = encode_direction_seed(seed)
+        if direction_seed_digest(payload) != selector.seed_sha256:
+            raise InvalidDataError("direction seed digest does not match the run")
+        if len(payload) > MAX_SEED_BYTES:
+            raise InvalidDataError("direction seed is too large")
+        existing = connection.execute(
+            "SELECT seed_sha256, payload FROM workflow_direction_seed "
+            "WHERE run_id = ? AND page_number = ?",
+            (str(run_id), seed.page_number),
+        ).fetchone()
+        if existing is not None:
+            if str(existing["seed_sha256"]) != selector.seed_sha256 or bytes(
+                existing["payload"]
+            ) != payload:
+                raise StorageError("direction seed conflicts with stored data")
+            continue
+        connection.execute(
+            "INSERT INTO workflow_direction_seed (run_id, page_number, seed_sha256, payload) "
+            "VALUES (?, ?, ?, ?)",
+            (str(run_id), seed.page_number, selector.seed_sha256, payload),
+        )
+    if registration.redirect_note is not None:
+        existing_note = connection.execute(
+            "SELECT note FROM workflow_direction_redirect WHERE run_id = ?", (str(run_id),)
+        ).fetchone()
+        if existing_note is not None:
+            if str(existing_note["note"]) != registration.redirect_note:
+                raise StorageError("direction redirect note conflicts with stored data")
+        else:
+            connection.execute(
+                "INSERT INTO workflow_direction_redirect (run_id, note) VALUES (?, ?)",
+                (str(run_id), registration.redirect_note),
+            )
+
+
+def _verify_direction_registration(
+    connection: sqlite3.Connection,
+    request: StartWorkflow,
+    registration: PanelDirectionRegistrationV1,
+) -> None:
+    inputs = request.direction
+    if inputs is None:
+        raise StorageError("direction selectors are missing")
+    for seed, selector in zip(registration.seeds, inputs.seed_digests, strict=True):
+        row = connection.execute(
+            "SELECT seed_sha256, payload FROM workflow_direction_seed "
+            "WHERE run_id = ? AND page_number = ?",
+            (str(request.run_id), seed.page_number),
+        ).fetchone()
+        if row is None:
+            raise StorageError("direction seed is missing")
+        payload = encode_direction_seed(seed)
+        if (
+            str(row["seed_sha256"]) != selector.seed_sha256
+            or bytes(row["payload"]) != payload
+        ):
+            raise WorkflowConflictError("direction seeds conflict with stored data")
+    if registration.redirect_note is not None:
+        row = connection.execute(
+            "SELECT note FROM workflow_direction_redirect WHERE run_id = ?",
+            (str(request.run_id),),
+        ).fetchone()
+        if row is None or str(row["note"]) != registration.redirect_note:
+            raise WorkflowConflictError("direction redirect note conflicts with stored data")
+
+
+class _PanelDirectionStore:
+    """Content-addressed seeds, pages, manifests, and verified run links."""
+
+    def __init__(self, connection: sqlite3.Connection, *, writable: bool) -> None:
+        self._connection = connection
+        self._writable = writable
+
+    def register(
+        self, run_id: UUID, registration: PanelDirectionRegistrationV1
+    ) -> PanelDirectionRegistrationV1:
+        if not self._writable:
+            raise StorageError("direction storage is read-only")
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                _insert_direction_registration(self._connection, run_id, registration)
+                self._connection.commit()
+            except BaseException:
+                try:
+                    self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        except sqlite3.Error:
+            raise StorageError("direction seeds could not be registered") from None
+        return registration
+
+    def get_seed(self, run_id: UUID, page_number: int) -> DirectionPageSeedV1:
+        row = self._fetch(
+            "SELECT seed_sha256, payload FROM workflow_direction_seed "
+            "WHERE run_id = ? AND page_number = ?",
+            (str(run_id), page_number),
+        )
+        if row is None:
+            raise NotFoundError("direction seed not found")
+        payload = bytes(row["payload"])
+        if direction_seed_digest(payload) != str(row["seed_sha256"]):
+            raise StorageError("direction seed digest does not match its payload")
+        try:
+            seed = decode_direction_seed(payload)
+        except ValueError:
+            raise StorageError("direction seed is corrupt") from None
+        if seed.page_number != page_number:
+            raise StorageError("direction seed page does not match its record")
+        return seed
+
+    def get_redirect_note(self, run_id: UUID) -> str | None:
+        row = self._fetch(
+            "SELECT note FROM workflow_direction_redirect WHERE run_id = ?",
+            (str(run_id),),
+        )
+        return None if row is None else str(row["note"])
+
+    def publish(
+        self,
+        run_id: UUID,
+        effect_key: str,
+        manifest: PanelDirectionManifestV1,
+        pages: tuple[PageDirectionV1, ...],
+    ) -> PublishedDirection:
+        if not self._writable:
+            raise StorageError("direction storage is read-only")
+        manifest_payload = encode_panel_direction_manifest(manifest)
+        direction_id = manifest_digest(manifest_payload)
+        request = self.get_run_request(run_id)
+        self._verify_scope(request, effect_key, manifest)
+        if [page.page_number for page in pages] != list(range(1, len(manifest.pages) + 1)):
+            raise InvalidDataError("direction pages are unordered")
+        page_payloads: list[bytes] = []
+        for page, ref in zip(pages, manifest.pages, strict=True):
+            payload = encode_page_direction(page)
+            if page_direction_digest(payload) != ref.page_sha256:
+                raise InvalidDataError("direction page does not match its manifest")
+            if len(payload) > MAX_PAGE_DIRECTION_BYTES:
+                raise InvalidDataError("direction page is too large")
+            page_payloads.append(payload)
+        try:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._fetch(
+                    "SELECT schema_version, payload FROM workflow_direction_manifest "
+                    "WHERE direction_id = ?",
+                    (direction_id,),
+                )
+                if existing is not None:
+                    if int(existing["schema_version"]) != manifest.schema_version or bytes(
+                        existing["payload"]
+                    ) != manifest_payload:
+                        raise StorageError("direction manifest conflicts with stored data")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO workflow_direction_manifest "
+                        "(direction_id, schema_version, payload) VALUES (?, ?, ?)",
+                        (direction_id, manifest.schema_version, manifest_payload),
+                    )
+                for page, payload in zip(pages, page_payloads, strict=True):
+                    stored = self._fetch(
+                        "SELECT page_sha256, payload FROM workflow_direction_page "
+                        "WHERE direction_id = ? AND page_number = ?",
+                        (direction_id, page.page_number),
+                    )
+                    if stored is not None:
+                        if (
+                            str(stored["page_sha256"]) != page_direction_digest(payload)
+                            or bytes(stored["payload"]) != payload
+                        ):
+                            raise StorageError("direction page conflicts with stored data")
+                        continue
+                    self._connection.execute(
+                        "INSERT INTO workflow_direction_page "
+                        "(direction_id, page_number, page_sha256, payload) VALUES (?, ?, ?, ?)",
+                        (
+                            direction_id,
+                            page.page_number,
+                            page_direction_digest(payload),
+                            payload,
+                        ),
+                    )
+                link = self._fetch(
+                    "SELECT effect_key, direction_id, parent_direction_id, "
+                    "redirected_page_number FROM workflow_direction_publication WHERE run_id = ?",
+                    (str(run_id),),
+                )
+                if link is not None:
+                    if (
+                        str(link["effect_key"]) != effect_key
+                        or str(link["direction_id"]) != direction_id
+                    ):
+                        raise StorageError("direction run link conflicts with stored data")
+                else:
+                    self._connection.execute(
+                        "INSERT INTO workflow_direction_publication "
+                        "(run_id, effect_key, direction_id, parent_direction_id, "
+                        "redirected_page_number) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            str(run_id),
+                            effect_key,
+                            direction_id,
+                            manifest.parent_direction_id,
+                            manifest.redirected_page_number,
+                        ),
+                    )
+                self._connection.commit()
+            except BaseException:
+                try:
+                    self._connection.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        except sqlite3.Error:
+            raise StorageError("direction publication could not be committed") from None
+        return PublishedDirection(
+            direction_id=direction_id,
+            schema_version=manifest.schema_version,
+            effect_key=effect_key,
+            run_id=run_id,
+            manifest=manifest,
+            manifest_payload=manifest_payload,
+            pages=tuple(pages),
+            page_payloads=tuple(page_payloads),
+        )
+
+    def get_pending_for_run(self, run_id: UUID) -> PublishedDirection | None:
+        """Internal recovery lookup: publication bytes even before a receipt."""
+
+        link = self._fetch(
+            "SELECT effect_key, direction_id FROM workflow_direction_publication "
+            "WHERE run_id = ?",
+            (str(run_id),),
+        )
+        if link is None:
+            return None
+        return self._read(
+            str(link["direction_id"]),
+            effect_key=str(link["effect_key"]),
+            run_id=run_id,
+        )
+
+    def get_for_run(self, run_id: UUID) -> PublishedDirection | None:
+        link = self._fetch(
+            "SELECT effect_key, direction_id FROM workflow_direction_publication "
+            "WHERE run_id = ?",
+            (str(run_id),),
+        )
+        if link is None:
+            return None
+        effect_key = str(link["effect_key"])
+        direction_id = str(link["direction_id"])
+        if not self._has_receipt(run_id, effect_key, direction_id):
+            raise DirectionNotReadyError()
+        return self._read(direction_id, effect_key=effect_key, run_id=run_id)
+
+    def get_by_id(self, direction_id: str) -> PublishedDirection:
+        run_id, effect_key = self._select_link(direction_id)
+        return self._read(direction_id, effect_key=effect_key, run_id=run_id)
+
+    def get_run_id(self, direction_id: str) -> UUID:
+        run_id, _ = self._select_link(direction_id)
+        return run_id
+
+    def _select_link(self, direction_id: str) -> tuple[UUID, str]:
+        rows = self._fetch_all(
+            "SELECT run_id, effect_key FROM workflow_direction_publication "
+            "WHERE direction_id = ? ORDER BY run_id",
+            (direction_id,),
+        )
+        if not rows:
+            raise NotFoundError("direction not found")
+        pending = False
+        for row in rows:
+            try:
+                run_id = canonical_uuid(str(row["run_id"]))
+                effect_key = str(row["effect_key"])
+            except (InvalidDataError, ValueError):
+                raise StorageError("direction run link is corrupt") from None
+            if len(effect_key) != 64 or any(
+                character not in "0123456789abcdef" for character in effect_key
+            ):
+                raise StorageError("direction effect key is corrupt")
+            if not self._has_receipt(run_id, effect_key, direction_id):
+                pending = True
+                continue
+            return run_id, effect_key
+        if pending:
+            raise DirectionNotReadyError()
+        raise NotFoundError("direction not found")
+
+    def _has_receipt(self, run_id: UUID, effect_key: str, direction_id: str) -> bool:
+        row = self._fetch(
+            "SELECT effect_key, artifact_id, run_id, stage, payload_sha256, payload "
+            "FROM workflow_effect WHERE effect_key = ?",
+            (effect_key,),
+        )
+        if row is None:
+            return False
+        payload = bytes(row["payload"])
+        try:
+            artifact_id = canonical_uuid(str(row["artifact_id"]))
+            receipt_run = canonical_uuid(str(row["run_id"]))
+            marker = decode_payload(payload)
+        except (InvalidDataError, ValueError):
+            raise StorageError("direction receipt is corrupt") from None
+        if (
+            receipt_run != run_id
+            or str(row["stage"]) != "direction"
+            or artifact_id != derive_artifact_id(effect_key)
+            or hashlib.sha256(payload).hexdigest() != str(row["payload_sha256"])
+            or marker.get("direction_id") != direction_id
+            or marker.get("run_id") != str(run_id)
+            or marker.get("kind") != "panel_direction_v1"
+        ):
+            raise StorageError("direction receipt does not match its publication")
+        return True
+
+    def has_publication(self, run_id: UUID) -> bool:
+        return (
+            self._fetch(
+                "SELECT 1 FROM workflow_direction_publication WHERE run_id = ? LIMIT 1",
+                (str(run_id),),
+            )
+            is not None
+        )
+
+    def get_run_request(self, run_id: UUID) -> StartWorkflow:
+        row = self._fetch(
+            "SELECT request_json FROM workflow_run WHERE run_id = ?", (str(run_id),)
+        )
+        if row is None:
+            raise NotFoundError("workflow run not found")
+        return _decode_request(bytes(row["request_json"]))
+
+    def _read(
+        self,
+        direction_id: str,
+        *,
+        effect_key: str | None,
+        run_id: UUID | None,
+    ) -> PublishedDirection:
+        row = self._fetch(
+            "SELECT schema_version, payload FROM workflow_direction_manifest "
+            "WHERE direction_id = ?",
+            (direction_id,),
+        )
+        if row is None:
+            raise NotFoundError("direction not found")
+        payload = bytes(row["payload"])
+        if manifest_digest(payload) != direction_id:
+            raise StorageError("direction digest does not match its manifest")
+        if int(row["schema_version"]) != PANEL_DIRECTION_SCHEMA_VERSION:
+            raise StorageError("direction schema version is unsupported")
+        try:
+            manifest = decode_panel_direction_manifest(payload)
+        except ValueError:
+            raise StorageError("direction manifest is corrupt") from None
+        if encode_panel_direction_manifest(manifest) != payload:
+            raise StorageError("direction manifest is not canonical")
+        pages: list[PageDirectionV1] = []
+        page_payloads: list[bytes] = []
+        for ref in manifest.pages:
+            page_row = self._fetch(
+                "SELECT page_sha256, payload FROM workflow_direction_page "
+                "WHERE direction_id = ? AND page_number = ?",
+                (direction_id, ref.page_number),
+            )
+            if page_row is None:
+                raise StorageError("direction page is missing")
+            page_payload = bytes(page_row["payload"])
+            if page_direction_digest(page_payload) != ref.page_sha256 or str(
+                page_row["page_sha256"]
+            ) != ref.page_sha256:
+                raise StorageError("direction page digest does not match the manifest")
+            try:
+                page = decode_page_direction(page_payload)
+            except ValueError:
+                raise StorageError("direction page is corrupt") from None
+            if encode_page_direction(page) != page_payload:
+                raise StorageError("direction page is not canonical")
+            pages.append(page)
+            page_payloads.append(page_payload)
+        if run_id is not None:
+            request = self.get_run_request(run_id)
+            if request.direction is None or request.generation_mode != "panel-direction":
+                raise StorageError("direction run is not a direction run")
+            self._verify_manifest_inputs(request, manifest)
+            if effect_key is None:
+                raise StorageError("direction effect key is missing")
+            expected = compute_effect_key(
+                request,
+                "direction",
+                storyboard_sha256=request.direction.continuity_id,
+                upstream=(),
+            )
+            if effect_key != expected:
+                raise StorageError("direction effect key does not match the run")
+        return PublishedDirection(
+            direction_id=direction_id,
+            schema_version=int(row["schema_version"]),
+            effect_key=effect_key or "",
+            run_id=run_id or UUID(int=0),
+            manifest=manifest,
+            manifest_payload=payload,
+            pages=tuple(pages),
+            page_payloads=tuple(page_payloads),
+        )
+
+    def _verify_scope(
+        self,
+        request: StartWorkflow,
+        effect_key: str,
+        manifest: PanelDirectionManifestV1,
+    ) -> None:
+        inputs = request.direction
+        if inputs is None or request.generation_mode != "panel-direction":
+            raise StorageError("direction run is not a direction run")
+        self._verify_manifest_inputs(request, manifest)
+        expected = compute_effect_key(
+            request,
+            "direction",
+            storyboard_sha256=inputs.continuity_id,
+            upstream=(),
+        )
+        if expected != effect_key:
+            raise StorageError("direction effect key does not match the run")
+
+    def _verify_manifest_inputs(
+        self, request: StartWorkflow, manifest: PanelDirectionManifestV1
+    ) -> None:
+        inputs = request.direction
+        if inputs is None:
+            raise StorageError("direction inputs are missing")
+        if (
+            manifest.project_id != request.project_id
+            or manifest.chapter_id != request.chapter_id
+            or manifest.base_revision_id != request.revision_id
+            or manifest.visual_revision_id != inputs.visual_revision_id
+            or manifest.story_plan_id != inputs.story_plan_id
+            or manifest.continuity_id != inputs.continuity_id
+            or manifest.parent_direction_id != inputs.parent_direction_id
+            or manifest.redirected_page_number != inputs.redirected_page_number
+        ):
+            raise StorageError("direction manifest provenance does not match the run")
+        if len(manifest.pages) != len(inputs.seed_digests):
+            raise StorageError("direction manifest does not cover the run")
+        for ref, selector in zip(manifest.pages, inputs.seed_digests, strict=True):
+            if ref.page_number != selector.page_number or ref.seed_sha256 != selector.seed_sha256:
+                raise StorageError("direction manifest seed does not match the run")
+
+    def _fetch(
+        self, statement: str, parameters: tuple[object, ...]
+    ) -> sqlite3.Row | None:
+        try:
+            return cast(
+                sqlite3.Row | None,
+                self._connection.execute(statement, parameters).fetchone(),
+            )
+        except sqlite3.Error:
+            raise StorageError("direction storage could not be read") from None
+
+    def _fetch_all(
+        self, statement: str, parameters: tuple[object, ...]
+    ) -> list[sqlite3.Row]:
+        try:
+            return cast(
+                list[sqlite3.Row],
+                self._connection.execute(statement, parameters).fetchall(),
+            )
+        except sqlite3.Error:
+            raise StorageError("direction storage could not be read") from None
 
 
 class _RunStore:
@@ -595,12 +1186,14 @@ class _RunStore:
         *,
         binding: GenerationBinding | None = None,
         concept: ConceptRegistrationV1 | None = None,
+        direction: PanelDirectionRegistrationV1 | None = None,
     ) -> None:
         if binding is not None and (
             binding.run_id != request.run_id or binding.generation_mode != request.generation_mode
         ):
             raise StorageError("generation binding does not match the run")
         is_concept = request.concept is not None
+        is_direction = request.direction is not None
         concept_payload = None
         if is_concept:
             if (
@@ -617,6 +1210,19 @@ class _RunStore:
                     raise InvalidDataError("concept registration does not match the run") from None
         elif concept is not None:
             raise InvalidDataError("concept registration requires visual development")
+        if is_direction:
+            if (
+                binding is None
+                or request.direction is None
+                or binding.schema_version != DIRECTION_EFFECT_BINDING_VERSION
+                or _validate_effects_schema(self._connection)
+                < GENERATION_DIRECTION_STORAGE_VERSION
+            ):
+                raise StorageError("direction run requires a matching binding and storage")
+            if direction is None:
+                raise InvalidDataError("direction registration requires verified seeds")
+        elif direction is not None:
+            raise InvalidDataError("direction registration requires panel direction")
         encoded = canonical_json_bytes(_request_payload(request))
         try:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -640,6 +1246,10 @@ class _RunStore:
                             raise WorkflowConflictError(
                                 "concept registration conflicts with stored data"
                             )
+                    if is_direction and direction is not None:
+                        _verify_direction_registration(
+                            self._connection, request, direction
+                        )
                     self._connection.rollback()
                     return
                 if is_concept and concept_payload is None:
@@ -670,6 +1280,10 @@ class _RunStore:
                     self._connection.execute(
                         "INSERT INTO workflow_concept_input VALUES (?,?,?)",
                         (str(request.run_id), concept_digest(concept_payload), concept_payload),
+                    )
+                if is_direction and direction is not None:
+                    _insert_direction_registration(
+                        self._connection, request.run_id, direction
                     )
                 self._connection.commit()
             except BaseException:
@@ -1461,6 +2075,28 @@ class _GenerationStore:
             if record.graph_stage != stage:
                 raise StorageError("story plan unit stage does not match its kind")
             return
+        if request.generation_mode == "panel-direction" and record.kind == "direction_page":
+            inputs = request.direction
+            if (
+                inputs is None
+                or record.graph_stage != "direction"
+                or not 1 <= record.slot <= len(inputs.seed_digests)
+            ):
+                raise StorageError("direction unit does not match its run recipe")
+            selector = inputs.seed_digests[record.slot - 1]
+            row = self._fetch(
+                "SELECT seed_sha256 FROM workflow_direction_seed "
+                "WHERE run_id = ? AND page_number = ?",
+                (str(record.run_id), record.slot),
+            )
+            if (
+                selector.page_number != record.slot
+                or selector.seed_sha256 != record.source_digest
+                or row is None
+                or str(row["seed_sha256"]) != record.source_digest
+            ):
+                raise StorageError("direction unit seed does not match the run")
+            return
         if request.concept is None or not self._has_concepts or record.kind != "concept_brief":
             raise StorageError("generation unit does not match its run recipe")
         concept_store = SQLiteConceptStore(
@@ -2139,6 +2775,7 @@ class WorkflowSession:
     generation_store: _GenerationStore
     story_plan_store: _StoryPlanStore
     continuity_store: _ContinuityStore
+    direction_store: _PanelDirectionStore
     concept_store: SQLiteConceptStore
     checkpointer: Any
     state: WorkflowStorageState
@@ -2186,6 +2823,13 @@ def _request_payload(request: StartWorkflow) -> dict[str, object]:
         payload["schema_version"] = _RUN_SCHEMA_VERSION_CONCEPT
         payload["generation_mode"] = request.generation_mode
         payload["concept"] = request.concept.model_dump(mode="json")
+    elif request.generation_mode == "panel-direction":
+        direction_inputs = request.direction
+        if direction_inputs is None:
+            raise InvalidDataError("direction inputs are missing")
+        payload["schema_version"] = _RUN_SCHEMA_VERSION_DIRECTION
+        payload["generation_mode"] = request.generation_mode
+        payload["direction"] = direction_inputs.model_dump(mode="json")
     elif request.generation_mode != "offline":
         payload["schema_version"] = _RUN_SCHEMA_VERSION_STRUCTURED
         payload["generation_mode"] = request.generation_mode
@@ -2201,6 +2845,7 @@ def _decode_request(data: bytes) -> StartWorkflow:
         _RUN_SCHEMA_VERSION_STORY_PLAN,
         _RUN_SCHEMA_VERSION_CONTINUITY,
         _RUN_SCHEMA_VERSION_CONCEPT,
+        _RUN_SCHEMA_VERSION_DIRECTION,
     ):
         raise StorageError("workflow run schema version is unsupported")
     try:
@@ -2230,6 +2875,16 @@ def _decode_request(data: bytes) -> StartWorkflow:
             concept = ConceptRunInputsV1.model_validate(payload.get("concept"))
         elif payload.get("generation_mode") == "visual-development" or "concept" in payload:
             raise StorageError("visual development requires a version 5 registry request")
+        direction = None
+        if version == _RUN_SCHEMA_VERSION_DIRECTION:
+            if payload.get("generation_mode") != "panel-direction":
+                raise StorageError("panel-direction registry request is invalid")
+            raw_direction = payload.get("direction")
+            if not isinstance(raw_direction, dict):
+                raise StorageError("workflow direction inputs are invalid")
+            direction = DirectionRunInputsV1.model_validate(raw_direction)
+        elif payload.get("generation_mode") == "panel-direction" or "direction" in payload:
+            raise StorageError("panel direction requires a version 6 registry request")
         request = StartWorkflow(
             run_id=canonical_uuid(payload["run_id"]),
             project_id=canonical_uuid(payload["project_id"]),
@@ -2245,9 +2900,12 @@ def _decode_request(data: bytes) -> StartWorkflow:
             story_options=options,
             continuity=continuity,
             concept=concept,
+            direction=direction,
         )
         if concept is not None and canonical_json_bytes(_request_payload(request)) != data:
             raise StorageError("visual-development registry request is not canonical")
+        if direction is not None and canonical_json_bytes(_request_payload(request)) != data:
+            raise StorageError("panel-direction registry request is not canonical")
         return request
     except (KeyError, InvalidDataError, TypeError, ValueError):
         raise StorageError("workflow run inputs are invalid") from None
@@ -2347,6 +3005,10 @@ class WorkflowRuntimeRepository:
                     effects,
                     writable=True,
                     enabled=effects_schema_version >= GENERATION_CONTINUITY_STORAGE_VERSION,
+                ),
+                direction_store=_PanelDirectionStore(
+                    effects,
+                    writable=effects_schema_version >= GENERATION_DIRECTION_STORAGE_VERSION,
                 ),
                 concept_store=SQLiteConceptStore(
                     effects,
@@ -2451,6 +3113,13 @@ class WorkflowRuntimeRepository:
             if version < GENERATION_STORY_PLAN_STORAGE_VERSION:
                 raise StorageError("workflow effects schema version is unsupported")
             yield _StoryPlanStore(connection, writable=False)
+
+    @contextmanager
+    def open_direction_read(self) -> Iterator[_PanelDirectionStore]:
+        with self._open_effects_read() as (connection, version):
+            if version < GENERATION_DIRECTION_STORAGE_VERSION:
+                raise StorageError("workflow effects schema version is unsupported")
+            yield _PanelDirectionStore(connection, writable=False)
 
 
 def _default_checkpointer(connection: sqlite3.Connection) -> Any:

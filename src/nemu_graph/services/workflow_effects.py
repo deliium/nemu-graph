@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from nemu_graph.domain.concepts import (
@@ -34,6 +34,19 @@ from nemu_graph.domain.continuity import (
     ContinuityArtifactV1,
     continuity_artifact_digest,
 )
+from nemu_graph.domain.panel_direction import (
+    MAX_PAGE_DIRECTION_BYTES,
+    PANEL_DIRECTION_SCHEMA_VERSION,
+    DirectionPageSeedV1,
+    PageDirectionV1,
+    PageRefV1,
+    PanelDirectionManifestV1,
+    direction_seed_digest,
+    encode_direction_seed,
+    encode_page_direction,
+    manifest_digest,
+    page_direction_digest,
+)
 from nemu_graph.domain.revision_bundle import ProjectRevision
 from nemu_graph.domain.revisions import ProjectDescriptor
 from nemu_graph.domain.story_plan import (
@@ -49,6 +62,8 @@ from nemu_graph.services.workflow_runs import (
     ArtifactPointer,
     ConceptRunInputsV1,
     ContinuityRunInputs,
+    DirectionRunInputsV1,
+    DirectionSeedRefV1,
     Stage,
     StartWorkflow,
     canonical_uuid,
@@ -61,28 +76,38 @@ GENERATION_METRICS_STORAGE_VERSION = 4
 GENERATION_STORY_PLAN_STORAGE_VERSION = 5
 GENERATION_CONTINUITY_STORAGE_VERSION = 6
 GENERATION_CONCEPT_STORAGE_VERSION = 7
-STORAGE_SCHEMA_VERSION = GENERATION_CONCEPT_STORAGE_VERSION
+GENERATION_DIRECTION_STORAGE_VERSION = 8
+STORAGE_SCHEMA_VERSION = GENERATION_DIRECTION_STORAGE_VERSION
 MAX_EFFECT_PAYLOAD_BYTES = 64 * 1024
 MAX_STORY_PLAN_ARTIFACT_BYTES = 512 * 1024
 STRUCTURED_EFFECT_BINDING_VERSION = 3
 STORY_PLAN_EFFECT_BINDING_VERSION = 4
 CONCEPT_EFFECT_BINDING_VERSION = 5
+DIRECTION_EFFECT_BINDING_VERSION = 6
 STRUCTURED_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan", "continuity"})
 STORY_PLAN_STAGES: frozenset[Stage] = frozenset({"script_parse", "narrative_plan"})
 STORY_PLAN_RECIPE_REVISION = 1
 CONTINUITY_RECIPE_REVISION = 1
+DIRECTION_RECIPE_REVISION = 1
 STORY_PLAN_EFFECT_NAMESPACE = "nemu-graph/story-plan-effect/v1"
 STORY_PLAN_CACHE_NAMESPACE = "nemu-graph/story-plan-unit/v1"
 CONCEPT_CACHE_NAMESPACE = "nemu-graph/concept-brief/v1"
+DIRECTION_CACHE_NAMESPACE = "nemu-graph/panel-direction/v1"
+DIRECTION_EFFECT_NAMESPACE = "nemu-graph/panel-direction-effect/v1"
 MAX_UNIT_COORDINATES = 512
 MAX_UNIT_FINDINGS = 32
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 GenerationMode = Literal[
-    "offline", "structured", "story-plan", "visual-continuity", "visual-development"
+    "offline",
+    "structured",
+    "story-plan",
+    "visual-continuity",
+    "visual-development",
+    "panel-direction",
 ]
-SourceKind = Literal["revision", "script", "markdown", "concept_input"]
-UnitKind = Literal["segmentation", "scene", "concept_brief"]
+SourceKind = Literal["revision", "script", "markdown", "concept_input", "direction_input"]
+UnitKind = Literal["segmentation", "scene", "concept_brief", "direction_page"]
 AttemptVariant = Literal["primary", "repair"]
 RetryReason = Literal["repair", "throttle"]
 
@@ -231,6 +256,74 @@ def compute_effect_key(
             "catalog_sha256": inputs.catalog_sha256,
             "recipe_version": inputs.recipe_version,
         }
+    if request.generation_mode == "panel-direction" and stage == "direction":
+        direction_inputs = request.direction
+        if direction_inputs is None:
+            raise InvalidDataError("panel direction inputs are missing")
+        identity["panel_direction"] = {
+            "version": 1,
+            "recipe_version": direction_inputs.recipe_version,
+            "story_plan_id": direction_inputs.story_plan_id,
+            "continuity_id": direction_inputs.continuity_id,
+            "visual_revision_id": str(direction_inputs.visual_revision_id),
+            "seeds": [
+                {"page": item.page_number, "sha256": item.seed_sha256}
+                for item in direction_inputs.seed_digests
+            ],
+            "parent_direction_id": direction_inputs.parent_direction_id,
+            "redirected_page_number": direction_inputs.redirected_page_number,
+            "redirect_input_digest": direction_inputs.redirect_input_digest,
+        }
+        if direction_inputs.continuity_run_id is not None:
+            panel_identity = cast(dict[str, object], identity["panel_direction"])
+            panel_identity["pinned_inputs"] = {
+                "continuity_run_id": str(direction_inputs.continuity_run_id),
+                "script_sha256": direction_inputs.script_sha256,
+                "continuity_input_sha256": direction_inputs.continuity_input_sha256,
+            }
+    return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
+
+
+def compute_direction_unit_effect_key(
+    request: StartWorkflow,
+    binding: GenerationBinding,
+    unit: GenerationUnit,
+) -> str:
+    """Derive a run-specific identity for one paid page-direction unit."""
+
+    inputs = request.direction
+    if (
+        request.generation_mode != "panel-direction"
+        or inputs is None
+        or binding.run_id != request.run_id
+        or binding.generation_mode != "panel-direction"
+        or unit.kind != "direction_page"
+    ):
+        raise InvalidDataError("direction unit binding does not match the run")
+    selector = next(
+        (item for item in inputs.seed_digests if item.page_number == unit.slot),
+        None,
+    )
+    if selector is None or selector.seed_sha256 != unit.source_digest:
+        raise InvalidDataError("direction unit seed does not match the run")
+    identity = {
+        "namespace": DIRECTION_EFFECT_NAMESPACE,
+        "version": 1,
+        "run_id": str(request.run_id),
+        "project_id": str(request.project_id),
+        "chapter_id": str(request.chapter_id),
+        "revision_id": str(request.revision_id),
+        "stage": "direction",
+        "page": unit.slot,
+        "seed_sha256": unit.source_digest,
+        "input_digest": unit.input_digest,
+        "spec_digest": unit.spec_digest,
+        "input_digests": list(unit.input_digests),
+        "policy": binding.policy_fingerprint,
+        "redirected_page_number": inputs.redirected_page_number,
+        "parent_direction_id": inputs.parent_direction_id,
+        "redirect_input_digest": inputs.redirect_input_digest,
+    }
     return hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
 
 
@@ -329,9 +422,16 @@ class GenerationBinding:
             "structured",
             "story-plan",
             "visual-development",
+            "panel-direction",
         ):
             raise InvalidDataError("generation mode is invalid")
-        if self.source_kind not in ("revision", "script", "markdown", "concept_input"):
+        if self.source_kind not in (
+            "revision",
+            "script",
+            "markdown",
+            "concept_input",
+            "direction_input",
+        ):
             raise InvalidDataError("generation source kind is invalid")
         if not _SHA256.fullmatch(self.source_sha256):
             raise InvalidDataError("generation source digest is invalid")
@@ -349,6 +449,7 @@ class GenerationBinding:
             STRUCTURED_EFFECT_BINDING_VERSION,
             STORY_PLAN_EFFECT_BINDING_VERSION,
             CONCEPT_EFFECT_BINDING_VERSION,
+            DIRECTION_EFFECT_BINDING_VERSION,
         ):
             raise InvalidDataError("generation binding version is unsupported")
         if self.generation_mode == "story-plan":
@@ -380,6 +481,21 @@ class GenerationBinding:
             or self.source_kind == "concept_input"
         ):
             raise InvalidDataError("concept generation binding requires visual development")
+        if self.generation_mode == "panel-direction":
+            if (
+                self.schema_version != DIRECTION_EFFECT_BINDING_VERSION
+                or self.source_kind != "direction_input"
+                or type(self.recipe_revision) is not int
+                or self.recipe_revision != DIRECTION_RECIPE_REVISION
+                or not self.policy_json
+                or self.story_options_json
+            ):
+                raise InvalidDataError("direction generation binding is invalid")
+        elif (
+            self.schema_version == DIRECTION_EFFECT_BINDING_VERSION
+            or self.source_kind == "direction_input"
+        ):
+            raise InvalidDataError("direction generation binding requires panel direction")
 
     def options_digest(self) -> str:
         if not self.story_options_json:
@@ -410,7 +526,7 @@ class GenerationUnit:
     coordinates: tuple[tuple[int, int, int], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind not in ("segmentation", "scene", "concept_brief"):
+        if self.kind not in ("segmentation", "scene", "concept_brief", "direction_page"):
             raise InvalidDataError("story plan unit kind is invalid")
         if self.ordinal < 1 or self.slot < 1:
             raise InvalidDataError("story plan unit ordinal is invalid")
@@ -422,6 +538,13 @@ class GenerationUnit:
             or self.coordinates
         ):
             raise InvalidDataError("concept unit identity is invalid")
+        if self.kind == "direction_page" and (
+            type(self.slot) is not int
+            or type(self.ordinal) is not int
+            or self.ordinal != self.slot
+            or self.coordinates
+        ):
+            raise InvalidDataError("direction unit identity is invalid")
         for value in (
             self.input_digest,
             self.source_digest,
@@ -456,18 +579,27 @@ class GenerationUnitRecord:
 
     def __post_init__(self) -> None:
         canonical_uuid(self.run_id)
-        if self.graph_stage not in STORY_PLAN_STAGES and self.graph_stage != "concept_brief":
+        if (
+            self.graph_stage not in STORY_PLAN_STAGES
+            and self.graph_stage not in ("concept_brief", "direction")
+        ):
             raise InvalidDataError("story plan unit stage is unsupported")
-        if self.kind not in ("segmentation", "scene", "concept_brief"):
+        if self.kind not in ("segmentation", "scene", "concept_brief", "direction_page"):
             raise InvalidDataError("story plan unit kind is invalid")
         if self.slot < 1:
             raise InvalidDataError("story plan unit slot is invalid")
         if (self.kind == "concept_brief") != (self.graph_stage == "concept_brief"):
             raise InvalidDataError("concept unit stage does not match its kind")
+        if (self.kind == "direction_page") != (self.graph_stage == "direction"):
+            raise InvalidDataError("direction unit stage does not match its kind")
         if self.kind == "concept_brief" and (
             type(self.slot) is not int or not 1 <= self.slot <= 3 or self.coordinates
         ):
             raise InvalidDataError("concept unit record is invalid")
+        if self.kind == "direction_page" and (
+            type(self.slot) is not int or self.coordinates
+        ):
+            raise InvalidDataError("direction unit record is invalid")
         for value in (
             self.effect_key,
             self.cache_key,
@@ -659,14 +791,14 @@ class GenerationStageStart:
 
     def __post_init__(self) -> None:
         if not _SHA256.fullmatch(self.effect_key) or (
-            self.stage not in STRUCTURED_STAGES and self.stage != "concept_brief"
+            self.stage not in STRUCTURED_STAGES and self.stage not in ("concept_brief", "direction")
         ):
             raise InvalidDataError("generation stage identity is invalid")
         canonical_uuid(self.run_id)
         if self.unit_slot < 0:
             raise InvalidDataError("generation stage unit slot is invalid")
-        if self.stage == "concept_brief" and (
-            type(self.unit_slot) is not int or not 1 <= self.unit_slot <= 3
+        if self.stage in ("concept_brief", "direction") and (
+            type(self.unit_slot) is not int or (self.stage == "concept_brief" and not 1 <= self.unit_slot <= 3)
         ):
             raise InvalidDataError("concept stage unit slot is invalid")
 
@@ -680,6 +812,7 @@ class WorkflowRunStore(Protocol):
         *,
         binding: GenerationBinding | None = None,
         concept: ConceptRegistrationV1 | None = None,
+        direction: PanelDirectionRegistrationV1 | None = None,
     ) -> None: ...
 
 
@@ -838,6 +971,114 @@ class ContinuityStore(Protocol):
     def has_publication(self, run_id: UUID) -> bool: ...
 
 
+@dataclass(frozen=True, slots=True)
+class PanelDirectionRegistrationV1:
+    """Immutable verified seeds registered atomically with one direction run."""
+
+    seeds: tuple[DirectionPageSeedV1, ...]
+    redirect_note: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.seeds:
+            raise InvalidDataError("direction registration is empty")
+        if [seed.page_number for seed in self.seeds] != list(range(1, len(self.seeds) + 1)):
+            raise InvalidDataError("direction seeds are unordered")
+        if self.redirect_note is not None and (
+            not self.redirect_note.strip() or len(self.redirect_note) > 512
+        ):
+            raise InvalidDataError("direction redirect note is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedDirection:
+    """Immutable direction manifest, its ordered pages, and verified linkage."""
+
+    direction_id: str
+    schema_version: int
+    effect_key: str
+    run_id: UUID
+    manifest: PanelDirectionManifestV1
+    manifest_payload: bytes
+    pages: tuple[PageDirectionV1, ...]
+    page_payloads: tuple[bytes, ...]
+
+    def __post_init__(self) -> None:
+        canonical_uuid(self.run_id)
+        if not _SHA256.fullmatch(self.effect_key):
+            raise InvalidDataError("direction effect key is invalid")
+        if self.schema_version != PANEL_DIRECTION_SCHEMA_VERSION:
+            raise InvalidDataError("direction schema version is unsupported")
+        if manifest_digest(self.manifest_payload) != self.direction_id:
+            raise InvalidDataError("direction digest does not match its manifest")
+        if len(self.pages) != len(self.page_payloads):
+            raise InvalidDataError("direction pages and payloads do not match")
+        for page, payload, ref in zip(
+            self.pages, self.page_payloads, self.manifest.pages, strict=True
+        ):
+            if page.page_number != ref.page_number:
+                raise InvalidDataError("direction page order does not match the manifest")
+            if page_direction_digest(payload) != ref.page_sha256:
+                raise InvalidDataError("direction page digest does not match the manifest")
+            if len(payload) > MAX_PAGE_DIRECTION_BYTES:
+                raise InvalidDataError("direction page is too large")
+
+    def page(self, page_number: int) -> PageDirectionV1:
+        for page in self.pages:
+            if page.page_number == page_number:
+                return page
+        raise InvalidDataError("direction page is unknown")
+
+
+class PanelDirectionStore(Protocol):
+    """Immutable seed, page, manifest, and run-link storage."""
+
+    def register(
+        self, run_id: UUID, registration: PanelDirectionRegistrationV1
+    ) -> PanelDirectionRegistrationV1: ...
+
+    def get_seed(self, run_id: UUID, page_number: int) -> DirectionPageSeedV1: ...
+
+    def get_redirect_note(self, run_id: UUID) -> str | None: ...
+
+    def publish(
+        self,
+        run_id: UUID,
+        effect_key: str,
+        manifest: PanelDirectionManifestV1,
+        pages: tuple[PageDirectionV1, ...],
+    ) -> PublishedDirection: ...
+
+    def get_for_run(self, run_id: UUID) -> PublishedDirection | None: ...
+
+    def get_pending_for_run(self, run_id: UUID) -> PublishedDirection | None: ...
+
+    def get_by_id(self, direction_id: str) -> PublishedDirection: ...
+
+    def has_publication(self, run_id: UUID) -> bool: ...
+
+
+def make_page_refs(
+    seeds: tuple[DirectionPageSeedV1, ...],
+    pages: tuple[PageDirectionV1, ...],
+) -> tuple[PageRefV1, ...]:
+    """Derive ordered manifest refs from verified seeds and pages."""
+
+    if len(seeds) != len(pages):
+        raise InvalidDataError("direction pages do not cover their seeds")
+    refs: list[PageRefV1] = []
+    for seed, page in zip(seeds, pages, strict=True):
+        if seed.page_number != page.page_number:
+            raise InvalidDataError("direction page seed order is inconsistent")
+        refs.append(
+            PageRefV1(
+                page_number=page.page_number,
+                page_sha256=page_direction_digest(encode_page_direction(page)),
+                seed_sha256=direction_seed_digest(encode_direction_seed(seed)),
+            )
+        )
+    return tuple(refs)
+
+
 ConceptPackageStage = Literal["brief", "candidates"]
 ConceptPackage = PlannedBriefV1 | CandidatePackageV1
 
@@ -911,6 +1152,7 @@ class WorkflowSessionPort(Protocol):
     generation_store: GenerationStore
     story_plan_store: StoryPlanStore
     continuity_store: ContinuityStore
+    direction_store: PanelDirectionStore
     concept_store: ConceptStore
     concept_media_cache: ConceptMediaCache
     checkpointer: object
@@ -922,6 +1164,11 @@ __all__ = [
     "EFFECT_SCHEMA_VERSION",
     "EffectReceipt",
     "CONTINUITY_RECIPE_REVISION",
+    "DIRECTION_CACHE_NAMESPACE",
+    "DIRECTION_EFFECT_BINDING_VERSION",
+    "DIRECTION_EFFECT_NAMESPACE",
+    "DIRECTION_RECIPE_REVISION",
+    "GENERATION_DIRECTION_STORAGE_VERSION",
     "GENERATION_CONTINUITY_STORAGE_VERSION",
     "GENERATION_LEDGER_STORAGE_VERSION",
     "GENERATION_METRICS_STORAGE_VERSION",
@@ -938,8 +1185,13 @@ __all__ = [
     "GenerationUnitRecord",
     "ContinuityRunInputs",
     "ConceptRunInputsV1",
+    "DirectionRunInputsV1",
+    "DirectionSeedRefV1",
     "ContinuityStore",
     "PublishedContinuity",
+    "PublishedDirection",
+    "PanelDirectionRegistrationV1",
+    "PanelDirectionStore",
     "MAX_EFFECT_PAYLOAD_BYTES",
     "MAX_STORY_PLAN_ARTIFACT_BYTES",
     "MAX_UNIT_FINDINGS",
@@ -967,7 +1219,9 @@ __all__ = [
     "canonical_json_bytes",
     "compute_effect_key",
     "compute_story_plan_unit_effect_key",
+    "compute_direction_unit_effect_key",
     "decode_payload",
     "derive_artifact_id",
     "identity_payload",
+    "make_page_refs",
 ]

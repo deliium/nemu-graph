@@ -1209,3 +1209,223 @@ def materialize_continuity_document(template, plan, plan_id: str):
         event_id = int(fact["event_id"])
         fact["event_sha256"] = plan.events[event_id - 1].sha256
     return document
+
+
+DIRECTION_CONTINUITY_RUN_ID = UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+
+
+def direction_reply_for_seed(seed, *, combine: bool = True) -> dict[str, object]:
+    """Build one compliant alias-only creative reply for a verified page seed."""
+
+    from nemu_graph.services.panel_direction import direction_payload
+
+    return direction_reply_for_payload(
+        direction_payload(seed),
+        page_number=seed.page_number,
+        page_count=seed.page_count,
+        reveal_event_ids=seed.reveal_event_ids,
+        combine=combine,
+    )
+
+
+def direction_reply_for_payload(
+    payload,
+    *,
+    page_number: int,
+    page_count: int,
+    reveal_event_ids,
+    combine: bool = True,
+) -> dict[str, object]:
+    """Build one compliant reply from a bounded stage payload."""
+
+    beats = payload["beats"]
+    texts = payload["text"]
+    segments = payload["segments"]
+    assert isinstance(beats, list) and isinstance(texts, list) and isinstance(segments, list)
+    aliases = [beat["a"] for beat in beats]
+    beat_by_alias = {beat["a"]: beat for beat in beats}
+    segments_by_beat: dict[int, list[dict[str, object]]] = {}
+    for segment in segments:
+        segments_by_beat.setdefault(int(segment["b"]), []).append(segment)
+    for items in segments_by_beat.values():
+        items.sort(key=lambda item: int(item["a"]))
+
+    def beat_scenes(alias: int) -> set[str]:
+        return {str(item["c"]) for item in segments_by_beat.get(alias, [])}
+
+    groups: list[list[int]] = []
+    for alias in aliases:
+        scenes = beat_scenes(alias)
+        if combine and groups:
+            previous = groups[-1][-1]
+            if beat_scenes(previous) == scenes and len(scenes) == 1:
+                groups[-1].append(alias)
+                continue
+        groups.append([alias])
+    panels: list[dict[str, object]] = []
+    consumed: set[int] = set()
+    for index, group in enumerate(groups):
+        events = {
+            event_id
+            for alias in group
+            for event_id in beat_by_alias[alias]["e"]
+        }
+        allocations = [
+            text
+            for text in texts
+            if text["e"] in events and text["a"] not in consumed
+        ]
+        for text in allocations:
+            consumed.add(text["a"])
+        regions = [["f", "u"]]
+        for text in allocations:
+            regions.append([text["k"], "a"])
+        segment = segments_by_beat[group[0]][0]
+        subject_aliases = list(segment["u"])
+        blocking = []
+        for position, alias in enumerate(subject_aliases[:2]):
+            if len(subject_aliases) > 1:
+                lane = "left" if position == 0 else "right"
+            else:
+                lane = "center"
+            blocking.append([alias, lane, "middle"])
+        eyelines = []
+        if len(blocking) == 2:
+            eyelines = [
+                [blocking[0][0], "r", blocking[1][0]],
+                [blocking[1][0], "l", blocking[0][0]],
+            ]
+        elif len(blocking) == 1:
+            eyelines = [[blocking[0][0], "o", None]]
+        scenes = {scene for alias in group for scene in beat_scenes(alias)}
+        previous_scenes = (
+            set()
+            if not panels
+            else {
+                scene
+                for alias in groups[index - 1]
+                for scene in beat_scenes(alias)
+            }
+        )
+        axis = "establish" if index == 0 else (
+            "maintain" if scenes == previous_scenes else "reset"
+        )
+        if len(group) == 1 and len(beat_scenes(group[0])) > 1:
+            axis = "reset"
+        incoming = "start" if page_number == 1 else "page_turn"
+        if index:
+            incoming = "moment" if scenes == previous_scenes else "scene"
+        panels.append(
+            {
+                "b": group,
+                "s": segment["a"],
+                "r": "story",
+                "f": "medium" if index % 2 == 0 else "wide",
+                "a": "eye_level" if index % 2 == 0 else "low",
+                "c": blocking,
+                "e": eyelines,
+                "x": "A quiet beat with readable action.",
+                "m": "restrained tension",
+                "h": "high" if index == 0 else "normal",
+                "p": "quick" if index % 2 else "steady",
+                "t": incoming,
+                "i": axis,
+                "o": (
+                    "hold"
+                    if index == len(groups) - 1 and page_number < page_count
+                    else "none"
+                ),
+                "v": "reveal" if index == 0 and reveal_event_ids else "none",
+                "l": [
+                    [text["a"], position + 2]
+                    for position, text in enumerate(allocations)
+                ],
+                "g": regions,
+            }
+        )
+    if len(groups) > 1:
+        panels.insert(
+            1,
+            {
+                "b": [groups[0][-1]],
+                "s": segments_by_beat[groups[0][-1]][0]["a"],
+                "r": "reaction",
+                "f": "close",
+                "a": "high",
+                "c": [],
+                "e": [],
+                "x": "A held reaction.",
+                "m": "restrained tension",
+                "h": "low",
+                "p": "hold",
+                "t": "moment",
+                "i": "neutral",
+                "o": "none",
+                "v": "none",
+                "l": [],
+                "g": [["f", "a"]],
+            },
+        )
+    return {"schema_version": 1, "b": panels}
+
+
+def publish_direction_context_fixture(
+    tmp_path: Path, fixture: str = "chapter-story-plan.md"
+):
+    """Publish plan and continuity fixtures through the real verified routes."""
+
+    import json as _json
+
+    from nemu_graph.domain.continuity import decode_continuity_input
+    from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+    from nemu_graph.repositories.sqlite import SQLiteProjectStore
+    from nemu_graph.services.workflow_runs import StartWorkflow
+    from nemu_graph.transport.workflow_runtime import (
+        build_continuity_run_inputs,
+        open_workflow_service,
+        read_continuity,
+        read_story_plan,
+    )
+
+    workspace, revision_id, plan_result, plan_run_id = publish_story_plan_fixture(
+        tmp_path, fixture
+    )
+    document = materialize_continuity_document(
+        continuity_template(), plan_result.plan, plan_result.plan_id
+    )
+    path = workspace.root / "scripts" / "chapter-continuity.json"
+    path.write_bytes(_json.dumps(document, ensure_ascii=False).encode("utf-8"))
+    inputs = build_continuity_run_inputs(
+        workspace.root,
+        story_plan_run_id=plan_run_id,
+        continuity_input_path="scripts/chapter-continuity.json",
+    )
+    service = open_workflow_service(workspace.root)
+    status = service.start(
+        StartWorkflow(
+            run_id=DIRECTION_CONTINUITY_RUN_ID,
+            project_id=PROJECT_ID,
+            chapter_id=CHAPTER_ID,
+            revision_id=revision_id,
+            generation_mode="visual-continuity",
+            continuity=inputs,
+        ),
+        continuity_input_path="scripts/chapter-continuity.json",
+    )
+    if status.status != "completed":
+        raise AssertionError("continuity fixture did not complete")
+    reader = SQLiteProjectStore.open_existing(workspace, FilesystemArtifactStore(workspace))
+    revision = reader.load_project_revision(revision_id)
+    plan = read_story_plan(workspace.root, run_id=plan_run_id).plan
+    continuity = read_continuity(workspace.root, run_id=DIRECTION_CONTINUITY_RUN_ID)
+    return {
+        "workspace": workspace,
+        "revision": revision,
+        "plan": plan,
+        "plan_id": read_story_plan(workspace.root, run_id=plan_run_id).plan_id,
+        "continuity": continuity.artifact,
+        "continuity_id": continuity.continuity_id,
+        "raw": path.read_bytes(),
+        "document": decode_continuity_input(path.read_bytes()),
+        "plan_run_id": plan_run_id,
+    }

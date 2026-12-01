@@ -57,6 +57,7 @@ class WorkflowState(TypedDict, total=False):
     outcome: WorkflowOutcome
     error_code: str | None
     continuity_binding_sha256: str | None
+    direction_binding_sha256: str | None
     concept_binding_sha256: str
     concept_round: int
     concept_packages: dict[str, str]
@@ -101,6 +102,23 @@ def continuity_binding_digest(request: StartWorkflow) -> str | None:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
+def direction_binding_digest(request: StartWorkflow) -> str | None:
+    """Derive the checkpoint-safe selector digest for a direction run."""
+
+    inputs = request.direction
+    if request.generation_mode != "panel-direction" or inputs is None:
+        return None
+    payload = {
+        "schema_version": 1,
+        "run_id": str(request.run_id),
+        "project_id": str(request.project_id),
+        "chapter_id": str(request.chapter_id),
+        "revision_id": str(request.revision_id),
+        "direction": inputs.model_dump(mode="json"),
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
 def initial_stage_statuses(request: StartWorkflow) -> dict[Stage, StageStatus]:
     if request.concept is not None:
         return dict.fromkeys(CONCEPT_STAGES, "pending")
@@ -110,6 +128,12 @@ def initial_stage_statuses(request: StartWorkflow) -> dict[Stage, StageStatus]:
             statuses[stage] = "skipped"
         statuses["load"] = "pending"
         statuses["continuity"] = "pending"
+        return statuses
+    if request.generation_mode == "panel-direction":
+        for stage in STAGES:
+            statuses[stage] = "skipped"
+        statuses["load"] = "pending"
+        statuses["direction"] = "pending"
         return statuses
     if not request.develop_concept:
         statuses["concept"] = "skipped"
@@ -155,6 +179,9 @@ def initialize_state(request: StartWorkflow) -> WorkflowState:
     digest = continuity_binding_digest(request)
     if digest is not None:
         state["continuity_binding_sha256"] = digest
+    direction_digest = direction_binding_digest(request)
+    if direction_digest is not None:
+        state["direction_binding_sha256"] = direction_digest
     if request.concept is not None:
         state["concept_binding_sha256"] = concept_binding_digest(request)
         state["concept_round"] = 0
@@ -227,6 +254,18 @@ def validate_state_shape(state: WorkflowState) -> None:
             raise ValueError("concept checkpoint fields are invalid")
     elif any(key.startswith("concept_") for key in state):
         raise ValueError("unexpected concept checkpoint fields")
+    if "direction_binding_sha256" in state:
+        if (
+            not _sha(state["direction_binding_sha256"])
+            or state.get("concept_binding_sha256") is not None
+            or state.get("continuity_binding_sha256") is not None
+            or set(state.get("artifact_refs", {})) - {"direction"}
+            or any(
+                value not in {"pending", "done", "skipped", "failed", "rejected"}
+                for value in statuses.values()
+            )
+        ):
+            raise ValueError("direction checkpoint fields are invalid")
     outcome = state.get("outcome")
     if outcome not in ("running", "completed", "rejected", "failed"):
         raise ValueError("checkpoint outcome is invalid")

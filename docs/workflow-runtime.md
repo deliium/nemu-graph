@@ -745,6 +745,106 @@ sheets, a prop/style sample, a review decision, and a future editor board
 example. The PNGs are synthetic fixtures, not artwork. The layout and recipe are
 documented in [Project Format](project-format.md#concept-and-visual-development-artifacts).
 
+## Panel direction (v1-08)
+
+`panel-direction` is an opt-in, checkpointed creative recipe that turns one
+published StoryPlan plus one published continuity artifact into typed,
+renderer-neutral page directions. It runs `load → direction → END`; every other
+stage is `skipped`. The creative model chooses only shot scale, camera angle,
+blocking, eyelines, action clarity, emotional intent, emphasis, pacing,
+transitions, page-turn hooks, and semantic text reservations. It never returns
+renderer prompts, identifiers, exact dialogue, geometry, image bytes, or design
+references.
+
+```sh
+nemu workflow direction-start --project-root ./project --run-id <uuid> \
+  --continuity-run-id <uuid> --script-input scripts/chapter.md \
+  --continuity-input scripts/chapter-continuity.json \
+  [--visual-revision-id <uuid>] [--retry-budget 0..3] [--env-file .env]
+nemu workflow direction-redirect --project-root ./project --run-id <uuid> \
+  --parent-direction-id <sha256> --page <n> --note "TEXT"
+nemu workflow direction --project-root ./project \
+  (--run-id <uuid> | --direction-id <sha256>) [--page <n>]
+```
+
+`direction-start` verifies the StoryPlan source bytes, the continuity artifact
+and its exact evidence bytes, and the visual revision (the continuity base or an
+attested approval-only descendant). It then builds one immutable seed per plan
+page and registers the run, binding, and seeds atomically. Initial direction
+dispatches one bounded creative unit per page in RTL page order and publishes
+nothing until every page validates. Each page is addressed by the SHA-256 of its
+canonical bytes; the ordered chapter manifest is addressed by its own digest,
+which is the direction ID.
+
+A page seed carries ordered beats and scene intersections, verbatim source
+excerpts, the page text ledger, one-based character/location aliases, exact
+beat-end continuity captures, one depicted segment per beat/scene capture, and
+approval-only design evidence. Each segment exposes its stable one-based alias,
+visible character aliases, confirmed location, and exact per-segment design
+fallbacks. Exact dialogue and `SFX`/`Narrator` markers are preserved from the
+StoryPlan; text is never rewritten or inferred from prose. Missing approvals fall
+back per slot to exact catalog descriptions, continuity declarations, or source
+excerpts. Approved style rules are the only source of renderer negative prompts
+later. New seeds and pages use schema `2`; canonical schema-`1` seeds and pages
+still decode and re-encode byte-identically.
+
+The model returns alias-only JSON using a compact short-key schema. Deterministic
+validation flattens story-panel beats to the page's exact ordered list, requires
+one depicted segment belonging to a covered beat, and rejects staging characters
+who are absent from that segment. It allows silent/reaction panels only as
+one-adjacent-beat echoes, checks text aliases against source events and distinct
+regions, and rejects unsupported characters, missing target blocking,
+contradictory eyelines, reversal of an established left/center/right baseline
+(including after a character goes offscreen), unmotivated axis flips, misplaced
+reveals, and illegal page turns. A neutral panel followed by an in-scene reset is
+the supported way to change the axis. Invalid replies consume the gateway's
+bounded repair credits; a failed later page leaves the run failed with no
+partially readable direction.
+
+`direction-redirect` verifies one published parent manifest and its selected
+page, then recomputes only that page against the parent's immutable seed and a
+bounded artist note. Sibling page bytes, panel IDs, text, and continuity are
+inherited from the verified parent manifest; the parent and every earlier
+direction stay readable. A child manifest records its parent and redirected
+page. Repeating the same command with the same parent, page, and note replays
+without dispatch; a changed note or page on the same run is
+`workflow_conflict`. An inherited page can be redirected again from the child.
+A canonical schema-`1` parent seed is redirectable only when its stored captures
+supply exact segment evidence; otherwise the command fails as `invalid_data`.
+
+`direction` and `--page` read back a manifest or page from
+`.nemu/workflow-effects.sqlite3` without a provider, checkpoint, original script,
+or continuity input. Public reads require a verified receipt: a known pending
+link returns `direction_not_ready`, an unknown content ID is `not_found`, and a
+receipt with missing or mismatched backing is `storage_error`. A content ID with
+several run links selects the first receipt-backed link in canonical UUID order
+and skips still-pending links. Redirection uses that same selected link as its
+seed source. Read-only lookups never migrate an old effects database.
+Redirection never rebases approvals: refreshing pinned visual evidence is a new
+`direction-start` run.
+
+Direction effects use the same gateway, cache, attempt ledger, retry budget,
+usage report, and no-resend policy as earlier structured stages. Every selected
+page is preflighted before the first paid call. Provider input and output
+ceilings are enforced with 256 input tokens reserved for a repair hint; the
+compact wire schema keeps the checked-in chapter inside the default `4096`/`1024`
+policy. If input still does not fit, deterministic reduction sheds beat excerpts
+and optional textual guidance from the end in stable order, but never drops the
+alias tables, required text, segment eligibility, approved style rules, or turn
+constraints. A still-oversized mandatory projection fails as
+`generation_input_too_large` rather than dropping required evidence. A repeated
+`direction-start` verifies pinned continuity-run, script, evidence, and visual
+revision selectors before rebuilding seeds; identical bytes moved to another
+owned path replay, while changed inputs are `workflow_conflict` and missing
+files keep the owned-input error mapping. `resume --continue` uses the stored
+seed data and pinned policy without the original files; a changed provider
+backend is rejected before any new paid call. Logs are content-free:
+`direction_context_bound`, `direction_unit_dispatched`,
+`direction_unit_recovered`, `direction_page_validated`, `direction_published`,
+and `direction_page_redirected` carry only run/stage/status/artifact fields.
+There is no image generation, geometric layout, composition, or editor write in
+this recipe.
+
 ## Version matrix
 
 Verified locally with the repository's two test environments:

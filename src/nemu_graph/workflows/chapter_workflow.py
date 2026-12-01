@@ -90,6 +90,13 @@ def _continuity_recipe_route(state: WorkflowState) -> str:
     return END
 
 
+def _direction_recipe_route(state: WorkflowState) -> str:
+    status = _stage_status(state, "direction")
+    if status == "retry_pending":
+        return "direction"
+    return END
+
+
 def _approval_route(state: WorkflowState) -> str:
     status = _stage_status(state, "concept_approval")
     if status == "retry_pending":
@@ -124,6 +131,7 @@ _ROUTE_MAPS: dict[str, dict[Hashable, str]] = {
         "load": "load",
         "script_parse": "script_parse",
         "continuity": "continuity",
+        "direction": "direction",
         END: END,
     },
     "script_parse": {
@@ -178,8 +186,12 @@ def build_chapter_graph(deps: StageDeps, checkpointer: object) -> object:
     graph.add_edge(START, "load")
 
     visual_continuity = deps.request.generation_mode == "visual-continuity"
+    panel_direction = deps.request.generation_mode == "panel-direction"
     routes: dict[str, Route] = {
-        "load": _simple_route("load", "continuity" if visual_continuity else "script_parse"),
+        "load": _simple_route(
+            "load",
+            "continuity" if visual_continuity else ("direction" if panel_direction else "script_parse"),
+        ),
         "script_parse": _simple_route("script_parse", "narrative_plan"),
         "narrative_plan": (
             _guarded(_narrative_plan_route)
@@ -191,7 +203,11 @@ def build_chapter_graph(deps: StageDeps, checkpointer: object) -> object:
         ),
         "concept": _guarded(_concept_route),
         "concept_approval": _guarded(_approval_route),
-        "direction": _simple_route("direction", "layout"),
+        "direction": (
+            _guarded(_direction_recipe_route)
+            if panel_direction
+            else _simple_route("direction", "layout")
+        ),
         "layout": _guarded(_layout_route),
         "render": _simple_route("render", "compose"),
         "compose": _simple_route("compose", "review"),

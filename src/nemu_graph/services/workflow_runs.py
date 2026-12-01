@@ -25,8 +25,9 @@ from nemu_graph.domain.continuity import (
     ContinuityArtifactV1,
 )
 from nemu_graph.domain.execution import CancellationToken
+from nemu_graph.domain.panel_direction import PageDirectionV1, PanelDirectionManifestV1
 from nemu_graph.domain.story_plan import StoryPlan, StoryPlanOptions
-from nemu_graph.domain.values import FrozenDomainModel, Sha256, VersionRef
+from nemu_graph.domain.values import FrozenDomainModel, PositiveInt, Sha256, VersionRef
 from nemu_graph.domain.visual_bible import (
     ConceptTrack,
     ConceptVersion,
@@ -63,10 +64,15 @@ StageStatus = Literal["pending", "done", "skipped", "retry_pending", "failed", "
 RunStatus = Literal["ready", "interrupted", "recoverable", "completed", "rejected", "failed"]
 WorkflowMode = Literal["structural", "comfyui"]
 GenerationMode = Literal[
-    "offline", "structured", "story-plan", "visual-continuity", "visual-development"
+    "offline",
+    "structured",
+    "story-plan",
+    "visual-continuity",
+    "visual-development",
+    "panel-direction",
 ]
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-StoryPlanUnitKind = Literal["segmentation", "scene"]
+StoryPlanUnitKind = Literal["segmentation", "scene", "direction_page"]
 ApprovalDecision = Literal["approve", "reject"]
 UsageDisposition = Literal[
     "unavailable",
@@ -200,6 +206,61 @@ class ConceptRunInputsV1(FrozenDomainModel):
 
 
 @dataclass(frozen=True, slots=True)
+class DirectionSeedRefV1:
+    """One one-based page reference to an immutable registered seed digest."""
+
+    page_number: int
+    seed_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.page_number) is not int or self.page_number < 1:
+            raise InvalidDataError("direction page number is invalid")
+        if not isinstance(self.seed_sha256, str) or not _SHA256.fullmatch(self.seed_sha256):
+            raise InvalidDataError("direction seed digest is invalid")
+
+
+class DirectionRunInputsV1(FrozenDomainModel):
+    """Immutable selectors for one panel-direction recipe run."""
+
+    recipe_version: Literal[1] = 1
+    story_plan_id: Sha256
+    continuity_id: Sha256
+    visual_revision_id: UUID
+    seed_digests: tuple[DirectionSeedRefV1, ...] = Field(min_length=1, max_length=100)
+    parent_direction_id: Sha256 | None = None
+    redirected_page_number: PositiveInt | None = None
+    redirect_input_digest: Sha256 | None = None
+    continuity_run_id: UUID | None = None
+    script_sha256: Sha256 | None = None
+    continuity_input_sha256: Sha256 | None = None
+
+    @model_validator(mode="after")
+    def _selectors_are_consistent(self) -> DirectionRunInputsV1:
+        pages = [item.page_number for item in self.seed_digests]
+        if pages != list(range(1, len(pages) + 1)):
+            raise ValueError("direction: seed_order")
+        redirect_fields = (
+            self.parent_direction_id,
+            self.redirected_page_number,
+            self.redirect_input_digest,
+        )
+        if any(item is None for item in redirect_fields) and not all(
+            item is None for item in redirect_fields
+        ):
+            raise ValueError("direction: redirect_pairing")
+        if self.redirected_page_number is not None and self.redirected_page_number > len(pages):
+            raise ValueError("direction: redirected_page")
+        pinned = (
+            self.continuity_run_id,
+            self.script_sha256,
+            self.continuity_input_sha256,
+        )
+        if any(item is None for item in pinned) and not all(item is None for item in pinned):
+            raise ValueError("direction: pinned_inputs")
+        return self
+
+
+@dataclass(frozen=True, slots=True)
 class StartWorkflow:
     """Immutable caller inputs for one chapter run."""
 
@@ -215,6 +276,7 @@ class StartWorkflow:
     story_options: StoryPlanOptions | None = None
     continuity: ContinuityRunInputs | None = None
     concept: ConceptRunInputsV1 | None = None
+    direction: DirectionRunInputsV1 | None = None
 
     def __post_init__(self) -> None:
         for name in ("run_id", "project_id", "chapter_id", "revision_id"):
@@ -227,6 +289,7 @@ class StartWorkflow:
             "story-plan",
             "visual-continuity",
             "visual-development",
+            "panel-direction",
         ):
             raise InvalidDataError("generation mode is invalid")
         if type(self.develop_concept) is not bool:
@@ -266,6 +329,15 @@ class StartWorkflow:
                 raise InvalidDataError("visual development inputs are required")
         elif self.concept is not None:
             raise InvalidDataError("visual development inputs require the visual-development mode")
+        if self.generation_mode == "panel-direction":
+            if self.mode != "structural":
+                raise InvalidDataError("panel direction requires structural composition")
+            if self.develop_concept or self.require_concept_approval:
+                raise InvalidDataError("panel direction forbids concept selectors")
+            if not isinstance(self.direction, DirectionRunInputsV1):
+                raise InvalidDataError("panel direction inputs are required")
+        elif self.direction is not None:
+            raise InvalidDataError("panel direction inputs require the panel-direction mode")
 
 
 @dataclass(frozen=True, slots=True)
@@ -564,6 +636,27 @@ class ContinuityResult:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class DirectionResult:
+    """One verified direction manifest, optionally with one selected page."""
+
+    direction_id: str
+    manifest: PanelDirectionManifestV1
+    page: PageDirectionV1 | None = None
+    page_sha256: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "direction_id": self.direction_id,
+            "manifest": self.manifest.model_dump(mode="json"),
+        }
+        if self.page is not None:
+            payload["page_number"] = self.page.page_number
+            payload["page_sha256"] = self.page_sha256
+            payload["page"] = self.page.model_dump(mode="json")
+        return payload
+
+
 class WorkflowRunService(Protocol):
     """Reusable in-process service surface for callers such as the CLI."""
 
@@ -574,6 +667,7 @@ class WorkflowRunService(Protocol):
         script_path: str | None = None,
         continuity_input_path: str | None = None,
         concept_registration: ConceptRegistrationV1 | None = None,
+        direction_registration: object | None = None,
         cancellation: CancellationToken | None = None,
     ) -> WorkflowStatus: ...
 
@@ -615,6 +709,14 @@ class WorkflowRunService(Protocol):
         run_id: UUID,
     ) -> ContinuityResult: ...
 
+    def direction(
+        self,
+        *,
+        run_id: UUID | None = None,
+        direction_id: str | None = None,
+        page: int | None = None,
+    ) -> DirectionResult: ...
+
 
 __all__ = [
     "ApprovalDecision",
@@ -628,6 +730,9 @@ __all__ = [
     "ContinuityResult",
     "ContinuityRunInputs",
     "ARTIFACT_STAGES",
+    "DirectionResult",
+    "DirectionRunInputsV1",
+    "DirectionSeedRefV1",
     "GenerationMode",
     "MAX_HISTORY_LIMIT",
     "MAX_RETRY_BUDGET",
