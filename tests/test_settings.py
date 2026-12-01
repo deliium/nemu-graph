@@ -130,13 +130,22 @@ def test_unknown_dotenv_key_is_rejected_without_echoing_values(tmp_path: Path) -
     assert "super-secret-value" not in message
 
 
-def test_deferred_renderer_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_comfyui_renderer_is_accepted_without_instantiating_a_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("NEMU_RENDER_BACKEND", "comfyui")
 
-    with pytest.raises(ConfigError) as excinfo:
-        load_settings()
+    settings = load_settings()
 
-    assert "render_backend" in str(excinfo.value)
+    assert settings.render_backend == "comfyui"
+    assert settings.comfyui_base_url == "http://127.0.0.1:8188"
+
+
+def test_comfyui_base_url_must_be_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMU_COMFYUI_BASE_URL", "https://example.com:8188")
+
+    with pytest.raises(ConfigError):
+        load_settings()
 
 
 def test_unused_fields_are_still_type_validated(monkeypatch: pytest.MonkeyPatch) -> None:

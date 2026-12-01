@@ -238,3 +238,48 @@ class StoryPlanFailedError(NemuError):
         self.failure_code = error_code
         self.findings = findings
         self.code = error_code
+
+
+class RenderUnavailableError(NemuError):
+    """Rendering is disabled or its optional local configuration is unusable."""
+
+    code = "render_unavailable"
+
+    def __init__(self) -> None:
+        super().__init__("render backend is unavailable; use structural-nemu")
+
+
+class RenderRejectedError(NemuError):
+    """The local renderer definitively rejected a submitted workflow."""
+
+    code = "render_rejected"
+
+    def __init__(self) -> None:
+        super().__init__("render request was rejected")
+
+
+class RenderFailedError(NemuError):
+    """A submitted render job failed before it produced a valid draft."""
+
+    code = "render_failed"
+
+    def __init__(self) -> None:
+        super().__init__("render job failed")
+
+
+class RenderUnresolvedError(NemuError):
+    """A submitted render job has no confirmed terminal observation."""
+
+    code = "render_unresolved"
+
+    def __init__(self) -> None:
+        super().__init__("render job is unresolved; inspect status and resume")
+
+
+class RenderCancelUnsupportedError(NemuError):
+    """The backend cannot acknowledge the targeted cancellation action."""
+
+    code = "render_cancel_unsupported"
+
+    def __init__(self) -> None:
+        super().__init__("render cancellation is not supported by the backend")

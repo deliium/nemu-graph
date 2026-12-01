@@ -10,6 +10,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     Field,
@@ -26,7 +27,8 @@ from nemu_graph.errors import ConfigError
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LLMProviderName = Literal["disabled", "deepseek"]
-RenderBackendName = Literal["disabled"]
+RenderBackendName = Literal["disabled", "comfyui"]
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 _URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
 
@@ -47,6 +49,11 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = Field(default="deepseek-chat", min_length=1)
     render_backend: RenderBackendName = "disabled"
+    comfyui_base_url: str = "http://127.0.0.1:8188"
+    render_connect_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
+    render_request_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    render_poll_interval_seconds: float = Field(default=1.0, gt=0, le=30)
+    render_total_wait_seconds: float = Field(default=120.0, gt=0, le=900)
     generation_input_token_ceiling: int = Field(default=4096, ge=512, le=32768)
     generation_output_token_ceiling: int = Field(default=1024, ge=64, le=8192)
     generation_stage_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
@@ -120,6 +127,27 @@ class Settings(BaseSettings):
         if not value.strip():
             raise ValueError("deepseek_model: blank")
         return value
+
+    @field_validator("comfyui_base_url")
+    @classmethod
+    def _validate_comfyui_base_url(cls, value: str) -> str:
+        parts = urlsplit(value)
+        if parts.scheme != "http":
+            raise ValueError("comfyui_base_url: http_required")
+        if parts.username or parts.password:
+            raise ValueError("comfyui_base_url: credentials_not_allowed")
+        if parts.hostname not in _LOOPBACK_HOSTS:
+            raise ValueError("comfyui_base_url: loopback_required")
+        if parts.path not in ("", "/") or parts.query or parts.fragment:
+            raise ValueError("comfyui_base_url: path_or_query_not_allowed")
+        try:
+            port = parts.port
+        except ValueError:
+            raise ValueError("comfyui_base_url: invalid_port") from None
+        if port is None or not 1 <= port <= 65535:
+            raise ValueError("comfyui_base_url: invalid_port")
+        host = f"[{parts.hostname}]" if ":" in (parts.hostname or "") else parts.hostname
+        return f"http://{host}:{port}"
 
     @model_validator(mode="after")
     def _validate_selected_provider(self) -> Settings:

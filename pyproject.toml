@@ -26,6 +26,10 @@ dev = [
     "ruff>=0.11,<1",
     "mypy>=1.15,<2",
 ]
+comfyui = [
+    "websockets>=13,<16",
+    "pillow>=10,<12",
+]
 
 [project.scripts]
 nemu = "nemu_graph.cli:main"
@@ -33,6 +37,9 @@ nemu = "nemu_graph.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["nemu_graph*"]
+
+[tool.setuptools.package-data]
+"nemu_graph.integrations.data" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

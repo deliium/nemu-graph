@@ -29,7 +29,7 @@ from nemu_graph.domain.values import (
 )
 from nemu_graph.errors import InvalidDataError, NotFoundError
 
-PANEL_PROMPT_TEMPLATE_VERSION = 1
+PANEL_PROMPT_TEMPLATE_VERSION = 2
 
 _SHOT_SCALE = {
     "establishing": "establishing shot",
@@ -179,19 +179,19 @@ def _design_lines(
     pins = [
         pin
         for pin in page.design_pins
-        if pin_digests
-        and pin.sha256 in pin_digests
-        or not pin_digests
-        and (pin.kind == "project_style" or pin.subject_id in relevant)
+        if (
+            pin.sha256 in pin_digests
+            if segment is not None
+            else (pin.kind == "project_style" or pin.subject_id in relevant)
+        )
     ]
     texts = [
         text
         for text in page.design_text
         if (
-            text_digests
-            and design_text_digest(text) in text_digests
-            or not text_digests
-            and (text.kind == "project_style" or text.subject_id in relevant)
+            design_text_digest(text) in text_digests
+            if segment is not None
+            else (text.kind == "project_style" or text.subject_id in relevant)
         )
         and not any(payload in text.text for payload in lettering)
     ]
@@ -240,8 +240,10 @@ def _drop_ambiguous(records: list[Any]) -> list[Any]:
     return [record for record in records if groups[(record.kind, record.subject_id)] == 1]
 
 
-def assemble_comfyui_panel_prompt(page: PageDirectionV1, panel_id: UUID) -> ComfyUIPanelPromptV1:
-    """Translate one validated panel into a stable ComfyUI prompt payload."""
+def assemble_comfyui_panel_prompt_fragments(
+    page: PageDirectionV1, panel_id: UUID
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[PanelPromptReferenceV1, ...]]:
+    """Return ordered positive/negative fragments before final joining."""
 
     panel = next((item for item in page.panels if item.id == panel_id), None)
     if panel is None:
@@ -260,16 +262,26 @@ def assemble_comfyui_panel_prompt(page: PageDirectionV1, panel_id: UUID) -> Comf
     ]
     design_positive, negative, references = _design_lines(page, panel)
     parts.extend(design_positive)
-    positive = ", ".join(part.strip() for part in parts if part.strip())
+    positive = tuple(part.strip() for part in parts if part.strip())
     if not positive:
         raise InvalidDataError("panel direction has no visual guidance")
+    return positive, tuple(negative), tuple(references)
+
+
+def assemble_comfyui_panel_prompt(page: PageDirectionV1, panel_id: UUID) -> ComfyUIPanelPromptV1:
+    """Translate one validated panel into a stable ComfyUI prompt payload."""
+
+    positive_parts, negative_parts, references = assemble_comfyui_panel_prompt_fragments(
+        page, panel_id
+    )
+    negative = ", ".join(negative_parts)
     return ComfyUIPanelPromptV1(
-        panel_id=panel.id,
+        panel_id=panel_id,
         prompt=VisualPrompt(
-            positive=positive,
-            negative=", ".join(negative) if negative else None,
+            positive=", ".join(positive_parts),
+            negative=negative if negative else None,
         ),
-        references=tuple(references),
+        references=references,
     )
 
 
@@ -278,4 +290,5 @@ __all__ = [
     "PANEL_PROMPT_TEMPLATE_VERSION",
     "PanelPromptReferenceV1",
     "assemble_comfyui_panel_prompt",
+    "assemble_comfyui_panel_prompt_fragments",
 ]

@@ -116,7 +116,21 @@ def test_prompt_order_lettering_and_fallback(tmp_path: Path) -> None:
 
 def test_approved_style_rules_drive_deterministic_negative(tmp_path: Path) -> None:
     page = _page(tmp_path)
-    styled = page.model_copy(update={"design_pins": (_style_pin(), *page.design_pins)})
+    style = _style_pin()
+    segments = tuple(
+        segment.model_copy(
+            update={
+                "design_pin_sha256": (*segment.design_pin_sha256, style.sha256),
+            }
+        )
+        for segment in page.segments
+    )
+    styled = page.model_copy(
+        update={
+            "design_pins": (style, *page.design_pins),
+            "segments": segments,
+        }
+    )
     prompt = assemble_comfyui_panel_prompt(styled, styled.panels[0].id)
     assert prompt.prompt.negative == "no gore, no blur"
     assert "clean ink lines" in prompt.prompt.positive
@@ -178,3 +192,26 @@ def test_prompt_uses_only_the_selected_segment_evidence(tmp_path: Path) -> None:
             assert reference.digest in segment.design_pin_sha256
     assert any(segment.location_name == "Bus stop" for segment in page.segments)
     assert any(segment.location_name == "Evening street" for segment in page.segments)
+
+
+def test_selected_segment_with_no_design_digests_stays_empty(tmp_path: Path) -> None:
+    page = _page(tmp_path, combine=False)
+    panel = next(item for item in page.panels if item.segment is not None)
+    empty = panel.segment
+    segments = tuple(
+        item.model_copy(update={"design_pin_sha256": (), "design_text_sha256": ()})
+        if item.alias == empty
+        else item
+        for item in page.segments
+    )
+    stripped = page.model_copy(update={"segments": segments})
+    prompt = assemble_comfyui_panel_prompt(stripped, panel.id)
+    assert prompt.references == ()
+    assert not any(
+        text.text.strip() in prompt.prompt.positive
+        for text in stripped.design_text
+        if text.text.strip()
+    )
+    for other in stripped.segments:
+        if other.alias != empty:
+            assert other.design_pin_sha256 or other.design_text_sha256

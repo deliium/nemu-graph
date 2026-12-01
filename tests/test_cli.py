@@ -66,7 +66,7 @@ def test_config_check_accepts_checked_in_example(tmp_path: Path) -> None:
 
 def test_config_check_rejects_invalid_configuration_without_leaking_values(tmp_path: Path) -> None:
     env = clean_environment()
-    env["NEMU_RENDER_BACKEND"] = "comfyui"
+    env["NEMU_RENDER_BACKEND"] = "unsupported"
 
     result = _run(["config-check"], tmp_path, env)
 
@@ -76,7 +76,7 @@ def test_config_check_rejects_invalid_configuration_without_leaking_values(tmp_p
     assert payload["event"] == "config_invalid"
     assert payload["error_code"] == "invalid_config"
     assert payload["command"] == "config-check"
-    assert "comfyui" not in result.stderr
+    assert "unsupported" not in result.stderr
     assert not (tmp_path / ".nemu").exists()
 
 

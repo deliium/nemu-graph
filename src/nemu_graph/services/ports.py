@@ -16,6 +16,15 @@ from nemu_graph.domain.concepts import ConceptApprovalPublication
 from nemu_graph.domain.editor_map import EditorMap
 from nemu_graph.domain.execution import ExecutionControl
 from nemu_graph.domain.project import Project
+from nemu_graph.domain.render_drafts import (
+    PreparedRenderInputV1,
+    RenderJobV1,
+    RenderManifestV1,
+    RenderParametersV1,
+    RenderProvenanceV1,
+    RenderReferenceV1,
+)
+from nemu_graph.domain.render_recipes import RenderRecipeV1
 from nemu_graph.domain.revision_bundle import ProjectRevision, ReviewDecision, Revision
 from nemu_graph.domain.revisions import (
     ArtifactKind,
@@ -154,6 +163,120 @@ class ContinuitySource:
 
 class RenderBackend(Protocol):
     def render(self, request: RenderRequest) -> RenderResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RenderOutputRef:
+    filename: str
+    subfolder: str
+    type: str = "output"
+
+
+@dataclass(frozen=True, slots=True)
+class RenderPreflight:
+    """Transient bound workflow after reference names are resolved."""
+
+    bound_workflow: dict[str, dict[str, object]]
+    workflow_sha256: str
+    endpoint_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class RenderSubmission:
+    accepted: bool
+    uncertain: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RenderObservation:
+    state: str
+    progress: int | None = None
+    output: RenderOutputRef | None = None
+
+
+class RenderJobBackend(Protocol):
+    """Durable, job-aware renderer capability used by the coordinator."""
+
+    async def preflight(
+        self,
+        prepared: PreparedRenderInputV1,
+        recipe: RenderRecipeV1,
+        prompt_id: UUID,
+    ) -> RenderPreflight: ...
+
+    async def submit(
+        self,
+        preflight: RenderPreflight,
+        prompt_id: UUID,
+        draft_id: UUID,
+    ) -> RenderSubmission: ...
+
+    async def observe(self, prompt_id: UUID) -> RenderObservation: ...
+
+    async def fetch_output(self, prompt_id: UUID, output: RenderOutputRef) -> bytes: ...
+
+    async def cancel(self, prompt_id: UUID) -> bool: ...
+
+
+class RenderJobStore(Protocol):
+    """Durable project-side draft ledger with compare-and-swap transitions."""
+
+    def get(self, draft_id: UUID) -> RenderJobV1 | None: ...
+
+    def reserve(
+        self,
+        *,
+        draft_id: UUID,
+        prompt_id: UUID,
+        parent_draft_id: UUID | None,
+        selector_fingerprint: str,
+        request_fingerprint: str,
+        provenance: RenderProvenanceV1,
+        parameters: RenderParametersV1,
+        references: tuple[RenderReferenceV1, ...],
+        endpoint_digest: str,
+    ) -> tuple[RenderJobV1, bool]: ...
+
+    def claim_dispatch(
+        self,
+        draft_id: UUID,
+        *,
+        expected_revision: int,
+        workflow_sha256: str,
+    ) -> RenderJobV1: ...
+
+    def record_observation(
+        self,
+        draft_id: UUID,
+        *,
+        expected_revision: int,
+        state: str,
+        last_code: str | None = None,
+    ) -> RenderJobV1: ...
+
+    def request_cancel(self, draft_id: UUID) -> RenderJobV1: ...
+
+    def acknowledge_cancel(self, draft_id: UUID, *, outcome: str) -> RenderJobV1: ...
+
+    def publish(
+        self,
+        draft_id: UUID,
+        *,
+        expected_revision: int,
+        manifest_id: str,
+        media_sha256: str,
+        expected_head: UUID | None,
+    ) -> RenderJobV1: ...
+
+
+class RenderArtifactStore(Protocol):
+    def stage_candidate(self, job: RenderJobV1, output_bytes: bytes) -> RenderManifestV1: ...
+
+    def verify_candidate(self, job: RenderJobV1) -> RenderManifestV1: ...
+
+    def read_published_manifest(self, job: RenderJobV1) -> RenderManifestV1: ...
+
+    def read_published_media(self, job: RenderJobV1, media_id: str) -> bytes: ...
 
 
 class ConceptMediaCache(Protocol):

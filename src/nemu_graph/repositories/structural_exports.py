@@ -23,7 +23,7 @@ from nemu_graph.domain.structural_nemu import (
     preset_geometry,
     structural_manifest_digest,
 )
-from nemu_graph.errors import InvalidDataError, StorageError
+from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
 from nemu_graph.repositories.workspace import Workspace, owned_path, publish_exclusive
 
 _BASE = "pages/exported/structural-nemu"
@@ -208,6 +208,26 @@ class StructuralExportRepository:
         manifest_id = structural_manifest_digest(payload)
         self._publish(f"{_MANIFESTS}/{manifest_id}.json", payload)
         return manifest_id
+
+    def read_page_layout(self, manifest_id: str, page_number: int) -> StructuralPageLayoutV1:
+        """Decode one verified page member addressed by the chapter manifest."""
+
+        manifest = self.read_manifest(manifest_id)
+        reference = next((page for page in manifest.pages if page.page_number == page_number), None)
+        if reference is None:
+            raise NotFoundError("structural page not found")
+        layout, svg_key, input_key = self._load_members(reference.layout_sha256)
+        if svg_key != reference.svg_sha256 or input_key != reference.input_sha256:
+            raise StorageError("structural manifest page binding is inconsistent")
+        if layout.page_id != reference.page_id:
+            raise StorageError("structural manifest page identity is inconsistent")
+        if layout.project_id != manifest.project_id or layout.chapter_id != manifest.chapter_id:
+            raise StorageError("structural manifest project binding is inconsistent")
+        if layout.page_number != page_number:
+            raise StorageError("structural manifest page number is inconsistent")
+        if layout.geometry != manifest.geometry or layout.preset != manifest.preset:
+            raise StorageError("structural manifest geometry is inconsistent")
+        return layout
 
     def read_manifest(self, manifest_id: str) -> StructuralManifestV1:
         key = _key(manifest_id)
