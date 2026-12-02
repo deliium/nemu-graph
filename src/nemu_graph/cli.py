@@ -19,6 +19,7 @@ from nemu_graph.errors import (
     GenerationInputError,
     InvalidDataError,
     NemuError,
+    PageExportError,
     ProviderCancelledError,
     StoryPlanFailedError,
     StoryPlanNotReadyError,
@@ -45,6 +46,7 @@ from nemu_graph.transport.workflow_runtime import (
     WorkflowStatus,
     WorkflowUsage,
     build_continuity_run_inputs,
+    export_pages,
     export_structural_nemu,
     open_workflow_service,
     publish_visual_context,
@@ -467,6 +469,20 @@ def _build_parser() -> argparse.ArgumentParser:
         default="WARNING",
         help="stderr log level for this command (default: WARNING)",
     )
+    page_export = subparsers.add_parser(
+        "page-export",
+        help="publish layered OpenRaster and PNG/PDF previews for published pages",
+    )
+    page_export.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    page_export.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
+    page_export.add_argument("--inputs", required=True, metavar="scripts/PATH.json")
+    page_export.add_argument("--page", type=int, default=None, metavar="N")
+    page_export.add_argument(
+        "--log-level",
+        choices=_LOG_LEVELS,
+        default="WARNING",
+        help="stderr log level for this command (default: WARNING)",
+    )
     _build_workflow_parser(subparsers)
     _build_render_parser(subparsers)
     return parser
@@ -537,6 +553,77 @@ def _structural_nemu(args: argparse.Namespace) -> int:
                 "manifest_id": result.manifest_id,
                 "manifest_path": result.manifest_path,
                 "page_count": len(result.manifest.pages),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _page_export_failure(error: PageExportError, log_level: str) -> int:
+    configure_logging(log_level)
+    exit_code = 2 if error.code in {"invalid_data", "not_found"} else 1
+    level = logging.WARNING if exit_code == 2 else logging.ERROR
+    _LOGGER.log(
+        level,
+        "page export command failed",
+        extra={
+            "event": "page_export_failed",
+            "command": "page-export",
+            "error_code": error.code,
+            "omitted_count": error.omitted_count,
+        },
+    )
+    print(
+        json.dumps(
+            {
+                "error_code": error.code,
+                "message": error.message,
+                "findings": list(error.findings),
+                "omitted_count": error.omitted_count,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        file=sys.stderr,
+    )
+    return exit_code
+
+
+def _page_export(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    if args.page is not None and (type(args.page) is not int or args.page < 1):
+        return _page_export_failure(
+            PageExportError("invalid_data", "page export selector is invalid"),
+            args.log_level,
+        )
+    try:
+        result = export_pages(
+            args.project_root,
+            structural_manifest_id=args.structural_manifest_id,
+            inputs_path=args.inputs,
+            page_number=args.page,
+        )
+    except PageExportError as error:
+        return _page_export_failure(error, args.log_level)
+    except NemuError as error:
+        return _page_export_failure(
+            PageExportError(error.code, error.message),
+            args.log_level,
+        )
+    except ValueError:
+        return _page_export_failure(
+            PageExportError("invalid_data", "page export request is invalid"),
+            args.log_level,
+        )
+    print(
+        json.dumps(
+            {
+                "export_id": result.export_id,
+                "manifest_path": result.manifest_path,
+                "page_count": result.page_count,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -1209,6 +1296,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _render(args)
     if args.command == "structural-nemu":
         return _structural_nemu(args)
+    if args.command == "page-export":
+        return _page_export(args)
 
     parser.error(f"unknown command: {args.command}")
     return 2

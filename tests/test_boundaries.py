@@ -30,6 +30,7 @@ ALLOWED: dict[str, set[str]] = {
         "integrations",
         "layout",
         "composition",
+        "export",
     },
     "cli": {"settings", "transport"},
     "__main__": {"cli"},

@@ -16,6 +16,7 @@ from nemu_graph.domain.assets import VisualPrompt
 from nemu_graph.domain.panel_direction import (
     DirectionAssetPinV1,
     DirectionBeatSnapshotV1,
+    DirectionDesignPinV1,
     DirectionSegmentV1,
     PageDirectionV1,
     PanelDirectionV1,
@@ -176,15 +177,7 @@ def _design_lines(
     negative: list[str] = []
     seen_avoid: set[str] = set()
     references: list[PanelPromptReferenceV1] = []
-    pins = [
-        pin
-        for pin in page.design_pins
-        if (
-            pin.sha256 in pin_digests
-            if segment is not None
-            else (pin.kind == "project_style" or pin.subject_id in relevant)
-        )
-    ]
+    pins = _selected_pins(page, panel, relevant=relevant, pin_digests=pin_digests)
     texts = [
         text
         for text in page.design_text
@@ -196,7 +189,6 @@ def _design_lines(
         and not any(payload in text.text for payload in lettering)
     ]
     if segment is None:
-        pins = _drop_ambiguous(pins)
         texts = _drop_ambiguous(texts)
     for pin in pins:
         for record in pin.records:
@@ -206,28 +198,70 @@ def _design_lines(
                 continue
             seen_avoid.add(rule)
             negative.append(rule)
-        references.append(
-            PanelPromptReferenceV1(
-                kind=pin.kind,
-                subject_id=pin.subject_id,
-                entry=pin.entry,
-                approval=pin.approval,
-                variant=pin.variant,
-                digest=pin.sha256,
-                assets=pin.assets,
-            )
-        )
+        references.append(_prompt_reference(pin))
     for text in texts:
         positive.append(text.text)
-    references.sort(
-        key=lambda item: (
-            item.kind,
-            "" if item.subject_id is None else str(item.subject_id),
-            str(item.entry.id),
-            item.entry.version,
-        )
-    )
+    references = sorted(references, key=_reference_order)
     return positive, negative, references
+
+
+def _selected_pins(
+    page: PageDirectionV1,
+    panel: PanelDirectionV1,
+    *,
+    relevant: set[UUID] | None = None,
+    pin_digests: set[str] | None = None,
+) -> list[DirectionDesignPinV1]:
+    segment = _selected_segment(page, panel)
+    subjects = _relevant_subjects(page, panel) if relevant is None else relevant
+    digests = (
+        set(segment.design_pin_sha256)
+        if segment is not None
+        else (set() if pin_digests is None else pin_digests)
+    )
+    pins = [
+        pin
+        for pin in page.design_pins
+        if (
+            pin.sha256 in digests
+            if segment is not None
+            else (pin.kind == "project_style" or pin.subject_id in subjects)
+        )
+    ]
+    return pins if segment is not None else _drop_ambiguous(pins)
+
+
+def _prompt_reference(pin: DirectionDesignPinV1) -> PanelPromptReferenceV1:
+    return PanelPromptReferenceV1(
+        kind=pin.kind,
+        subject_id=pin.subject_id,
+        entry=pin.entry,
+        approval=pin.approval,
+        variant=pin.variant,
+        digest=pin.sha256,
+        assets=pin.assets,
+    )
+
+
+def _reference_order(item: PanelPromptReferenceV1) -> tuple[str, str, str, int]:
+    return (
+        item.kind,
+        "" if item.subject_id is None else str(item.subject_id),
+        str(item.entry.id),
+        item.entry.version,
+    )
+
+
+def selected_design_references(
+    page: PageDirectionV1, panel_id: UUID
+) -> tuple[PanelPromptReferenceV1, ...]:
+    """Return the exact approved-design references one panel would render."""
+
+    panel = next((item for item in page.panels if item.id == panel_id), None)
+    if panel is None:
+        raise NotFoundError("panel is not part of the direction page")
+    pins = _selected_pins(page, panel)
+    return tuple(sorted((_prompt_reference(pin) for pin in pins), key=_reference_order))
 
 
 def _drop_ambiguous(records: list[Any]) -> list[Any]:
@@ -291,4 +325,5 @@ __all__ = [
     "PanelPromptReferenceV1",
     "assemble_comfyui_panel_prompt",
     "assemble_comfyui_panel_prompt_fragments",
+    "selected_design_references",
 ]

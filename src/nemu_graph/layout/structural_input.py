@@ -228,6 +228,28 @@ def _project_page(
     )
 
 
+def project_structural_page(
+    *,
+    manifest: PanelDirectionManifestV1,
+    page: PageDirectionV1,
+    seed: DirectionPageSeedV1,
+    plan: StoryPlan,
+    preset: StructuralPreset,
+) -> StructuralPageInputV1:
+    """Verify and project one selected page without touching sibling pages."""
+
+    _verify_plan_scope(manifest, plan)
+    if page.page_number < 1 or page.page_number > len(plan.pages):
+        raise _inconsistent()
+    return _project_page(
+        manifest=manifest,
+        page=page,
+        seed=seed,
+        plan=plan,
+        preset=preset,
+    )
+
+
 def project_structural_inputs(
     *,
     manifest: PanelDirectionManifestV1,
@@ -284,4 +306,4 @@ def _manifest_digest(manifest: PanelDirectionManifestV1) -> str:
     return manifest_digest(encode_panel_direction_manifest(manifest))
 
 
-__all__ = ["project_structural_inputs"]
+__all__ = ["project_structural_inputs", "project_structural_page"]

@@ -15,7 +15,12 @@ from nemu_graph.domain.render_drafts import (
     canonical_bytes,
     value_digest,
 )
-from nemu_graph.errors import InvalidDataError, StorageError, WorkflowConflictError
+from nemu_graph.errors import (
+    InvalidDataError,
+    PageExportLimitError,
+    StorageError,
+    WorkflowConflictError,
+)
 from nemu_graph.repositories.workspace import Workspace, owned_path, publish_exclusive
 
 _BASE = ".nemu/renders/live"
@@ -25,6 +30,7 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_CRITICAL = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"})
 _ANIMATION_CHUNKS = frozenset({b"acTL", b"fcTL", b"fdAT"})
 _MAX_PNG_BYTES = 32 * 1024 * 1024
+_MAX_BUNDLE_MANIFEST_BYTES = 128 * 1024
 _DEPTHS = {
     0: {1, 2, 4, 8, 16},
     2: {8, 16},
@@ -431,6 +437,62 @@ class FilesystemRenderArtifactStore:
         width, height = png_dimensions(data)
         if (width, height) != (manifest.width, manifest.height):
             raise StorageError("render media dimensions are inconsistent")
+
+    def _read_bounded(self, path: Path, limit: int, message: str) -> bytes:
+        if not path.exists() or not path.is_file():
+            raise StorageError(message)
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(limit + 1)
+        except OSError:
+            raise StorageError(message) from None
+        if len(data) > limit:
+            raise StorageError(message)
+        return data
+
+    def read_published_bundle(
+        self,
+        job: RenderJobV1,
+        *,
+        max_media_bytes: int,
+    ) -> tuple[RenderManifestV1, bytes]:
+        """Read one verified published PNG together with its manifest.
+
+        The manifest and the media object are each read exactly once, bounded
+        by the caller's remaining page budget.
+        """
+
+        if job.state != "published" or job.manifest_id is None:
+            raise WorkflowConflictError("render draft is not published")
+        manifest_data = self._read_bounded(
+            self._manifest_path(job.draft_id),
+            _MAX_BUNDLE_MANIFEST_BYTES,
+            "published render manifest is missing",
+        )
+        if _sha256(manifest_data) != job.manifest_id:
+            raise StorageError("published render manifest digest is inconsistent")
+        try:
+            manifest = RenderManifestV1.model_validate_json(manifest_data)
+        except ValueError:
+            raise StorageError("published render manifest is corrupt") from None
+        if canonical_bytes(manifest) != manifest_data:
+            raise StorageError("published render manifest is not canonical")
+        self._verify_manifest(job, manifest)
+        if manifest.media_id != job.media_sha256:
+            raise StorageError("published render media id is inconsistent")
+        if manifest.size_bytes > max_media_bytes:
+            raise PageExportLimitError()
+        data = self._read_bounded(
+            self._object_path(manifest.png_sha256),
+            min(max_media_bytes, _MAX_PNG_BYTES),
+            "published render media is missing",
+        )
+        if _sha256(data) != manifest.png_sha256 or len(data) != manifest.size_bytes:
+            raise StorageError("render media digest does not match its manifest")
+        width, height = png_dimensions(data)
+        if (width, height) != (manifest.width, manifest.height):
+            raise StorageError("render media dimensions are inconsistent")
+        return manifest, data
 
     def read_published_manifest(self, job: RenderJobV1) -> RenderManifestV1:
         if job.state != "published" or job.manifest_id is None:

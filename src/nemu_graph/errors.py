@@ -276,6 +276,53 @@ class RenderUnresolvedError(NemuError):
         super().__init__("render job is unresolved; inspect status and resume")
 
 
+class PageCompositionError(InvalidDataError):
+    """One selected layer cannot be composed safely; carries a fixed code."""
+
+    def __init__(
+        self,
+        finding_code: str,
+        message: str,
+        *,
+        panel_id: object | None = None,
+        text_id: object | None = None,
+        overlay_id: object | None = None,
+        role: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.finding_code = finding_code
+        self.panel_id = panel_id
+        self.text_id = text_id
+        self.overlay_id = overlay_id
+        self.role = role
+
+
+class PageExportLimitError(InvalidDataError):
+    """One selected input exceeds the bounded per-page export budget."""
+
+    def __init__(self) -> None:
+        super().__init__("page export input exceeds its bound")
+
+
+class PageExportError(NemuError):
+    """A page export failed with only bounded, safe findings."""
+
+    code = "invalid_data"
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        findings: tuple[dict[str, object], ...] = (),
+        omitted_count: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.findings = findings
+        self.omitted_count = omitted_count
+
+
 class RenderCancelUnsupportedError(NemuError):
     """The backend cannot acknowledge the targeted cancellation action."""
 

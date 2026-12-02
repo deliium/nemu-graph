@@ -30,6 +30,10 @@ comfyui = [
     "websockets>=13,<16",
     "pillow>=10,<12",
 ]
+page-export = [
+    "pillow>=10,<12",
+    "fonttools>=4.55,<5",
+]
 
 [project.scripts]
 nemu = "nemu_graph.cli:main"
@@ -72,5 +76,5 @@ files = ["src/nemu_graph"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["PIL.*"]
+module = ["PIL.*", "fontTools.*"]
 ignore_missing_imports = true

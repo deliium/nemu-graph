@@ -1705,3 +1705,102 @@ class FakeRenderJobBackend:
         self._count("cancel")
         self.cancelled.append(str(prompt_id))
         return self.cancel_ack
+
+
+PAGE_EXPORT_FONT = (
+    Path(__file__).resolve().parent / "fixtures" / "page-export" / "NotoSubset-Regular.ttf"
+)
+
+
+def page_export_font_bytes() -> bytes:
+    return PAGE_EXPORT_FONT.read_bytes()
+
+
+def make_alpha_png(
+    width: int,
+    height: int,
+    *,
+    color: tuple[int, int, int, int] = (200, 30, 30, 128),
+) -> bytes:
+    """Build a static RGBA PNG with a visible alpha channel."""
+
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = Image.new("RGBA", (width, height), color)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def write_page_export_request(
+    workspace: Workspace,
+    *,
+    font: bool = True,
+    pages: tuple[dict[str, object], ...] = (),
+    relative: str = "scripts/page-export.json",
+) -> str:
+    payload: dict[str, object] = {"schema_version": 1, "font": None, "pages": list(pages)}
+    if font:
+        data = page_export_font_bytes()
+        target = workspace.root / "scripts" / "page-export-font.ttf"
+        target.write_bytes(data)
+        payload["font"] = {
+            "path": "scripts/page-export-font.ttf",
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "index": 0,
+        }
+    path = workspace.root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return relative
+
+
+def publish_bound_draft(
+    workspace: Workspace,
+    *,
+    draft_id: UUID,
+    provenance,
+    references: tuple[object, ...],
+    png: bytes,
+    expected_head: UUID = REVISION_ID,
+    width: int = 64,
+    height: int = 64,
+):
+    """Publish one verified generated draft through the real render journal."""
+
+    from nemu_graph.domain.render_drafts import RenderParametersV1, value_digest
+    from nemu_graph.repositories.render_artifacts import FilesystemRenderArtifactStore
+    from nemu_graph.repositories.render_jobs import SQLiteRenderJobStore
+
+    store = SQLiteRenderJobStore(workspace)
+    job, _ = store.reserve(
+        draft_id=draft_id,
+        prompt_id=UUID(f"00000000-0000-4000-8000-{draft_id.int % 10**12:012d}"),
+        parent_draft_id=None,
+        selector_fingerprint="3" * 64,
+        request_fingerprint="4" * 64,
+        provenance=provenance,
+        parameters=RenderParametersV1(
+            recipe_id="baseline-v1",
+            recipe_version=1,
+            model="fixture.safetensors",
+            model_version="fixture-1",
+            seed=7,
+            width=width,
+            height=height,
+        ),
+        references=references,
+        endpoint_digest="5" * 64,
+    )
+    job = store.claim_dispatch(draft_id, expected_revision=job.revision, workflow_sha256="6" * 64)
+    job = store.record_observation(draft_id, expected_revision=job.revision, state="output_ready")
+    manifest = FilesystemRenderArtifactStore(workspace).stage_candidate(job, png)
+    return store.publish(
+        draft_id,
+        expected_revision=job.revision,
+        manifest_id=value_digest(manifest),
+        media_sha256=manifest.media_id,
+        expected_head=expected_head,
+    )

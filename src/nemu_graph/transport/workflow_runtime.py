@@ -212,6 +212,10 @@ from nemu_graph.services.workflow_runs import (
     WorkflowUsage,
 )
 from nemu_graph.settings import Settings, load_settings
+from nemu_graph.transport.page_export_runtime import (
+    export_pages,
+    load_page_composition_inputs,
+)
 from nemu_graph.transport.render_runtime import (  # noqa: F401
     ConceptRenderSourceV1 as ConceptRenderSourceV1,
 )
@@ -2672,7 +2676,9 @@ __all__ = [
     "WorkflowUsage",
     "VisualSelector",
     "build_continuity_run_inputs",
+    "export_pages",
     "export_structural_nemu",
+    "load_page_composition_inputs",
     "load_structural_inputs",
     "open_workflow_service",
     "policy_from_settings",

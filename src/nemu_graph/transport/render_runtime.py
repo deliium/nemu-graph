@@ -23,10 +23,16 @@ from nemu_graph.domain.concepts import (
     ConceptPlanningSeedV1,
     ConceptReferenceV1,
     active_entries,
+    resolve_dependency,
     version_key,
+)
+from nemu_graph.domain.page_composition import (
+    PageApprovedAssetV1,
+    PageApprovedReferenceV1,
 )
 from nemu_graph.domain.panel_direction import (
     DirectionAssetPinV1,
+    PageDirectionV1,
 )
 from nemu_graph.domain.project_codec import encode_json
 from nemu_graph.domain.render_drafts import (
@@ -57,6 +63,7 @@ from nemu_graph.generation.models import ConceptReferencePackageV1
 from nemu_graph.integrations.panel_prompt import (
     PANEL_PROMPT_TEMPLATE_VERSION,
     assemble_comfyui_panel_prompt_fragments,
+    selected_design_references,
 )
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.render_artifacts import FilesystemRenderArtifactStore
@@ -147,6 +154,100 @@ def _reference_from_pin(
     )
 
 
+def _verified_render_references(
+    page: PageDirectionV1,
+    panel_id: UUID,
+    revision: ProjectRevision,
+    workspace: Workspace,
+) -> tuple[RenderReferenceV1, ...]:
+    prompt_references = selected_design_references(page, panel_id)
+    concept_refs: list[ConceptReferenceV1] = []
+    for reference in prompt_references:
+        for pin in reference.assets:
+            concept_refs.append(
+                ConceptReferenceV1(
+                    role="approved_design",
+                    asset=pin.asset,
+                    blob_id=pin.blob_id,
+                    sha256=pin.blob_sha256,
+                    entry=reference.entry,
+                    approval=reference.approval,
+                )
+            )
+    try:
+        verify_concept_references(
+            ConceptReferencePackageV1(items=tuple(concept_refs)),
+            revision.assets,
+            FilesystemArtifactStore(workspace),
+        )
+    except (InvalidDataError, StorageError):
+        raise StorageError("panel render references are not verified") from None
+    return _ordered(
+        [
+            _reference_from_pin(pin, reference.entry, reference.approval, reference.variant)
+            for reference in prompt_references
+            for pin in reference.assets
+        ]
+    )
+
+
+def approved_reference_provenance(
+    page: PageDirectionV1,
+    panel_id: UUID,
+    revision: ProjectRevision,
+) -> tuple[PageApprovedReferenceV1, ...]:
+    """Verify each selected design pin against the pinned visual revision."""
+
+    bible = revision.assets.visual_bible
+    provenance: list[PageApprovedReferenceV1] = []
+    for reference in selected_design_references(page, panel_id):
+        entry = next(
+            (
+                item
+                for item in bible.entries
+                if (item.id, item.version) == (reference.entry.id, reference.entry.version)
+            ),
+            None,
+        )
+        if entry is None:
+            raise StorageError("approved reference is not in the pinned revision")
+        try:
+            _, applicable = resolve_dependency(revision.assets, entry.subject)
+        except ValueError:
+            raise StorageError("approved reference does not resolve") from None
+        if applicable is None:
+            raise StorageError("approved reference has no applicable design")
+        if (
+            applicable.applicable_entry != reference.entry
+            or applicable.approval != reference.approval
+            or applicable.variant != reference.variant
+        ):
+            raise StorageError("approved reference identity is inconsistent")
+        media = tuple(
+            PageApprovedAssetV1(asset=item.asset, blob_id=item.blob_id, sha256=item.sha256)
+            for item in applicable.media
+        )
+        pinned = tuple(
+            PageApprovedAssetV1(asset=pin.asset, blob_id=pin.blob_id, sha256=pin.blob_sha256)
+            for pin in reference.assets
+        )
+        if media != pinned:
+            raise StorageError("approved reference media is inconsistent")
+        provenance.append(
+            PageApprovedReferenceV1(
+                panel_id=panel_id,
+                kind=reference.kind,
+                subject_id=None if entry.subject.ref is None else entry.subject.ref.id,
+                entry=reference.entry,
+                approval=reference.approval,
+                variant=reference.variant,
+                digest=reference.digest,
+                assets=pinned,
+            )
+        )
+    return tuple(provenance)
+
+
 def prepare_panel_render(
     project_root: Path,
     options: RenderStartOptions,
@@ -208,8 +309,8 @@ def prepare_panel_render(
 
     snapshot = selected_capture(page, panel)
 
-    positive_fragments, negative_fragments, prompt_references = (
-        assemble_comfyui_panel_prompt_fragments(page, panel.id)
+    positive_fragments, negative_fragments, _references = assemble_comfyui_panel_prompt_fragments(
+        page, panel.id
     )
     payloads = lettering_payloads(seed)
     positive_parts = screen_fragments(positive_fragments, payloads)
@@ -226,34 +327,7 @@ def prepare_panel_render(
     bounded_prompt(positive, negative)
 
     revision = _load_revision(workspace.root, page.visual_revision_id)
-    concept_refs: list[ConceptReferenceV1] = []
-    for reference in prompt_references:
-        for pin in reference.assets:
-            concept_refs.append(
-                ConceptReferenceV1(
-                    role="approved_design",
-                    asset=pin.asset,
-                    blob_id=pin.blob_id,
-                    sha256=pin.blob_sha256,
-                    entry=reference.entry,
-                    approval=reference.approval,
-                )
-            )
-    try:
-        verify_concept_references(
-            ConceptReferencePackageV1(items=tuple(concept_refs)),
-            revision.assets,
-            FilesystemArtifactStore(workspace),
-        )
-    except (InvalidDataError, StorageError):
-        raise StorageError("panel render references are not verified") from None
-    references = _ordered(
-        [
-            _reference_from_pin(pin, reference.entry, reference.approval, reference.variant)
-            for reference in prompt_references
-            for pin in reference.assets
-        ]
-    )
+    references = _verified_render_references(page, panel.id, revision, workspace)
 
     frame = ArtFrameV1(
         x=layout_panel.art.x,
