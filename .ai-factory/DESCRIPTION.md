@@ -11,6 +11,8 @@ persistence, and durable workflow orchestration for a future Krita plugin.
 - Standard-library `sqlite3` and filesystem storage
 - LangGraph `StateGraph` for durable chapter workflows
 - `httpx` for replaceable provider adapters
+- stdlib `http.server` for the authenticated loopback editor API
+- A separate host-side Krita PyQt5 plugin under `plugins/krita/`
 - `pytest` (offline, sockets disabled), `ruff`, and strict `mypy`
 - Optional `page-export` extra: Pillow and fontTools
 
@@ -29,6 +31,7 @@ Explicit Architecture with inward dependencies enforced by
 - `export` — deterministic OpenRaster, PNG, and PDF encoders
 - `transport` — the only composition root; wires concrete implementations
 - `cli.py` — thin installed `nemu` entry point
+- `plugins/krita/` — host-only plugin; never imported by Core
 
 ## Storage and ownership
 
@@ -37,7 +40,10 @@ Explicit Architecture with inward dependencies enforced by
 - Render drafts live in a render-only journal with immutable published media.
 - Page export is a derived, content-addressed artifact; it never mutates
   creative revisions, `editor-map.json`, or artist `.kra` files.
-- The future Krita plugin owns explicit editor import/save and working tags.
+- The Krita plugin owns explicit editor import/save and working tags; Core only
+  stages metadata receipts and never reads `.kra` bytes.
+- The loopback API is authenticated, loopback-only, and read-only unless the
+  operator explicitly enables the negotiated command extension.
 
 ## Conventions
 

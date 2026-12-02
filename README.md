@@ -14,9 +14,9 @@ with offline stubs, a replaceable DeepSeek adapter behind a bounded
 structured-generation gateway, an offline Structural Nemu SVG layout engine, and
 an opt-in loopback ComfyUI render-draft backend, and deterministic layered page
 export. Rendering is disabled by default and never replaces artist files,
-revisions, approvals, or dialogue. There is no localhost API, Krita plugin,
-backend `.kra` export, or custom UI yet; layered OpenRaster export is derived and
-read-only.
+revisions, approvals, or dialogue. It also exposes an authenticated loopback
+editor API and a host-side Krita docker; the Core never embeds Qt, LibKis, or a
+canvas, and Core code never reads or writes artist `.kra` files.
 
 ## Requirements
 
@@ -47,6 +47,8 @@ nemu page-export --project-root ./project --structural-manifest-id <sha256> \
 nemu render panel --help
 nemu render concept --help
 nemu render status --project-root ./project --draft-id <uuid>
+nemu serve --project-root ./project --port 8765 --commands \
+  --reviewer-id <uuid> --bindings-file editor-bindings.json
 python -m nemu_graph --help
 ```
 
@@ -199,7 +201,9 @@ credentials, model downloads, services, or live AI requests are required.
 | [Layered Page Export](docs/page-export.md) | OpenRaster/PNG/PDF export, layer map, deterministic publication, Krita migration |
 | [ComfyUI Render Drafts](docs/comfyui-rendering.md) | Optional local renderer, recipes, draft journal, hashes, retries, cancellation |
 | [Project Format](docs/project-format.md) | Schemas, sidecars, migration, paths, artist ownership |
-| [Krita Contract](docs/krita-contract.md) | Future loopback API and editor mapping contract |
+| [Krita Contract](docs/krita-contract.md) | Loopback API and editor mapping contract |
+| [Krita Install](docs/krita-install.md) | Plugin packaging, install, compatibility matrix, bindings |
+| [Krita Smoke](docs/krita-smoke.md) | Target-build GUI/layer acceptance checklist |
 
 Design record: [ADR 0001: standalone Core](docs/adr/0001-standalone-core.md).
 

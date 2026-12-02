@@ -4,15 +4,21 @@
 
 ## Status
 
-**Future-only.** No server, route, plugin, or Krita SDK code ships in the
-foundation milestone. This document defines the narrow contract that later
-editor work must implement and test.
+**Implemented baseline.** The authenticated loopback server, typed read
+projections, verified artifact routes, and the opt-in editor command extension
+ship in v1-13. The command extension is negotiated through
+`GET /v1/capabilities` and is absent when Core starts without `--commands`.
+Krita support is limited to the matrix recorded in
+[krita-install.md](krita-install.md); the read-only v1 baseline remains valid for
+older clients.
+
+The plugin source lives in `plugins/krita/`; it is never imported by Core.
 
 ## Client target
 
 - First client target: Krita 5.2+ Python scripting on a locally verified build.
-- No Krita version is claimed as tested yet. Any future acceptance record must
-  name the exact tested Krita version and host Python combination.
+- The required acceptance build for v1-13 is KDE Krita 5.2.13 Linux x86-64
+  AppImage (Qt 5/PyQt5). Other rows are unverified until smoked.
 - The client uses only host-side Python and HTTP/JSON. It does not import Core,
   install the Core wheel, or require a matching Python version.
 - API major, storyboard schema version, SQLite schema version, and package
@@ -174,8 +180,11 @@ of mutating an imported document.
   editable project state.
 - Rerendering creates a new artifact ID; it does not mutate an imported layer or
   any `.kra`.
-- Future work must add the server, plugin, authentication tests, and recorded
-  compatibility matrix before this contract is claimed as implemented.
+- The command extension (`editor_reads` + `editor_commands`) covers jobs, page
+  sync receipts, concept snapshots, and native decisions. Read-only mode omits
+  those routes entirely.
+- Real GUI/layer acceptance is tracked in [krita-smoke.md](krita-smoke.md) and is
+  not implied by offline tests.
 
 ## Future concept-board exchange (v1-13)
 

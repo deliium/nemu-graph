@@ -40,7 +40,7 @@ src/nemu_graph/
 ├── workflows/       # LangGraph graphs, checkpoint state, nodes, run service
 ├── integrations/    # Replaceable external adapters (DeepSeek, ComfyUI)
 ├── transport/       # Composition root; in-process assembly, render commands,
-│                    # future local API
+│                    # authenticated loopback editor API
 ├── layout/          # Pure structural input projection, templates, validation
 ├── composition/     # Deterministic structural SVG and bounded RGBA page assembly
 ├── export/          # Deterministic OpenRaster, PNG, and PDF encoders
@@ -49,6 +49,7 @@ src/nemu_graph/
 ├── errors.py        # Stable NemuError taxonomy
 ├── cli.py           # Installed entry point (thin presentation)
 └── __main__.py      # Module entry point delegating to cli
+plugins/krita/       # Host-only PyQt5/LibKis plugin (never imported by Core)
 tests/               # Offline tests, fixtures, boundary enforcement
 docs/                # Architecture, project format, workflow runtime, API contract
 ```
@@ -66,6 +67,7 @@ Dependencies point inward. The allowlist is executable, not aspirational:
 - ✅ `transport` → `settings`, `domain`, `generation`, `services`, `workflows`,
   `repositories`, `integrations`, `layout`, `composition`, `export`
 - ✅ `cli.py` → `settings`, `transport` (assembly and DTO re-exports only)
+- ✅ `plugins/krita/` → host Python, PyQt5, LibKis only; no Core imports at runtime
 - ✅ `errors` and `logging` are shared leaves importable from any package
 - ❌ `domain`, `services`, or `workflows` importing `repositories`,
   `integrations`, or concrete providers
@@ -112,6 +114,10 @@ Dependencies point inward. The allowlist is executable, not aspirational:
    and `domain/render_recipes.py` are IO-free; `services/render_inputs.py` and
    `services/render_jobs.py` are transport-neutral; `integrations/comfyui.py`
    holds the loopback adapter; `transport/render_runtime.py` assembles it.
+9. **Editor API is a separate process boundary:** `transport/local_api.py` and
+   its typed/read/command companions serve one explicitly opened workspace over
+   authenticated loopback HTTP. The Krita plugin is an HTTP client only; it
+   never imports Core, LangGraph, SQLite, or repository code.
 
 ## Code Organization Note
 
