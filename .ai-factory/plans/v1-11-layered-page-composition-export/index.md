@@ -100,7 +100,7 @@ Authority: Original Request fixes identity, scope and acceptance; named predeces
 ### Phase 3: Page-scoped publication and editor acceptance
 
 - [x] Task 5: Publish immutable per-page packages ([details](phase-03-publication-and-acceptance.md#task-5-publish-immutable-per-page-packages)) (depends on 1, 2, 3, 4)
-- [ ] Task 6: Expose the command and verify editor import ([details](phase-03-publication-and-acceptance.md#task-6-expose-the-command-and-verify-editor-import)) (depends on 5)
+- [x] Task 6: Expose the command and verify editor import ([details](phase-03-publication-and-acceptance.md#task-6-expose-the-command-and-verify-editor-import)) (depends on 5)
 
 ## Commit Plan
 

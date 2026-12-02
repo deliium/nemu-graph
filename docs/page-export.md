@@ -142,9 +142,16 @@ never reads or writes `.kra` files.
 - Editor: Krita 6.0.5 on Linux opened the fixture `.ora` through `xvfb-run -a
   krita --export --export-filename <png> <ora>` and flattened it byte-for-pixel
   equal to the published preview PNG.
-- Outstanding: an interactive Krita session was not available, so visual
-  inspection of group names/order and toggling the hidden guides/author overlay
-  in the GUI is still an acceptance gate. Do not claim native editable text.
+- Layer inspection: Krita saved the imported document as `.kra` and its
+  `maindoc.xml` records all seven groups in order — Author Overlays, SFX,
+  Balloons and Captions, Panel Borders, Structural Guides, Generated Drafts,
+  Paper — with the artist overlay group visible, the guides group `visible="0"`,
+  readable layer names carrying sidecar UUIDs, and exact layer origins.
+- PDF: `pdfimages -png` recovered RGB samples byte-identical to the preview;
+  `pdftoppm -r 72` produced the same orientation and dark-pixel extent
+  (centroid within two pixels). Layer toggling was not exercised through GUI
+  clicks; imported visibility flags and the sidecar map are the recorded basis.
+  Native editable text is not claimed.
 
 ## Verification
 
