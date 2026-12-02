@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import logging
@@ -40,6 +41,8 @@ from nemu_graph.transport.workflow_runtime import (
     PanelRenderTargetV1,
     RenderJobV1,
     RenderStartOptions,
+    ReviewStatus,
+    ReviewUsage,
     StartWorkflow,
     StoryPlanOptions,
     VisualSelector,
@@ -64,8 +67,15 @@ from nemu_graph.transport.workflow_runtime import (
     render_resume,
     render_start,
     render_status,
+    review_continue,
+    review_decide,
+    review_preview,
+    review_render,
+    review_status,
+    review_usage,
     start_concept_workflow,
     start_panel_direction,
+    start_review,
 )
 
 _LOGGER = logging.getLogger("nemu_graph.cli")
@@ -352,6 +362,57 @@ def _build_workflow_parser(subparsers: argparse._SubParsersAction[argparse.Argum
     brief.add_argument("--project-root", type=Path, required=True, metavar="PATH")
     brief.add_argument("run_id", metavar="RUN_ID")
     brief.add_argument("--round", type=int, choices=(0, 1, 2), required=True)
+
+    review_start = commands.add_parser(
+        "review-start", help="register and run one version-bound review"
+    )
+    review_start.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_start.add_argument("--request-file", required=True, metavar="RELATIVE_JSON")
+    review_start.add_argument(
+        "--render-policy",
+        choices=("fixture", "deferred"),
+        default="fixture",
+        help="fixture media or an explicit deferred render requirement",
+    )
+
+    review_status_parser = commands.add_parser(
+        "review-status", help="read one review thread without advancing it"
+    )
+    review_status_parser.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_status_parser.add_argument("run_id", metavar="RUN_ID")
+
+    review_usage_parser = commands.add_parser(
+        "review-usage", help="report scoped stage and token accounting"
+    )
+    review_usage_parser.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_usage_parser.add_argument("run_id", metavar="RUN_ID")
+
+    review_preview_parser = commands.add_parser(
+        "review-preview", help="read one sealed candidate manifest or member"
+    )
+    review_preview_parser.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_preview_parser.add_argument("run_id", metavar="RUN_ID")
+    review_preview_parser.add_argument("--candidate", required=True, metavar="UUID")
+    review_preview_parser.add_argument("--member", metavar="MEMBER_ID")
+
+    review_resume = commands.add_parser(
+        "review-resume", help="resume a pending review or recorded decision"
+    )
+    review_resume.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_resume.add_argument("run_id", metavar="RUN_ID")
+    review_choice = review_resume.add_mutually_exclusive_group(required=True)
+    review_choice.add_argument("--interrupt-id", metavar="ID")
+    review_choice.add_argument(
+        "--continue", dest="continue_run", action="store_true", help="resume pending work"
+    )
+    review_resume.add_argument("--decision-file", metavar="RELATIVE_JSON")
+
+    review_render_parser = commands.add_parser(
+        "review-render", help="explicitly complete one render requirement"
+    )
+    review_render_parser.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_render_parser.add_argument("run_id", metavar="RUN_ID")
+    review_render_parser.add_argument("--requirement", required=True, metavar="UUID")
 
 
 def _build_render_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -664,6 +725,142 @@ def _emit_usage(usage: WorkflowUsage) -> None:
     print(json.dumps(usage.to_dict(), ensure_ascii=False, sort_keys=True))
 
 
+def _review_status_payload(status: ReviewStatus) -> dict[str, object]:
+    return {
+        "run_id": str(status.run_id),
+        "thread_id": status.thread_id,
+        "review_id": None if status.review_id is None else str(status.review_id),
+        "round": status.round,
+        "status": status.status,
+        "active_interrupt": (
+            None
+            if status.active_interrupt_id is None
+            else {
+                "id": status.active_interrupt_id,
+                "kind": status.interrupt_kind,
+            }
+        ),
+        "candidate": (
+            None
+            if status.candidate_id is None
+            else {
+                "id": str(status.candidate_id),
+                "digest": status.candidate_digest,
+                "preview_ref": status.preview_ref,
+            }
+        ),
+        "required_nodes": list(status.required_nodes),
+        "reused_nodes": list(status.reused_nodes),
+        "removed_nodes": list(status.removed_nodes),
+        "render_requirement_id": status.render_requirement_id,
+        "remaining_retries": status.remaining_retries,
+        "error_code": status.error_code,
+    }
+
+
+def _emit_review_status(status: ReviewStatus) -> None:
+    print(
+        json.dumps(_review_status_payload(status), ensure_ascii=False, sort_keys=True)
+    )
+
+
+def _emit_review_usage(usage: ReviewUsage) -> None:
+    payload = {
+        "run_id": str(usage.run_id),
+        "initial_credits": usage.initial_credits,
+        "remaining_credits": usage.remaining_credits,
+        "stages": [
+            {
+                "stage": stage.stage,
+                "planned_units": stage.planned_units,
+                "executed_units": stage.executed_units,
+                "reused_units": stage.reused_units,
+                "provider_attempts": stage.provider_attempts,
+                "observed_input_tokens": stage.observed_input_tokens,
+                "observed_output_tokens": stage.observed_output_tokens,
+                "unknown_usage_attempts": stage.unknown_usage_attempts,
+                "estimated_input_tokens_avoided": (
+                    stage.estimated_input_tokens_avoided
+                ),
+                "avoided_units_without_estimate": (
+                    stage.avoided_units_without_estimate
+                ),
+                "failed_attempts": [
+                    {"effect_key": effect, "ordinal": ordinal, "error_code": code}
+                    for effect, ordinal, code in stage.failed_attempts
+                ],
+            }
+            for stage in usage.stages
+        ],
+    }
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+
+
+def _review_command(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    try:
+        if args.workflow_command == "review-start":
+            status = start_review(
+                args.project_root,
+                args.request_file,
+                render_policy=args.render_policy,
+            )
+            _emit_review_status(status)
+            return 0 if status.status != "failed" else 2
+        if args.workflow_command == "review-status":
+            _emit_review_status(review_status(args.project_root, _uuid(args.run_id)))
+            return 0
+        if args.workflow_command == "review-usage":
+            _emit_review_usage(review_usage(args.project_root, _uuid(args.run_id)))
+            return 0
+        if args.workflow_command == "review-preview":
+            manifest, data, media_type = review_preview(
+                args.project_root,
+                _uuid(args.run_id),
+                _uuid(args.candidate),
+                args.member,
+            )
+            if args.member is not None:
+                sys.stdout.buffer.write(data)
+                return 0
+            payload = manifest.model_dump(mode="json")
+            payload["digest"] = hashlib.sha256(data).hexdigest()
+            payload["media_type"] = media_type
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.workflow_command == "review-resume":
+            if args.continue_run:
+                status = review_continue(args.project_root, _uuid(args.run_id))
+            else:
+                if args.interrupt_id is None or args.decision_file is None:
+                    raise InvalidDataError(
+                        "review decisions require --interrupt-id and --decision-file"
+                    )
+                status = review_decide(
+                    args.project_root,
+                    _uuid(args.run_id),
+                    args.interrupt_id,
+                    args.decision_file,
+                )
+            _emit_review_status(status)
+            return 0 if status.status != "failed" else 2
+        if args.workflow_command == "review-render":
+            status = review_render(
+                args.project_root,
+                _uuid(args.run_id),
+                _uuid(args.requirement),
+            )
+            _emit_review_status(status)
+            return 0 if status.status != "failed" else 2
+        raise InvalidDataError("review command is invalid")
+    except NemuError as error:
+        return _workflow_failure(error, args.log_level)
+    except ValueError:
+        return _workflow_failure(
+            InvalidDataError("review request is invalid"), args.log_level
+        )
+
+
 def _continuity_diagnostic(code: str, log_level: str) -> int:
     configure_logging(log_level)
     _LOGGER.warning(
@@ -834,6 +1031,10 @@ def _workflow(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     if args.workflow_command is None:
         return 0
+    if isinstance(args.workflow_command, str) and args.workflow_command.startswith(
+        "review-"
+    ):
+        return _review_command(args)
     if args.workflow_command == "concept-brief":
         lookup = read_planned_concept_brief(
             args.project_root,

@@ -150,6 +150,8 @@ project/
   .nemu/assets/                    # immutable reference/concept blobs
   .nemu/render-recipes/            # optional trusted project API recipes
   .nemu/renders/live/              # immutable render objects and draft manifests
+  .nemu/revision-review/           # sealed review baselines, candidates, members
+  .nemu/review-checkpoints.sqlite3 # review-thread LangGraph saver
   .nemu/state.sqlite3              # publication, head, and render-draft journal
 ```
 
@@ -192,6 +194,7 @@ credentials, model downloads, services, or live AI requests are required.
 |-------|-------------|
 | [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
 | [Workflow Runtime](docs/workflow-runtime.md) | Durable chapter runs, resume, effects, recovery |
+| [Review & Incremental Revision](docs/workflow-runtime.md#review-and-incremental-revision-v1-12) | Version-bound decisions, scoped invalidation, previews, retry accounting |
 | [Structural Nemu](docs/structural-nemu.md) | Offline SVG layout command, geometry, manifests, selective reuse |
 | [Layered Page Export](docs/page-export.md) | OpenRaster/PNG/PDF export, layer map, deterministic publication, Krita migration |
 | [ComfyUI Render Drafts](docs/comfyui-rendering.md) | Optional local renderer, recipes, draft journal, hashes, retries, cancellation |

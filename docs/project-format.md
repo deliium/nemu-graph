@@ -448,6 +448,48 @@ Reads verify the journal link, manifest digest, PNG digest, and dimensions. An
 orphan object, a manifest without a link, or a digest mismatch is
 `storage_error`; it is never adopted or regenerated automatically.
 
+## Incremental review ledger (v1-12)
+
+Review state is an additive, versioned extension of `.nemu/state.sqlite3`:
+
+```
+revision_review_schema      # singleton version 1
+revision_review_run         # thread, target, head, accepted parent, budget, status
+revision_review_round       # review/candidate identity per round
+revision_review_decision    # unique decision, canonical command, intent, outcome
+revision_review_stage       # node content key, artifact, disposition
+revision_review_attempt     # effect key, ordinal, credit, observed usage
+revision_review_accepted    # per-chapter accepted incremental pointer
+revision_review_generation  # deferred render requirements
+```
+
+Opening a pre-v1-12 project in read-only mode reports no review record and never
+creates tables. The first explicit review command installs the tables under
+`BEGIN IMMEDIATE`; an unrecognized review schema fails closed with
+`storage_error`. Existing `PRAGMA user_version`, revision tables, and render
+tables are unchanged.
+
+Immutable candidate material lives outside the creative revision tree:
+
+```
+.nemu/revision-review/
+  baselines/<sha256>.json           # verified round-zero snapshot
+  candidates/<candidate_uuid>.json  # canonical candidate manifest
+  members/<sha256>.bin              # preview, snapshot, overlays, media
+```
+
+A candidate manifest binds the run, round, project/chapter, creative head,
+accepted parent, materialization parent, baseline digest, target, required/
+reused/removed node labels, member digests, and ordered author overlays. Member
+files are content-addressed and verified before every preview or acceptance.
+Acceptance never rewrites a prior candidate, creative revision, editor map,
+working binding, or `.kra`.
+
+`.nemu/review-checkpoints.sqlite3` holds the official LangGraph saver state for
+review threads. Checkpoint state contains only run/round/candidate/review IDs,
+statuses, bounded node labels, retry state, and safe error codes — never edits,
+prompts, documents, paths, or preview bytes.
+
 ## Errors
 
 Stable categories:

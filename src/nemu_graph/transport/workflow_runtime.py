@@ -9,8 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -34,6 +35,11 @@ from nemu_graph.domain.concepts import (
 )
 from nemu_graph.domain.continuity import decode_continuity_input
 from nemu_graph.domain.execution import CancellationToken, ExecutionControl
+from nemu_graph.domain.incremental_review import (
+    ArtistPaintEditV1,
+    CandidateManifestV1,
+    ReviewRunRecordV1,
+)
 from nemu_graph.domain.panel_direction import (
     build_manifest,
     direction_seed_digest,
@@ -99,6 +105,11 @@ from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.layout.structural_input import project_structural_inputs
 from nemu_graph.layout.structural_layout import layout_page, validate_layout
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+from nemu_graph.repositories.revision_review_inputs import (
+    read_review_decision,
+    read_review_start,
+)
+from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
 from nemu_graph.repositories.script_inputs import (
     load_concept_input,
     load_continuity_source,
@@ -108,7 +119,7 @@ from nemu_graph.repositories.script_inputs import (
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
-from nemu_graph.repositories.workspace import Workspace
+from nemu_graph.repositories.workspace import Workspace, owned_path
 from nemu_graph.services.concept_media import (
     FixtureConceptMedia,
     concept_reference_package,
@@ -145,6 +156,7 @@ from nemu_graph.services.generation_gateway import (
     GenerationPolicy,
     StructuredGenerationGateway,
 )
+from nemu_graph.services.incremental_stages import ReviewMaterializer
 from nemu_graph.services.panel_direction import (
     build_direction_seed,
     build_direction_stage_input,
@@ -155,8 +167,14 @@ from nemu_graph.services.panel_direction import (
 from nemu_graph.services.ports import (
     ContinuitySource,
     MarkdownSource,
+    RevisionReviewStore,
     ScriptSource,
     StructuredLLMProvider,
+)
+from nemu_graph.services.revision_review_runs import (
+    ReviewStatus,
+    ReviewUsage,
+    RevisionReviewService,
 )
 from nemu_graph.services.script_markdown import ParsedChapter, parse_chapter_markdown
 from nemu_graph.services.story_planning import (
@@ -266,6 +284,10 @@ from nemu_graph.transport.render_runtime import (
 )
 from nemu_graph.workflows.checkpoints import make_checkpointer
 from nemu_graph.workflows.concept_workflow import ConceptWorkflowDeps
+from nemu_graph.workflows.incremental_review import (
+    IncrementalReviewDeps,
+    build_incremental_review_graph,
+)
 from nemu_graph.workflows.workflow_nodes import (
     StageContext,
     StubProducer,
@@ -2662,6 +2684,111 @@ def open_workflow_service(
     return LangGraphWorkflowRunService(runtime)
 
 
+def open_review_service(
+    project_root: Path,
+    *,
+    render_policy: str = "fixture",
+) -> RevisionReviewService:
+    """Assemble the review service with the official SQLite saver."""
+
+    workspace = Workspace(project_root)
+    store = RevisionReviewRepository(workspace)
+    checkpoints = owned_path(workspace.root, ".nemu/review-checkpoints.sqlite3")
+
+    @contextmanager
+    def open_checkpointer() -> Iterator[object]:
+        try:
+            connection = sqlite3.connect(checkpoints, check_same_thread=False)
+            connection.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            raise StorageError("review checkpoint storage could not be opened") from None
+        try:
+            yield make_checkpointer(connection)
+        finally:
+            connection.close()
+
+    def overlay_loader(edit: object) -> bytes:
+        if not isinstance(edit, ArtistPaintEditV1):
+            raise InvalidDataError("review overlay edit is invalid")
+        path = owned_path(workspace.root, edit.png_path)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            raise NotFoundError("review overlay file not found") from None
+        except OSError:
+            raise StorageError("review overlay file could not be read") from None
+        if hashlib.sha256(data).hexdigest() != edit.png_sha256:
+            raise InvalidDataError("review overlay digest does not match")
+        return data
+
+    def build_review_graph(
+        run: ReviewRunRecordV1,
+        checkpointer: object,
+        materializer: ReviewMaterializer,
+        store: RevisionReviewStore,
+    ) -> object:
+        return build_incremental_review_graph(
+            IncrementalReviewDeps(
+                run=run, store=store, materializer=materializer
+            ),
+            checkpointer,
+        )
+
+    return RevisionReviewService(
+        store,
+        open_checkpointer,
+        build_review_graph,
+        render_policy=render_policy,
+        overlay_loader=overlay_loader,
+    )
+
+
+def start_review(
+    project_root: Path, request_file: str, *, render_policy: str = "fixture"
+) -> ReviewStatus:
+    start, baseline = read_review_start(project_root, request_file)
+    return open_review_service(
+        project_root, render_policy=render_policy
+    ).start(start, baseline)
+
+
+def review_status(project_root: Path, run_id: UUID) -> ReviewStatus:
+    return open_review_service(project_root).status(run_id)
+
+
+def review_usage(project_root: Path, run_id: UUID) -> ReviewUsage:
+    return open_review_service(project_root).usage(run_id)
+
+
+def review_preview(
+    project_root: Path,
+    run_id: UUID,
+    candidate_id: UUID,
+    member_id: str | None = None,
+) -> tuple[CandidateManifestV1, bytes, str]:
+    return open_review_service(project_root).preview(run_id, candidate_id, member_id)
+
+
+def review_decide(
+    project_root: Path,
+    run_id: UUID,
+    interrupt_id: str,
+    decision_file: str,
+) -> ReviewStatus:
+    decision = read_review_decision(project_root, decision_file)
+    return open_review_service(project_root).decide(run_id, interrupt_id, decision)
+
+
+def review_continue(project_root: Path, run_id: UUID) -> ReviewStatus:
+    return open_review_service(project_root).continue_run(run_id)
+
+
+def review_render(
+    project_root: Path, run_id: UUID, requirement_id: UUID
+) -> ReviewStatus:
+    return open_review_service(project_root).complete_render(run_id, requirement_id)
+
+
 __all__ = [
     "ApprovalResume",
     "CancellationToken",
@@ -2672,6 +2799,9 @@ __all__ = [
     "DirectionStartOptions",
     "StartWorkflow",
     "StoryPlanOptions",
+    "ReviewStatus",
+    "ReviewUsage",
+    "RevisionReviewService",
     "WorkflowStatus",
     "WorkflowUsage",
     "VisualSelector",
@@ -2681,6 +2811,7 @@ __all__ = [
     "load_page_composition_inputs",
     "load_structural_inputs",
     "open_workflow_service",
+    "open_review_service",
     "policy_from_settings",
     "read_continuity",
     "read_concept_command",
@@ -2688,8 +2819,17 @@ __all__ = [
     "read_concept_package",
     "read_direction",
     "read_panel_direction",
+    "read_review_decision",
+    "read_review_start",
     "redirect_panel_direction",
+    "review_continue",
+    "review_decide",
+    "review_preview",
+    "review_render",
+    "review_status",
+    "review_usage",
     "start_concept_workflow",
     "start_panel_direction",
+    "start_review",
     "read_story_plan",
 ]

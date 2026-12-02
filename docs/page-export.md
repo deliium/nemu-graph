@@ -127,6 +127,31 @@ only that page's members. It does not read or rewrite sibling outputs, prior
 manifests, or artist files. Corrupt existing members fail verified reads; they
 are never silently repaired.
 
+## Review previews and author overlays (v1-12)
+
+An incremental review candidate is a sealed preview, not a new public export.
+`workflow review-preview` reads the candidate manifest and its verified members
+without rebuilding, publishing, or mutating the accepted pointer. `reject` leaves
+the accepted selection and all prior exports unchanged; `approve` atomically
+moves only the accepted incremental pointer.
+
+Manual drafts remain authoritative as an ordered author overlay:
+
+- a page overlay maps to the verified working page save and its page-level
+  author slot;
+- a panel overlay maps to its protected artist layer tag;
+- `artist_paint` verifies the exact bounded PNG digest and seals the original
+  bytes in Core-owned immutable storage;
+- later AI candidates inherit the same overlay bytes and digests, and may only
+  change generated layers beneath them;
+- an overlay that cannot be placed without an invalid transform fails with a
+  fixed code and asks for a compatible explicit artist snapshot or remap.
+
+The Core never opens, writes, replaces, or rotates `.kra` files, artist groups,
+or working bindings during preview or acceptance. A changed artist save or
+creative head makes an old preview stale even when its candidate bytes still
+verify.
+
 ## Future Krita migration
 
 The export is not a v1-02 creative artifact and does not update

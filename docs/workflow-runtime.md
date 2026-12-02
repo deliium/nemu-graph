@@ -865,6 +865,90 @@ intent before contacting the backend. See
 [ComfyUI Render Drafts](comfyui-rendering.md) for commands, states, timeouts,
 hash verification, metadata scrubbing, and the offline fallback.
 
+## Review and incremental revision (v1-12)
+
+Review is an opt-in chapter workflow that binds every human decision to the
+exact target, round, candidate, creative head, and accepted incremental parent
+shown to the reviewer. It is separate from classic chapter runs and concept
+review; it never edits creative revisions or artist files directly.
+
+### Command surface
+
+| Command | Purpose |
+|---|---|
+| `workflow review-start --project-root ROOT --request-file RELATIVE_JSON` | Register and run one review over a verified baseline snapshot |
+| `workflow review-status RUN_ID --project-root ROOT` | Read thread, round, candidate, active interrupt, and remaining credits |
+| `workflow review-preview RUN_ID --project-root ROOT --candidate UUID [--member ID]` | Read the sealed manifest or one machine-generated member |
+| `workflow review-resume RUN_ID --project-root ROOT --interrupt-id ID --decision-file RELATIVE_JSON` | Journal and apply one exact human decision |
+| `workflow review-resume RUN_ID --project-root ROOT --continue` | Recover a journaled decision or pending non-human transition |
+| `workflow review-render RUN_ID --project-root ROOT --requirement UUID` | Explicitly complete one deferred render requirement |
+| `workflow review-usage RUN_ID --project-root ROOT` | Report scoped stage work, attempts, and estimated savings |
+
+`review-resume --continue` refuses an unanswered human gate and never answers
+one implicitly. A decision on an external render gate is rejected; only
+`review-render` resolves that gate.
+
+### Targets, edits, and rounds
+
+Supported targets are a concept slot, a scene, a page, or a panel inside its
+owning page. Decisions are `approve`, `reject`, or `revise`; only `revise`
+carries exactly one typed edit. A revise is allowed in rounds 0 and 1; round 2
+can only approve or reject. A revise applies to the immediately reviewed
+candidate and preserves earlier edits; only approval advances the accepted
+pointer.
+
+| Edit kind | Scope | Recomputed scope |
+|---|---|---|
+| `dialogue_placement` | panel/page | lettering, composition, export |
+| `layout` | page | geometry, lettering, composition, export; generation only for an incompatible crop |
+| `panel_regeneration` | panel | one panel generation, composition, export |
+| `story_beat` | scene | affected scene narrative/continuity, local direction, changed panels, page outputs |
+| `artist_paint` | page/panel | composition and page outputs only; generation and direction are reused |
+
+Revision requests carry a verified baseline snapshot reference. `published`
+selects exact direction/layout IDs; `accepted` selects the current accepted
+candidate. A request may also name an exact v1-07 concept run, decision, and slot
+to derive the approved-slot change; concept approval itself still runs through
+`workflow concept-decide`.
+
+### Invalidation and content keys
+
+The pure planner in `services/revision_dependencies.py` builds one node per
+concept slot, scene narrative, scene continuity, page direction, page geometry,
+page lettering, panel generation, page composition, and page export. Content keys
+hash the namespace version, project/chapter, stage/scope, relevant recipe/model/
+font/backend pins, the direct semantic projection, and ordered consumed
+projections. Run IDs, creative heads, and accepted revision IDs are provenance
+and write preconditions, never cross-revision cache keys.
+
+A node is reused only when its key is byte-identical. A dirty upstream whose
+downstream projection is unchanged stops propagation: unrelated pages, sibling
+panels, and lettering-free generation keys remain reusable. Removed targets are
+tombstoned and excluded from the successor; they are never silently matched by
+ordinal.
+
+### Durable decisions and acceptance
+
+Every decision is journaled before the graph resumes. The ledger enforces one
+intent per `(run, round)`, a unique decision UUID with canonical bytes, and a
+canonical replay result. Acceptance is one `BEGIN IMMEDIATE` transaction in
+`.nemu/state.sqlite3` that compares the creative head, accepted pointer, active
+round/candidate/digest, and sealed candidate members. A moved head, duplicate
+decision with different bytes, or competing writer returns `workflow_conflict`
+and leaves the accepted pointer untouched. Immediate human gates cannot be
+continued without a decision.
+
+### Retry and usage
+
+The run owns one finite retry budget of 0–3 credits. The first attempt for an
+effect key is free; each later admission reserves and consumes one credit in the
+same transaction before dispatch. An exhausted budget records `retry_exhausted`.
+`review-usage` separates measured provider attempts from reused units and
+reports estimated input-token savings only when a comparable pinned estimate
+exists; otherwise the estimate is `null` and the avoided unit is counted as
+unknown. Deterministic lettering, layout, and artist stages never claim LLM
+savings.
+
 ## Version matrix
 
 Verified locally with the repository's two test environments:
