@@ -200,6 +200,15 @@ class ApiClient:
         path = f"/v1/projects/{quote(project_id)}/editor-commands/jobs/{quote(command_id)}"
         self._request("GET", path, callback)
 
+    def export_manifest(
+        self,
+        project_id: str,
+        export_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = f"/v1/projects/{quote(project_id)}/exports/{quote(export_id)}"
+        self._request("GET", path, callback)
+
     def download(
         self,
         path: str,

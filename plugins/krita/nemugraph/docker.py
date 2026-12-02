@@ -60,9 +60,11 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self.setWindowTitle("NemuGraph")
         self._controller = None
         self._host = None
+        self._client = None
         self._document = None
         self._working_map = None
         self._pending_draft = None
+        self._concept_round = None
         self._build()
         self.canvasChanged()
 
@@ -156,6 +158,10 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
     def set_pending_draft(self, plan: object) -> None:
         self._pending_draft = plan
 
+    def set_concept_round(self, payload: object) -> None:
+        self._concept_round = payload
+        self._update_actions()
+
     def _adapter(self) -> object:
         if self._host is not None:
             return self._host
@@ -178,6 +184,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             token = self._token.text()
             transport = QtTransport()
             client = ApiClient(transport, port=port, token=token)
+            self._client = client
             self._controller = NemuController(
                 client,
                 on_change=self._render_state,
@@ -331,10 +338,148 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._status.setText("generated draft added as a new hidden layer")
 
     def _open_page(self) -> None:
-        if self._host is None:
+        if self._host is None or self._controller is None or self._client is None:
             self._show_error("host_unavailable")
             return
-        self._show_error("choose_an_export")
+        row = self._page_row()
+        if row is None:
+            self._show_error("select_page_and_panel")
+            return
+        export_id = row.get("initial_export_id")
+        if not isinstance(export_id, str):
+            self._show_error("no_initial_export")
+            return
+        project_id = self._controller.state.project_id
+        structural_page_id = row.get("structural_page_id")
+        if not isinstance(project_id, str) or not isinstance(structural_page_id, str):
+            self._show_error("page_not_bound")
+            return
+
+        def manifest_loaded(payload, error):
+            if error is not None or payload is None:
+                self._show_error(getattr(error, "code", "export_unavailable"))
+                return
+            page = next(
+                (
+                    item
+                    for item in payload.get("pages", [])
+                    if item.get("page_id") == structural_page_id
+                ),
+                None,
+            )
+            if page is None:
+                self._show_error("export_page_missing")
+                return
+            members = {
+                member.get("kind"): member
+                for member in page.get("members", [])
+                if isinstance(member, dict)
+            }
+            ora = members.get("ora")
+            layers = members.get("layers")
+            if ora is None or layers is None:
+                self._show_error("export_member_missing")
+                return
+
+            def layers_loaded(result, layers_error):
+                if layers_error is not None or result is None:
+                    self._show_error(getattr(layers_error, "code", "layer_map_unavailable"))
+                    return
+                layers_bytes, _headers = result
+
+                def ora_loaded(ora_result, ora_error):
+                    if ora_error is not None or ora_result is None:
+                        self._show_error(getattr(ora_error, "code", "ora_unavailable"))
+                        return
+                    ora_bytes, _ora_headers = ora_result
+                    self._import_downloaded(
+                        project_id,
+                        structural_page_id,
+                        export_id,
+                        ora,
+                        ora_bytes,
+                        layers_bytes,
+                        row,
+                    )
+
+                self._client.download(
+                    f"/v1/projects/{project_id}/exports/{export_id}/pages/"
+                    f"{structural_page_id}/members/ora",
+                    ora_loaded,
+                    expected_sha256=ora.get("sha256"),
+                )
+
+            self._client.download(
+                f"/v1/projects/{project_id}/exports/{export_id}/pages/"
+                f"{structural_page_id}/members/layers",
+                layers_loaded,
+                expected_sha256=layers.get("sha256"),
+            )
+
+        self._client.export_manifest(project_id, export_id, manifest_loaded)
+
+    def _import_downloaded(
+        self,
+        project_id: str,
+        structural_page_id: str,
+        export_id: str,
+        ora_member: object,
+        ora_bytes: bytes,
+        layers_bytes: bytes,
+        row: object,
+    ) -> None:
+        import hashlib
+        import json
+        import tempfile
+        from pathlib import Path
+        from uuid import uuid4
+
+        from .ora import ImportExpectation, prepare_marked_ora, verify_ora
+
+        try:
+            layer_map = json.loads(layers_bytes.decode("utf-8"))
+            if not isinstance(layer_map, dict):
+                raise ValueError("layer map is not an object")
+            verified = verify_ora(
+                ora_bytes,
+                ImportExpectation(
+                    sha256=hashlib.sha256(ora_bytes).hexdigest(),
+                    size_bytes=len(ora_bytes),
+                    page_id=structural_page_id,  # type: ignore[arg-type]
+                ),
+                layer_map,
+            )
+            marked = prepare_marked_ora(ora_bytes, verified)
+            handle = tempfile.NamedTemporaryFile(
+                suffix=".ora", prefix="nemugraph-import-", delete=False
+            )
+            try:
+                handle.write(marked)
+                handle.close()
+                workflow = PageWorkflow(self._adapter(), self._controller)
+                document, working_map = workflow.import_page(
+                    verified,
+                    marked_path=handle.name,
+                    document_id=str(uuid4()),
+                    project_id=project_id,
+                    page_id=str(row.get("page_id")),
+                    creative_revision_id=str(row.get("current_head_revision_id")),
+                    structural_manifest_id=str(row.get("structural_manifest_id")),
+                    structural_page_id=structural_page_id,
+                    export_id=export_id,
+                )
+            finally:
+                try:
+                    Path(handle.name).unlink()
+                except OSError:
+                    pass
+        except Exception as error:
+            self._show_error(getattr(error, "code", "import_failed"))
+            return
+        self._document = document
+        self._working_map = working_map
+        self._status.setText("verified page imported; save a new .kra to begin")
+        self._update_actions()
 
     def _open_working(self) -> None:
         if self._document is None or self._working_map is None:
@@ -353,7 +498,42 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._show_error("export_requires_confirmation")
 
     def _decide(self, action: str) -> None:
-        self._show_error("decision_requires_exact_review")
+        if self._controller is None or self._concept_round is None:
+            self._show_error("decision_requires_exact_review")
+            return
+        from uuid import uuid4
+
+        round_payload = self._concept_round
+        candidates = round_payload.get("candidates", [])
+        if not candidates:
+            self._show_error("no_concept_candidate")
+            return
+        candidate = candidates[0]
+        command = {
+            "kind": "concept_decision",
+            "command_id": str(uuid4()),
+            "run_id": str(round_payload.get("run_id")),
+            "interrupt_id": str(round_payload.get("interrupt_id")),
+            "review_id": str(round_payload.get("review_id")),
+            "expected_head": str(round_payload.get("expected_head")),
+            "expected_entry": (
+                None
+                if round_payload.get("expected_entry_id") is None
+                else {
+                    "id": str(round_payload.get("expected_entry_id")),
+                    "version": int(round_payload.get("expected_entry_version")),
+                }
+            ),
+            "candidate_id": str(candidate.get("candidate_id")),
+            "candidate_version": int(candidate.get("candidate_version")),
+            "action": action,
+            "note": None,
+        }
+        try:
+            self._controller.reserve(command)
+            self._controller.execute(command)
+        except Exception as error:
+            self._show_error(getattr(error, "code", "decision_failed"))
 
 
 __all__ = ["NemuGraphDocker"]
