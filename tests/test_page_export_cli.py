@@ -6,7 +6,10 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from uuid import UUID
 
@@ -138,6 +141,19 @@ def test_cli_exports_all_pages_and_page_three_has_seven_groups(tmp_path: Path) -
     }
     author = [row for row in layer_map.rows if row.owner == "artist"]
     assert author and all(row.role == "author_overlays" for row in author)
+    ora_member = next(member for member in page_three.members if member.kind == "ora")
+    ora_path = (
+        root
+        / "pages/layered/page-composition"
+        / str(page_three.page_id)
+        / f"{ora_member.sha256}.ora"
+    )
+    with zipfile.ZipFile(ora_path) as archive:
+        stack = ET.fromstring(archive.read("stack.xml")).find("stack")
+        assert stack is not None
+        visibility = {group.attrib["name"]: group.attrib["visibility"] for group in stack}
+    assert visibility["Author Overlays"] == "visible"
+    assert visibility["Structural Guides"] == "hidden"
     text_member = next(member for member in page_three.members if member.kind == "text")
     text = repository.read_page_text(page_three.page_id, text_member)
     assert [item.text for item in text.items] == ["ザアア", "「また明日」"]
@@ -290,7 +306,67 @@ def test_missing_export_codecs_exit_two_and_help_still_works(
     assert "invalid_data" in stderr
 
 
-def test_krita_acceptance_package_manifest_is_addressable(tmp_path: Path) -> None:
+def test_missing_export_codecs_in_subprocess_keep_help_and_exit_two(tmp_path: Path) -> None:
+    script = """
+import sys
+
+class Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "PIL" or fullname.startswith("PIL.") or fullname == "fontTools" or fullname.startswith("fontTools."):
+            raise ModuleNotFoundError(fullname)
+        return None
+
+sys.meta_path.insert(0, Blocker())
+from nemu_graph.cli import main
+raise SystemExit(
+    main(
+        [
+            "page-export",
+            "--project-root",
+            sys.argv[1],
+            "--structural-manifest-id",
+            "0" * 64,
+            "--inputs",
+            "scripts/page-export.json",
+        ]
+    )
+)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "invalid_data" in result.stderr
+
+    help_script = """
+import sys
+
+class Blocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "PIL" or fullname.startswith("PIL.") or fullname == "fontTools" or fullname.startswith("fontTools."):
+            raise ModuleNotFoundError(fullname)
+        return None
+
+sys.meta_path.insert(0, Blocker())
+from nemu_graph.cli import main
+raise SystemExit(main(["page-export", "--help"]))
+"""
+    help_result = subprocess.run(
+        [sys.executable, "-c", help_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert help_result.returncode == 0, help_result.stderr
+    assert "page-export" in help_result.stdout
+
+
+def test_krita_acceptance_package(tmp_path: Path) -> None:
     """Write the exact acceptance manifest and ORA paths for manual Krita open."""
 
     _ctx, root, structural = _published(tmp_path)

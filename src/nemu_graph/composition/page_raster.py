@@ -198,7 +198,7 @@ def _shape_and_ink(text: TextReservationV1, ink_png: bytes) -> bytes:
     if text.kind == "dialogue":
         draw.rounded_rectangle(extent, radius=12, fill=_WHITE, outline=_BLACK, width=2)
     elif text.kind == "caption":
-        draw.rectangle(extent, fill=_WHITE, outline=_BLACK, width=2)
+        draw.rectangle(extent, outline=_BLACK, width=2)
     with Image.open(BytesIO(ink_png)) as ink:
         ink.load()
         image.alpha_composite(ink.convert("RGBA"), (0, 0))

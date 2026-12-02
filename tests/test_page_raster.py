@@ -133,6 +133,20 @@ def test_text_layers_keep_source_text_and_separate_sfx(tmp_path: Path) -> None:
         assert image.convert("RGBA").getpixel((10, 10))[3] == 255
 
 
+def test_caption_shape_is_outline_only(tmp_path: Path) -> None:
+    _ctx, base = _fixture(tmp_path)
+    composition, assets = base.load_page(2)
+    composed = compose_page(composition, assets)
+    caption_id = next(item.text_id for item in composition.text.items if item.kind == "caption")
+    leaf = next(
+        layer for layer in composed.layers if layer.kind == "layer" and layer.text_id == caption_id
+    )
+    with Image.open(BytesIO(leaf.png or b"")) as image:
+        rgba = image.convert("RGBA")
+        assert rgba.getpixel((1, 1))[3] == 255
+        assert rgba.getpixel((10, 10))[3] == 0
+
+
 def test_left_and_right_anchored_ink_stay_unmirrored(tmp_path: Path) -> None:
     _ctx, base = _fixture(tmp_path)
     composition, _assets = base.load_page(2)

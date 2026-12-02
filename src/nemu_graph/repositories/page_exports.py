@@ -72,15 +72,17 @@ class PageExportRepository:
             raise StorageError("page export member is missing")
         return data
 
-    def _publish(self, relative: str, data: bytes) -> None:
+    def _publish(self, relative: str, data: bytes) -> bool:
         path = self._path(relative)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             publish_exclusive(path, data)
+            return True
         except FileExistsError:
             existing = self._read_required(relative)
             if existing != data:
                 raise StorageError("page export member collided with different bytes") from None
+            return False
         except OSError:
             raise StorageError("page export member could not be published") from None
 
@@ -91,15 +93,23 @@ class PageExportRepository:
         return f"{base}/{page_id}/{digest}.{_SUFFIXES[kind]}"
 
     def publish_member(self, page_id: UUID, kind: str, data: bytes) -> PageExportMemberV1:
+        return self.publish_member_with_status(page_id, kind, data)[0]
+
+    def publish_member_with_status(
+        self, page_id: UUID, kind: str, data: bytes
+    ) -> tuple[PageExportMemberV1, bool]:
+        """Publish one member and report whether an identical one already existed."""
+
         digest = _sha256(data)
         relative = self.member_relative(page_id, kind, digest)
-        self._publish(relative, data)
-        return PageExportMemberV1(
+        reused = not self._publish(relative, data)
+        member = PageExportMemberV1(
             kind=kind,  # type: ignore[arg-type]
             sha256=digest,
             size_bytes=len(data),
             media_type=PAGE_EXPORT_MEDIA_TYPES[kind],
         )
+        return member, reused
 
     def read_member(self, page_id: UUID, member: PageExportMemberV1) -> bytes:
         relative = self.member_relative(page_id, member.kind, member.sha256)

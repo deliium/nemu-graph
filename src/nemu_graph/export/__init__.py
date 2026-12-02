@@ -1,5 +1,5 @@
-"""Reserved boundary for future page export.
+"""Deterministic OpenRaster, PNG, and PDF encoders.
 
-Export will flatten or convert a composed asset. No exporter ships in the
-foundation milestone.
+Encoders accept composed page values and bytes, perform no I/O, and add no
+editor-specific metadata.
 """

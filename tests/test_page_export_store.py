@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from uuid import UUID
 
@@ -197,6 +198,59 @@ def test_all_page_run_fails_on_invalid_sibling_optional_input(tmp_path: Path) ->
     assert error.value.code == "invalid_data"
     assert error.value.findings[0]["code"] == "overlay_mismatch"
     assert pages
+
+
+def test_repeat_export_reuses_members_and_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _ctx, root, structural = _base(tmp_path)
+    export_pages(
+        root,
+        structural_manifest_id=structural.manifest_id,
+        inputs_path="scripts/page-export.json",
+    )
+    with caplog.at_level(logging.DEBUG, logger="nemu_graph.transport.page_export_runtime"):
+        export_pages(
+            root,
+            structural_manifest_id=structural.manifest_id,
+            inputs_path="scripts/page-export.json",
+        )
+    events = [getattr(record, "event", None) for record in caplog.records]
+    assert "page_export_member_reused" in events
+
+
+def test_selected_and_all_exports_share_common_members(tmp_path: Path) -> None:
+    _ctx, root, structural = _base(tmp_path)
+    all_result = export_pages(
+        root,
+        structural_manifest_id=structural.manifest_id,
+        inputs_path="scripts/page-export.json",
+    )
+    selected_result = export_pages(
+        root,
+        structural_manifest_id=structural.manifest_id,
+        inputs_path="scripts/page-export.json",
+        page_number=2,
+    )
+    repository = PageExportRepository(Workspace(root))
+    all_manifest, _ = repository.read_verified(all_result.export_id)
+    selected_manifest, _ = repository.read_verified(selected_result.export_id)
+    all_members = {member.kind: member for member in all_manifest.pages[1].members}
+    selected_members = {member.kind: member for member in selected_manifest.pages[0].members}
+    assert all_members == selected_members
+
+
+def test_selected_page_skips_invalid_sibling_optional_input(tmp_path: Path) -> None:
+    _ctx, root, structural = _base(tmp_path)
+    _request_with_overlays(root, structural)
+    (root / "scripts" / "overlay-3.png").unlink()
+    result = export_pages(
+        root,
+        structural_manifest_id=structural.manifest_id,
+        inputs_path="scripts/page-export.json",
+        page_number=2,
+    )
+    assert result.page_count == 1
 
 
 def test_unknown_draft_selector_is_reported_without_output(tmp_path: Path) -> None:

@@ -1,5 +1,5 @@
-"""Reserved boundary for future deterministic SVG/OpenRaster assembly.
+"""Deterministic structural SVG and bounded RGBA page composition.
 
-Composition will assemble layers from persisted inputs and layout results. No
-composer implementation ships in the foundation milestone.
+Geometry comes from verified structural layout values. Raster assembly never
+reads files or mutates creative state.
 """

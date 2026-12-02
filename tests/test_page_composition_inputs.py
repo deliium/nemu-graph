@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 from uuid import UUID
 
@@ -31,8 +32,15 @@ DRAFT_TWO = UUID("aaaaaaaa-0000-4000-8000-000000000002")
 OVERLAY_ID = UUID("bbbbbbbb-0000-4000-8000-000000000001")
 
 
-def _fixture(tmp_path: Path, fixture: str = "chapter-story-plan-sfx.md"):
-    ctx = support.publish_structural_direction_fixture(tmp_path, fixture)
+def _fixture(
+    tmp_path: Path,
+    fixture: str = "chapter-story-plan-sfx.md",
+    *,
+    published_project=None,
+):
+    ctx = support.publish_structural_direction_fixture(
+        tmp_path, fixture, published_project=published_project
+    )
     root = ctx["workspace"].root
     result = export_structural_nemu(root, direction_id=ctx["direction_id"], preset="compact")
     support.write_page_export_request(ctx["workspace"])
@@ -116,6 +124,17 @@ def test_structural_page_inputs_are_exact_and_do_not_relayout(tmp_path: Path) ->
         session.load_page(2)
     finally:
         layout_module.layout_page = original
+
+
+def test_verified_input_and_asset_events_are_emitted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _ctx, _result, session = _fixture(tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="nemu_graph.transport.page_export_runtime"):
+        session.load_page(3)
+    events = {getattr(record, "event", None) for record in caplog.records}
+    assert "page_export_input_verified" in events
+    assert "page_export_assets_verified" in events
 
 
 def test_wrong_projected_input_fingerprint_fails_closed(tmp_path: Path) -> None:
@@ -222,6 +241,49 @@ def test_selected_draft_is_published_and_exactly_bound(tmp_path: Path) -> None:
     assert [item.draft_id for item in resolved.drafts] == [DRAFT_TWO]
     assert [item[0] for item in assets.draft_png] == [panel_id]
     assert resolved.drafts[0].media_id == hashlib.sha256(assets.draft_png[0][1]).hexdigest()
+
+
+def test_mixed_approvals_keep_only_applicable_approved_references(tmp_path: Path) -> None:
+    published = support.publish_example_project_with_mixed_approvals(tmp_path)
+    _ctx, _result, session = _fixture(tmp_path, published_project=published)
+    composition, _ = session.load_page(1)
+    assert composition.references
+    assert all(reference.approval.version == 1 for reference in composition.references)
+
+
+def test_draft_bound_to_a_different_structural_preset_is_rejected(tmp_path: Path) -> None:
+    _ctx, _result, session = _fixture(tmp_path)
+    composition, _ = session.load_page(3)
+    panel_id = composition.layout.reading_order[0]
+    page = session.published.page(3)
+    references = _verified_render_references(
+        page, panel_id, session.revision, Workspace(session.root)
+    )
+    wrong = _draft_provenance(session, 3, panel_id).model_copy(
+        update={"structural_manifest_id": "0" * 64, "layout_sha256": "1" * 64}
+    )
+    support.publish_bound_draft(
+        Workspace(session.root),
+        draft_id=DRAFT_ONE,
+        provenance=wrong,
+        references=references,
+        png=support.make_png(64, 64),
+    )
+    updated = _request(
+        session,
+        {
+            "pages": [
+                {
+                    "page_id": str(composition.page_id),
+                    "drafts": [{"panel_id": str(panel_id), "draft_id": str(DRAFT_ONE)}],
+                }
+            ]
+        },
+    )
+    with pytest.raises(PageExportError) as error:
+        updated.load_page(3)
+    assert error.value.code == "storage_error"
+    assert error.value.findings[0]["code"] == "draft_mismatch"
 
 
 def test_bad_overlay_and_unpublished_draft_are_reported(tmp_path: Path) -> None:

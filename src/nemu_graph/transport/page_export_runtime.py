@@ -244,6 +244,15 @@ class PageExportInputs:
                 "disposition": "verified",
             },
         )
+        _LOGGER.debug(
+            "page export assets verified",
+            extra={
+                "event": "page_export_assets_verified",
+                "command": "page-export",
+                "entity_id": str(projected.page_id),
+                "disposition": "verified",
+            },
+        )
         return composition, assets
 
     def _font_bytes(self, layout: StructuralPageLayoutV1) -> bytes | None:
@@ -803,13 +812,27 @@ def export_pages(
         )
         layers_bytes = encode_json(layer_map)
         text_bytes = encode_json(composition.text)
-        members = [
-            repository.publish_member(composition.page_id, "png", png),
-            repository.publish_member(composition.page_id, "pdf", pdf),
-            repository.publish_member(composition.page_id, "ora", encoded.ora),
-            repository.publish_member(composition.page_id, "layers", layers_bytes),
-            repository.publish_member(composition.page_id, "text", text_bytes),
-        ]
+        members = []
+        for kind, data in (
+            ("png", png),
+            ("pdf", pdf),
+            ("ora", encoded.ora),
+            ("layers", layers_bytes),
+            ("text", text_bytes),
+        ):
+            member, reused = repository.publish_member_with_status(composition.page_id, kind, data)
+            members.append(member)
+            if reused:
+                _LOGGER.debug(
+                    "page export member reused",
+                    extra={
+                        "event": "page_export_member_reused",
+                        "command": "page-export",
+                        "entity_id": str(composition.page_id),
+                        "artifact_id": member.sha256,
+                        "disposition": "reused",
+                    },
+                )
         record = _page_record(composition, members)
         records.append(record)
         _LOGGER.debug(

@@ -87,7 +87,8 @@ published `.text.json` member even though their ORA layers are rasterized.
 
 ## Determinism and outputs
 
-A page publishes five immutable members under content-addressed paths:
+A page publishes five immutable page members plus one export manifest under
+content-addressed paths:
 
 | Member | Path |
 |---|---|
@@ -116,7 +117,10 @@ use fixed codes such as `font_required`, `font_invalid`, `glyph_missing`,
 `text_unfit`, `invalid_layer_png`, `invalid_layer_dimensions`,
 `draft_not_published`, `draft_mismatch`, `overlay_mismatch`, and `layer_limit`.
 Logs contain only allowlisted fields; source text, paths, prompts, and raw
-exceptions are never logged.
+exceptions are never logged. Transport emits the fixed events
+`page_export_input_verified`, `page_export_assets_verified`,
+`page_export_composed`, `page_export_member_reused`, and
+`page_export_published`; the CLI owns `page_export_failed`.
 
 A selected-page export resolves only that page's optional inputs and publishes
 only that page's members. It does not read or rewrite sibling outputs, prior
@@ -140,7 +144,7 @@ never reads or writes `.kra` files.
 - Static: ZIP order/timestamps, `stack.xml`, sidecar map, PNG equality, PDF xref
   and inflated RGB samples passed offline.
 - Editor: Krita 6.0.5 on Linux opened the fixture `.ora` through `xvfb-run -a
-  krita --export --export-filename <png> <ora>` and flattened it byte-for-pixel
+  krita --export --export-filename <png> <ora>` and flattened it pixel-for-pixel
   equal to the published preview PNG.
 - Layer inspection: Krita saved the imported document as `.kra` and its
   `maindoc.xml` records all seven groups in order — Author Overlays, SFX,
@@ -159,11 +163,16 @@ never reads or writes `.kra` files.
 python -m pip install -e '.[dev,page-export]'
 python -m pytest -q tests/test_page_composition_inputs.py tests/test_page_raster.py \
   tests/test_page_export_formats.py tests/test_page_export_store.py tests/test_page_export_cli.py
+python -m pytest -q \
+  tests/test_page_export_cli.py::test_krita_acceptance_package \
+  --basetemp=/tmp/opencode/<fresh-page-export-dir>
 ```
 
-A real fixture open in Krita 5.2+ is required acceptance evidence. Until that
-inspection is recorded, editor import remains outstanding even when the static
-ZIP/XML/PNG/PDF checks pass.
+The acceptance test writes `page-export-acceptance.json` in its workspace with
+the exact ORA and preview paths. Open that ORA in Krita 5.2+ and compare the
+flattened result with the preview. Interactive GUI layer toggling is still a
+manual check; the exported visibility flags and sidecar map are the recorded
+basis until that step is performed.
 
 ## See Also
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 import zlib
 from pathlib import Path
@@ -17,7 +18,7 @@ from nemu_graph.domain.render_drafts import (
     canonical_bytes,
     value_digest,
 )
-from nemu_graph.errors import InvalidDataError, StorageError
+from nemu_graph.errors import InvalidDataError, PageExportLimitError, StorageError
 from nemu_graph.repositories.render_artifacts import (
     FilesystemRenderArtifactStore,
     sanitize_png,
@@ -225,6 +226,37 @@ def test_published_readback_requires_the_ledger_link(tmp_path: Path) -> None:
     assert artifacts.read_published_media(job, read.media_id)
     with pytest.raises(StorageError):
         artifacts.read_published_media(job, "f" * 64)
+
+
+def test_published_bundle_is_bounded_and_reads_media_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft_id = UUID("aaaaaaaa-0000-4000-8000-000000000008")
+    workspace, store, job = _output_ready(tmp_path, draft_id)
+    artifacts = FilesystemRenderArtifactStore(workspace)
+    manifest = artifacts.stage_candidate(job, support.make_png(64, 64))
+    job = store.publish(
+        draft_id,
+        expected_revision=job.revision,
+        manifest_id=value_digest(manifest),
+        media_sha256=manifest.png_sha256,
+        expected_head=job.expected_head,
+    )
+
+    opened: list[str] = []
+    original = Path.open
+
+    def counting_open(self: Path, *args: object, **kwargs: object):
+        opened.append(self.suffix)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    read_manifest, media = artifacts.read_published_bundle(job, max_media_bytes=manifest.size_bytes)
+    assert read_manifest == manifest
+    assert hashlib.sha256(media).hexdigest() == manifest.png_sha256
+    assert opened.count(".png") == 1
+    with pytest.raises(PageExportLimitError):
+        artifacts.read_published_bundle(job, max_media_bytes=manifest.size_bytes - 1)
 
 
 def test_artist_files_are_never_touched(tmp_path: Path) -> None:
