@@ -51,6 +51,7 @@ from nemu_graph.transport.workflow_runtime import (
     build_continuity_run_inputs,
     export_pages,
     export_structural_nemu,
+    local_api_openapi,
     open_workflow_service,
     publish_visual_context,
     read_concept_command,
@@ -73,6 +74,7 @@ from nemu_graph.transport.workflow_runtime import (
     review_render,
     review_status,
     review_usage,
+    serve_local_api,
     start_concept_workflow,
     start_panel_direction,
     start_review,
@@ -546,7 +548,40 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _build_workflow_parser(subparsers)
     _build_render_parser(subparsers)
+    _build_serve_parser(subparsers)
     return parser
+
+
+def _build_serve_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    serve = subparsers.add_parser(
+        "serve",
+        help="run the authenticated loopback editor API for one project",
+    )
+    serve.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    serve.add_argument("--port", type=int, default=8765, metavar="N")
+    serve.add_argument(
+        "--commands",
+        action="store_true",
+        help="enable the negotiated editor command extension",
+    )
+    serve.add_argument("--reviewer-id", type=UUID, default=None, metavar="UUID")
+    serve.add_argument(
+        "--bindings-file",
+        default=None,
+        metavar="RELATIVE_JSON",
+        help="operator-authored editor bindings inside the project workspace",
+    )
+    serve.add_argument(
+        "--print-openapi",
+        action="store_true",
+        help="print the reproducible OpenAPI document without listening",
+    )
+    serve.add_argument(
+        "--log-level",
+        choices=_LOG_LEVELS,
+        default="INFO",
+        help="stderr log level for this command (default: INFO)",
+    )
 
 
 def _structural_diagnostic(
@@ -759,9 +794,7 @@ def _review_status_payload(status: ReviewStatus) -> dict[str, object]:
 
 
 def _emit_review_status(status: ReviewStatus) -> None:
-    print(
-        json.dumps(_review_status_payload(status), ensure_ascii=False, sort_keys=True)
-    )
+    print(json.dumps(_review_status_payload(status), ensure_ascii=False, sort_keys=True))
 
 
 def _emit_review_usage(usage: ReviewUsage) -> None:
@@ -779,12 +812,8 @@ def _emit_review_usage(usage: ReviewUsage) -> None:
                 "observed_input_tokens": stage.observed_input_tokens,
                 "observed_output_tokens": stage.observed_output_tokens,
                 "unknown_usage_attempts": stage.unknown_usage_attempts,
-                "estimated_input_tokens_avoided": (
-                    stage.estimated_input_tokens_avoided
-                ),
-                "avoided_units_without_estimate": (
-                    stage.avoided_units_without_estimate
-                ),
+                "estimated_input_tokens_avoided": (stage.estimated_input_tokens_avoided),
+                "avoided_units_without_estimate": (stage.avoided_units_without_estimate),
                 "failed_attempts": [
                     {"effect_key": effect, "ordinal": ordinal, "error_code": code}
                     for effect, ordinal, code in stage.failed_attempts
@@ -856,9 +885,7 @@ def _review_command(args: argparse.Namespace) -> int:
     except NemuError as error:
         return _workflow_failure(error, args.log_level)
     except ValueError:
-        return _workflow_failure(
-            InvalidDataError("review request is invalid"), args.log_level
-        )
+        return _workflow_failure(InvalidDataError("review request is invalid"), args.log_level)
 
 
 def _continuity_diagnostic(code: str, log_level: str) -> int:
@@ -1031,9 +1058,7 @@ def _workflow(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     if args.workflow_command is None:
         return 0
-    if isinstance(args.workflow_command, str) and args.workflow_command.startswith(
-        "review-"
-    ):
+    if isinstance(args.workflow_command, str) and args.workflow_command.startswith("review-"):
         return _review_command(args)
     if args.workflow_command == "concept-brief":
         lookup = read_planned_concept_brief(
@@ -1480,6 +1505,42 @@ def _render(args: argparse.Namespace) -> int:
         return _render_failure(InvalidDataError("render request is invalid"), args.log_level)
 
 
+def _serve(args: argparse.Namespace) -> int:
+    if args.print_openapi:
+        document = local_api_openapi(args.port)
+        print(json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        return 0
+    if not 0 <= args.port <= 65535:
+        print("serve: --port must be between 0 and 65535", file=sys.stderr)
+        return 2
+    if args.commands and args.reviewer_id is None:
+        print(
+            "serve: --commands requires an explicit --reviewer-id",
+            file=sys.stderr,
+        )
+        return 2
+    configure_logging(args.log_level)
+    try:
+        token, port, server = serve_local_api(
+            args.project_root,
+            port=args.port,
+            commands=args.commands,
+            reviewer_id=args.reviewer_id,
+            bindings_path=args.bindings_file,
+        )
+    except NemuError as error:
+        print(f"serve: {error.code}", file=sys.stderr)
+        return 1
+    print(f"NEMUGRAPH_API_PORT={port}", flush=True)
+    print(f"NEMUGRAPH_API_TOKEN={token}", flush=True)
+    try:
+        server.serve_forever()  # type: ignore[attr-defined]
+    except KeyboardInterrupt:
+        server.shutdown()  # type: ignore[attr-defined]
+        return 0
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
 
@@ -1499,6 +1560,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _structural_nemu(args)
     if args.command == "page-export":
         return _page_export(args)
+    if args.command == "serve":
+        return _serve(args)
 
     parser.error(f"unknown command: {args.command}")
     return 2

@@ -293,6 +293,30 @@ class RevisionReviewRepository:
                     return True
         return False
 
+    def run_ids(self) -> tuple[UUID, ...]:
+        """List registered review run identifiers without touching checkpoints."""
+
+        try:
+            connection = self._connect(write=False)
+        except NotFoundError:
+            return ()
+        with closing(connection) as open_connection:
+            if self._schema_version(open_connection) is None:
+                return ()
+            try:
+                rows = open_connection.execute(
+                    "SELECT run_id FROM revision_review_run ORDER BY run_id"
+                ).fetchall()
+            except sqlite3.Error:
+                raise StorageError("review runs could not be read") from None
+        identifiers: list[UUID] = []
+        for row in rows:
+            identifier = _uuid_or_none(row[0])
+            if identifier is None:
+                raise StorageError("review run identifier is corrupt")
+            identifiers.append(identifier)
+        return tuple(identifiers)
+
     def initialize(self) -> None:
         """Create additive review tables under an existing project database."""
 
@@ -340,12 +364,14 @@ class RevisionReviewRepository:
                     "SELECT 1 FROM revision_review_run WHERE project_id = ? "
                     "AND chapter_id = ? AND creative_head = ? AND status IN "
                     "('running','interrupted')",
-                    (str(start.project_id), str(start.chapter_id), str(start.expected_creative_head)),
+                    (
+                        str(start.project_id),
+                        str(start.chapter_id),
+                        str(start.expected_creative_head),
+                    ),
                 ).fetchone():
                     # Multiple active runs are legal, but not for the same target.
-                    target_json = json.dumps(
-                        start.target.model_dump(mode="json"), sort_keys=True
-                    )
+                    target_json = json.dumps(start.target.model_dump(mode="json"), sort_keys=True)
                     conflicting = connection.execute(
                         "SELECT target_json FROM revision_review_run WHERE project_id = ? "
                         "AND chapter_id = ? AND creative_head = ? AND status IN "
@@ -379,9 +405,7 @@ class RevisionReviewRepository:
                         start.retry_budget,
                         None
                         if start.render is None
-                        else json.dumps(
-                            start.render.model_dump(mode="json"), sort_keys=True
-                        ),
+                        else json.dumps(start.render.model_dump(mode="json"), sort_keys=True),
                         now,
                         now,
                     ),
@@ -417,9 +441,7 @@ class RevisionReviewRepository:
         """Persist the verified round-zero snapshot for restart materialization."""
 
         digest = _sha(data)
-        path = owned_path(
-            self._workspace.root, f".nemu/revision-review/baselines/{digest}.json"
-        )
+        path = owned_path(self._workspace.root, f".nemu/revision-review/baselines/{digest}.json")
         self._publish_file(path, data)
         with closing(self._connect(write=True)) as connection:
             try:
@@ -716,9 +738,7 @@ class RevisionReviewRepository:
                         interrupt_id,
                         None
                         if decision.edit is None
-                        else json.dumps(
-                            decision.edit.model_dump(mode="json"), sort_keys=True
-                        ),
+                        else json.dumps(decision.edit.model_dump(mode="json"), sort_keys=True),
                         _now(),
                     ),
                 )
@@ -806,9 +826,7 @@ class RevisionReviewRepository:
                 ).fetchone()
                 current_parent = None if accepted is None else str(accepted["revision_id"])
                 expected_parent = (
-                    None
-                    if decision.expected_parent is None
-                    else str(decision.expected_parent)
+                    None if decision.expected_parent is None else str(decision.expected_parent)
                 )
                 if current_parent != expected_parent:
                     raise WorkflowConflictError("accepted review parent changed")
@@ -850,8 +868,7 @@ class RevisionReviewRepository:
                     ),
                 )
                 connection.execute(
-                    "UPDATE revision_review_decision SET outcome = 'applied' "
-                    "WHERE decision_id = ?",
+                    "UPDATE revision_review_decision SET outcome = 'applied' WHERE decision_id = ?",
                     (str(decision.decision_id),),
                 )
                 connection.execute(
@@ -900,8 +917,7 @@ class RevisionReviewRepository:
                     connection.rollback()
                     return
                 connection.execute(
-                    "UPDATE revision_review_decision SET outcome = 'applied' "
-                    "WHERE decision_id = ?",
+                    "UPDATE revision_review_decision SET outcome = 'applied' WHERE decision_id = ?",
                     (str(decision.decision_id),),
                 )
                 connection.execute(
@@ -1011,16 +1027,12 @@ class RevisionReviewRepository:
         if key != digest:
             raise InvalidDataError("review render media digest is invalid")
         self._publish_file(
-            owned_path(
-                self._workspace.root, f".nemu/revision-review/media/{key}.png"
-            ),
+            owned_path(self._workspace.root, f".nemu/revision-review/media/{key}.png"),
             data,
         )
 
     def read_render_media(self, digest: str) -> bytes:
-        path = owned_path(
-            self._workspace.root, f".nemu/revision-review/media/{digest}.png"
-        )
+        path = owned_path(self._workspace.root, f".nemu/revision-review/media/{digest}.png")
         try:
             data = path.read_bytes()
         except FileNotFoundError:
@@ -1301,9 +1313,7 @@ class RevisionReviewRepository:
                 Literal["waiting", "published", "failed", "cancelled", "stale"],
                 str(row["status"]),
             ),
-            media_digest=(
-                None if row["media_digest"] is None else str(row["media_digest"])
-            ),
+            media_digest=(None if row["media_digest"] is None else str(row["media_digest"])),
         )
 
     # -- row mapping ---------------------------------------------------------
@@ -1399,9 +1409,7 @@ class RevisionReviewRepository:
             ordinal=int(row["ordinal"]),
             stage=str(row["stage"]),
             node_scope=str(row["node_scope"]),
-            state=cast(
-                Literal["reserved", "completed", "failed", "ambiguous"], str(row["state"])
-            ),
+            state=cast(Literal["reserved", "completed", "failed", "ambiguous"], str(row["state"])),
             credit_consumed=bool(row["credit_consumed"]),
             input_tokens=None if row["input_tokens"] is None else int(row["input_tokens"]),
             output_tokens=None if row["output_tokens"] is None else int(row["output_tokens"]),

@@ -35,6 +35,18 @@ class NotFoundError(NemuError):
     code = "not_found"
 
 
+class UnauthorizedError(NemuError):
+    """A local API request did not carry a valid session credential."""
+
+    code = "unauthorized"
+
+
+class ForbiddenError(NemuError):
+    """A local API request is authenticated but not permitted."""
+
+    code = "forbidden"
+
+
 class RevisionConflictError(NemuError):
     """A revision publication lost a compare-and-swap race or conflicted."""
 

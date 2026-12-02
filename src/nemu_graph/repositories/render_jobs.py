@@ -266,6 +266,27 @@ class SQLiteRenderJobStore:
         finally:
             connection.close()
 
+    def list_published_for_panel(self, project_id: UUID, panel_id: UUID) -> tuple[RenderJobV1, ...]:
+        """List sealed panel drafts by exact logical target suffix."""
+
+        connection = self._connect(write=False)
+        try:
+            self._validate_schema(connection)
+            schema, _jobs = self._tables(connection)
+            if not schema:
+                return ()
+            rows = connection.execute(
+                f"SELECT * FROM {_JOBS_TABLE} WHERE project_id = ? "
+                "AND target_kind = 'panel' AND state = 'published' "
+                "AND target_key LIKE ? ORDER BY draft_id",
+                (str(project_id), f"%:{panel_id}"),
+            ).fetchall()
+            return tuple(self._decode(row) for row in rows)
+        except sqlite3.Error:
+            raise StorageError("render journal could not be read") from None
+        finally:
+            connection.close()
+
     def reserve(
         self,
         *,

@@ -563,8 +563,9 @@ def load_page_composition_inputs(
     project_root: Path,
     *,
     structural_manifest_id: str,
-    inputs_path: str,
+    inputs_path: str | None = None,
     page_number: int | None = None,
+    request: PageExportRequestV1 | None = None,
 ) -> PageExportInputs:
     """Verify one chapter and parse the request; resolve pages on demand."""
 
@@ -576,6 +577,8 @@ def load_page_composition_inputs(
         raise InvalidDataError("structural manifest identifier is invalid")
     if page_number is not None and (type(page_number) is not int or page_number < 1):
         raise InvalidDataError("page export selector is invalid")
+    if request is None and inputs_path is None:
+        raise InvalidDataError("page export request is required")
     workspace = Workspace(project_root)
     repository = WorkflowRuntimeRepository(workspace.root)
     structural = StructuralExportRepository(workspace)
@@ -583,14 +586,16 @@ def load_page_composition_inputs(
         manifest = structural.read_manifest(structural_manifest_id)
     except NotFoundError:
         raise StorageError("structural manifest is missing") from None
-    try:
-        request = PageExportInputRepository(workspace).read_request(inputs_path)
-    except (InvalidDataError, StorageError) as error:
-        raise _fail(
-            "invalid_data" if not isinstance(error, StorageError) else "storage_error",
-            error.message,
-            "invalid_request",
-        ) from None
+    if request is None:
+        assert inputs_path is not None
+        try:
+            request = PageExportInputRepository(workspace).read_request(inputs_path)
+        except (InvalidDataError, StorageError) as error:
+            raise _fail(
+                "invalid_data" if not isinstance(error, StorageError) else "storage_error",
+                error.message,
+                "invalid_request",
+            ) from None
 
     known_pages = {page.page_id for page in manifest.pages}
     for row in request.pages:
@@ -772,8 +777,9 @@ def export_pages(
     project_root: Path,
     *,
     structural_manifest_id: str,
-    inputs_path: str,
+    inputs_path: str | None = None,
     page_number: int | None = None,
+    request: PageExportRequestV1 | None = None,
 ) -> PageExportResultV1:
     """Compose, encode and publish one page or every page in the chapter."""
 
@@ -783,6 +789,7 @@ def export_pages(
         structural_manifest_id=structural_manifest_id,
         inputs_path=inputs_path,
         page_number=page_number,
+        request=request,
     )
     selected = (page_number,) if page_number is not None else session.page_numbers
     repository = PageExportRepository(Workspace(session.root))

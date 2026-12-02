@@ -2734,9 +2734,7 @@ def open_review_service(
         store: RevisionReviewStore,
     ) -> object:
         return build_incremental_review_graph(
-            IncrementalReviewDeps(
-                run=run, store=store, materializer=materializer
-            ),
+            IncrementalReviewDeps(run=run, store=store, materializer=materializer),
             checkpointer,
         )
 
@@ -2785,18 +2783,12 @@ def start_review(
                 return None
             manifest, _ = repository.read_verified(export_id)
             page = next(
-                (
-                    item
-                    for item in manifest.pages
-                    if str(item.page_id) == str(page_id)
-                ),
+                (item for item in manifest.pages if str(item.page_id) == str(page_id)),
                 None,
             )
             if page is None:
                 return None
-            member = next(
-                (item for item in page.members if item.kind == "png"), None
-            )
+            member = next((item for item in page.members if item.kind == "png"), None)
             if member is None:
                 return None
             return repository.read_member(page.page_id, member)
@@ -2839,9 +2831,7 @@ def review_continue(project_root: Path, run_id: UUID) -> ReviewStatus:
     return open_review_service(project_root).continue_run(run_id)
 
 
-def review_render(
-    project_root: Path, run_id: UUID, requirement_id: UUID
-) -> ReviewStatus:
+def review_render(project_root: Path, run_id: UUID, requirement_id: UUID) -> ReviewStatus:
     from nemu_graph.transport.review_stage_context import (
         build_review_render_executor,
     )
@@ -2850,6 +2840,42 @@ def review_render(
         project_root,
         render_executor=build_review_render_executor(project_root),
     ).complete_render(run_id, requirement_id)
+
+
+def local_api_openapi(port: int) -> dict[str, object]:
+    from nemu_graph.transport.local_api import openapi_document
+
+    return openapi_document(port)
+
+
+def serve_local_api(
+    project_root: Path,
+    *,
+    port: int,
+    commands: bool,
+    reviewer_id: UUID | None,
+    bindings_path: str | None,
+) -> tuple[str, int, object]:
+    """Assemble one loopback server through the transport composition root."""
+
+    from nemu_graph.transport.local_api import (
+        LocalApiApp,
+        LocalApiServer,
+        generate_token,
+    )
+
+    token = generate_token()
+    app = LocalApiApp(
+        project_root,
+        token=token,
+        port=port,
+        commands=commands,
+        actor_id=reviewer_id,
+        bindings_path=bindings_path,
+    )
+    server = LocalApiServer(app, port=port)
+    app.set_port(server.port)
+    return token, server.port, server
 
 
 __all__ = [

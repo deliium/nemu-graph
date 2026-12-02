@@ -1175,6 +1175,24 @@ class _RunStore:
             read_registration(self._connection, request)
         return request
 
+    def list(self) -> tuple[StartWorkflow, ...]:
+        try:
+            rows = self._connection.execute(
+                "SELECT run_id FROM workflow_run ORDER BY run_id"
+            ).fetchall()
+        except sqlite3.Error:
+            raise StorageError("workflow runs could not be read") from None
+        runs: list[StartWorkflow] = []
+        for row in rows:
+            try:
+                run_id = UUID(str(row["run_id"]))
+            except (TypeError, ValueError):
+                raise StorageError("workflow run identifier is corrupt") from None
+            request = self.get(run_id)
+            if request is not None:
+                runs.append(request)
+        return tuple(runs)
+
     def _get_request(self, run_id: UUID) -> StartWorkflow | None:
         try:
             row = self._connection.execute(
@@ -3097,6 +3115,12 @@ class WorkflowRuntimeRepository:
                 enabled=version >= GENERATION_CONCEPT_STORAGE_VERSION,
                 writable=False,
             )
+
+    def list_run_requests(self) -> tuple[StartWorkflow, ...]:
+        """Read registered workflow requests without touching checkpoints."""
+
+        with self._open_effects_read() as (connection, _version):
+            return _RunStore(connection).list()
 
     @contextmanager
     def open_visual_write(self) -> Iterator[SQLiteConceptStore]:

@@ -1,0 +1,218 @@
+"""Socket-free contract tests for the authenticated local editor API."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+
+import pytest
+from local_api_support import auth_headers, publish_api_fixture
+
+from nemu_graph.cli import main
+from nemu_graph.transport.local_api import LocalApiApp, openapi_document
+
+TOKEN = "test-token-value"
+
+
+@pytest.fixture()
+def app(tmp_path: Path) -> LocalApiApp:
+    fixture = publish_api_fixture(tmp_path)
+    return LocalApiApp(
+        fixture.workspace.root,
+        token=TOKEN,
+        port=8765,
+        commands=True,
+        actor_id=None,
+        bindings_path=fixture.bindings_path,
+    )
+
+
+def _request(app: LocalApiApp, method: str, target: str, **kwargs):
+    headers = kwargs.pop("headers", auth_headers(TOKEN))
+    body = kwargs.pop("body", b"")
+    return app.dispatch(method, target, headers, body)
+
+
+def test_capabilities_negotiate_read_only_and_command_extensions(tmp_path: Path) -> None:
+    fixture = publish_api_fixture(tmp_path)
+    read_only = LocalApiApp(
+        fixture.workspace.root,
+        token=TOKEN,
+        port=8765,
+        commands=False,
+        bindings_path=fixture.bindings_path,
+    )
+    payload = json.loads(_request(read_only, "GET", "/v1/capabilities").body)
+    assert payload["api_version"] == 1
+    assert payload["extensions"] == {"editor_reads": 1}
+
+    commands = LocalApiApp(
+        fixture.workspace.root,
+        token=TOKEN,
+        port=8765,
+        commands=True,
+        actor_id=None,
+        bindings_path=fixture.bindings_path,
+    )
+    payload = json.loads(_request(commands, "GET", "/v1/capabilities").body)
+    assert payload["extensions"] == {"editor_reads": 1, "editor_commands": 1}
+
+
+def test_authentication_and_transport_rejections(app: LocalApiApp) -> None:
+    assert _request(app, "GET", "/v1/capabilities", headers=[]).status == 401
+    assert (
+        _request(
+            app,
+            "GET",
+            "/v1/capabilities",
+            headers=[("Host", "127.0.0.1:8765"), ("Authorization", "Bearer wrong")],
+        ).status
+        == 401
+    )
+    assert (
+        _request(
+            app,
+            "GET",
+            "/v1/capabilities",
+            headers=[("Authorization", f"Bearer {TOKEN}")],
+        ).status
+        == 400
+    )
+    assert (
+        _request(
+            app,
+            "GET",
+            "/v1/capabilities",
+            headers=auth_headers(TOKEN) + [("Origin", "http://evil.example")],
+        ).status
+        == 400
+    )
+    assert (
+        _request(
+            app,
+            "GET",
+            "/v1/capabilities",
+            headers=auth_headers(TOKEN) + [("Host", "127.0.0.1:8765")],
+        ).status
+        == 400
+    )
+    assert (
+        _request(
+            app,
+            "GET",
+            "/v1/capabilities",
+            headers=auth_headers(TOKEN) + [("Transfer-Encoding", "chunked")],
+        ).status
+        == 400
+    )
+    assert (
+        _request(
+            app,
+            "GET",
+            "/v1/capabilities",
+            headers=auth_headers(TOKEN) + [("Authorization", f"Bearer {TOKEN}")],
+        ).status
+        == 401
+    )
+
+
+def test_unknown_query_and_oversized_body_are_rejected(app: LocalApiApp) -> None:
+    response = _request(app, "GET", "/v1/projects?debug=1")
+    assert response.status == 400
+    response = _request(
+        app,
+        "POST",
+        "/v1/projects/11111111-1111-4111-8111-111111111111/editor-commands/jobs",
+        body=b"{" + b"0" * (256 * 1024) + b"}",
+        headers=auth_headers(TOKEN) + [("Content-Length", str(256 * 1024 + 2))],
+    )
+    assert response.status == 400
+
+
+def test_projects_and_error_envelope(app: LocalApiApp) -> None:
+    response = _request(app, "GET", "/v1/projects")
+    assert response.status == 200
+    payload = json.loads(response.body)
+    assert len(payload["projects"]) == 1
+    missing = _request(app, "GET", "/v1/projects/22222222-2222-4222-8222-222222222222")
+    assert missing.status == 404
+    assert json.loads(missing.body) == {"error": {"code": "not_found"}}
+
+
+def test_openapi_is_reproducible_and_checked_in(app: LocalApiApp) -> None:
+    first = openapi_document(8765)
+    second = openapi_document(8765)
+    assert first == second
+    assert first["openapi"] == "3.1.0"
+    assert "editor-commands" in json.dumps(first)
+    response = _request(app, "GET", "/v1/openapi.json")
+    assert response.status == 200
+    checked_in = Path("docs/openapi/krita-local-v1.json")
+    assert checked_in.is_file()
+    assert json.loads(checked_in.read_text(encoding="utf-8")) == first
+
+
+def test_cli_serve_announces_token_outside_json_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = publish_api_fixture(tmp_path)
+
+    class FakeServer:
+        port = 5555
+
+        def __init__(self, app: object, *, port: int) -> None:
+            self.app = app
+
+        def serve_forever(self) -> None:
+            return
+
+        def shutdown(self) -> None:
+            return
+
+    monkeypatch.setattr("nemu_graph.transport.local_api.LocalApiServer", FakeServer)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        code = main(
+            [
+                "serve",
+                "--project-root",
+                str(fixture.workspace.root),
+                "--port",
+                "0",
+                "--commands",
+                "--reviewer-id",
+                "cccccccc-1111-4111-8111-cccccccccccc",
+                "--bindings-file",
+                fixture.bindings_path,
+                "--log-level",
+                "INFO",
+            ]
+        )
+    assert code == 0
+    output = stdout.getvalue()
+    token_line = next(
+        line for line in output.splitlines() if line.startswith("NEMUGRAPH_API_TOKEN=")
+    )
+    token = token_line.partition("=")[2]
+    assert len(token) >= 32
+    assert token not in stderr.getvalue()
+    assert "NEMUGRAPH_API_PORT=" in output
+
+
+def test_cli_serve_requires_reviewer_for_commands(tmp_path: Path) -> None:
+    fixture = publish_api_fixture(tmp_path)
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        code = main(
+            [
+                "serve",
+                "--project-root",
+                str(fixture.workspace.root),
+                "--commands",
+            ]
+        )
+    assert code == 2
+    assert "reviewer-id" in stderr.getvalue()
