@@ -125,14 +125,14 @@ Predecessor indexes mark these tasks complete. The named service seams were insp
 
 ### Phase 3: Krita client, ORA import and working identity
 
-- [x] Task 7: Install the docker and implement the asynchronous client ([details](phase-03-krita-client-and-import.md#task-7-install-the-docker-and-implement-the-asynchronous-client)) (depends on 1, 2, 3, 4, 5, 6)
-- [x] Task 8: Verify and open a layered ORA page ([details](phase-03-krita-client-and-import.md#task-8-verify-and-open-a-layered-ora-page)) (depends on 2, 3, 7)
-- [x] Task 9: Persist working identity and select panels safely ([details](phase-03-krita-client-and-import.md#task-9-persist-working-identity-and-select-panels-safely)) (depends on 5, 8)
+- [ ] Task 7: Install the docker and implement the asynchronous client ([details](phase-03-krita-client-and-import.md#task-7-install-the-docker-and-implement-the-asynchronous-client)) (depends on 1, 2, 3, 4, 5, 6)
+- [ ] Task 8: Verify and open a layered ORA page ([details](phase-03-krita-client-and-import.md#task-8-verify-and-open-a-layered-ora-page)) (depends on 2, 3, 7)
+- [ ] Task 9: Persist working identity and select panels safely ([details](phase-03-krita-client-and-import.md#task-9-persist-working-identity-and-select-panels-safely)) (depends on 5, 8)
 
 ### Phase 4: Artist actions and release verification
 
-- [x] Task 10: Sync working pages and add new draft versions ([details](phase-04-editing-and-release.md#task-10-sync-working-pages-and-add-new-draft-versions)) (depends on 4, 5, 7, 8, 9)
-- [x] Task 11: Compare concept candidates and exchange editable references ([details](phase-04-editing-and-release.md#task-11-compare-concept-candidates-and-exchange-editable-references)) (depends on 6, 7, 9, 10)
+- [ ] Task 10: Sync working pages and add new draft versions ([details](phase-04-editing-and-release.md#task-10-sync-working-pages-and-add-new-draft-versions)) (depends on 4, 5, 7, 8, 9)
+- [ ] Task 11: Compare concept candidates and exchange editable references ([details](phase-04-editing-and-release.md#task-11-compare-concept-candidates-and-exchange-editable-references)) (depends on 6, 7, 9, 10)
 - [ ] Task 12: Package and verify on the selected Krita build ([details](phase-04-editing-and-release.md#task-12-package-and-verify-on-the-selected-krita-build)) (depends on 10, 11)
 
 ## Commit Plan
