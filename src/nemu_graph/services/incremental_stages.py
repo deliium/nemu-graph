@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from typing import Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -54,6 +54,20 @@ class PreparedCandidate:
         return review_digest(self.manifest)
 
 
+@dataclass(frozen=True)
+class StageExecutionResult:
+    """A rebuilt snapshot plus an optional verified preview raster."""
+
+    snapshot: RevisionSnapshot
+    preview_png: bytes | None = None
+
+
+StageExecutor = Callable[
+    [ReviewRunRecordV1, int, RevisionSnapshot, RevisionEditV1],
+    RevisionSnapshot | StageExecutionResult,
+]
+
+
 class ReviewMaterializer(Protocol):
     """Build a candidate for one round from a verified parent."""
 
@@ -83,6 +97,27 @@ def _json_member(payload: dict[str, object]) -> bytes:
     return (text + "\n").encode("utf-8")
 
 
+def _with_generation_digest(
+    snapshot: RevisionSnapshot, panel_id: str, digest: str
+) -> RevisionSnapshot:
+    pages = []
+    for page in snapshot.pages:
+        panels = tuple(
+            replace(panel, generation_digest=digest)
+            if panel.panel_id == panel_id
+            else panel
+            for panel in page.panels
+        )
+        pages.append(replace(page, panels=panels))
+    return replace(
+        snapshot,
+        pages=tuple(pages),
+        revision_digest=_sha(
+            f"{snapshot.revision_digest}:{panel_id}:{digest}".encode()
+        ),
+    )
+
+
 def _member(member_id: str, kind: str, data: bytes) -> CandidateMemberV1:
     return CandidateMemberV1(
         member_id=member_id,
@@ -108,6 +143,9 @@ class DeterministicReviewMaterializer:
         baseline_digest: str,
         overlay_bytes: Mapping[str, bytes] | None = None,
         render_policy: str = "fixture",
+        stage_executor: StageExecutor | None = None,
+        preview_loader: Callable[[ReviewTargetV1], bytes | None] | None = None,
+        published_media: Callable[[UUID], tuple[str, bytes] | None] | None = None,
     ) -> None:
         if render_policy not in {"fixture", "deferred"}:
             raise InvalidDataError("render policy is unsupported")
@@ -116,6 +154,9 @@ class DeterministicReviewMaterializer:
         self._baseline_digest = baseline_digest
         self._overlay_bytes = dict(overlay_bytes or {})
         self._render_policy = render_policy
+        self._stage_executor = stage_executor
+        self._preview_loader = preview_loader
+        self._published_media = published_media
         self._published: dict[UUID, str] = {}
 
     @property
@@ -141,17 +182,43 @@ class DeterministicReviewMaterializer:
                 overlays = tuple(
                     item for item in overlays if item.slot != overlay.slot
                 ) + (overlay,)
-            snapshot = apply_edit(snapshot, edit)
+            staged_preview: bytes | None = None
+            if self._stage_executor is not None and not isinstance(
+                edit, ArtistPaintEditV1
+            ):
+                executed = self._stage_executor(run, round, snapshot, edit)
+                if isinstance(executed, StageExecutionResult):
+                    snapshot = executed.snapshot
+                    staged_preview = executed.preview_png
+                else:
+                    snapshot = executed
+            else:
+                snapshot = apply_edit(snapshot, edit)
+        else:
+            staged_preview = None
         previous_graph = None if previous is None else previous.plan.graph
         plan = plan_revision(previous_graph, snapshot)
         requirement = None
+        rendered_png: bytes | None = None
+        rendered_digest: str | None = None
         if self._render_policy == "deferred":
             required_generation = [
                 node for node in plan.required if node.stage == "generation"
             ]
             if required_generation:
+                panel_scope = required_generation[0].scope_id
+                page_number = next(
+                    (
+                        page.page_number
+                        for page in snapshot.pages
+                        if any(
+                            panel.panel_id == panel_scope for panel in page.panels
+                        )
+                    ),
+                    None,
+                )
                 effect = hashlib.sha256(
-                    f"{run.run_id}:{round}:{required_generation[0].scope_id}".encode()
+                    f"{run.run_id}:{round}:{panel_scope}".encode()
                 ).hexdigest()
                 requirement = GenerationRequirementV1(
                     requirement_id=uuid5(
@@ -182,10 +249,42 @@ class DeterministicReviewMaterializer:
                             "content_key": plan.graph.refs[
                                 required_generation[0]
                             ].content_key,
+                            "page_number": page_number,
+                            "panel_id": panel_scope,
+                            "direction_id": next(
+                                (
+                                    item.split(":", 1)[1]
+                                    for item in snapshot.pins
+                                    if item.startswith("direction:")
+                                ),
+                                None,
+                            ),
+                            "structural_manifest_id": next(
+                                (
+                                    item.split(":", 1)[1]
+                                    for item in snapshot.pins
+                                    if item.startswith("structural:")
+                                ),
+                                None,
+                            ),
+                            "render": (
+                                None
+                                if run.render is None
+                                else run.render.model_dump(mode="json")
+                            ),
                         }
                     ).decode("utf-8"),
                     status="waiting",
                 )
+                if self._published_media is not None:
+                    published = self._published_media(requirement.requirement_id)
+                    if published is not None:
+                        rendered_digest, rendered_png = published
+        if rendered_digest is not None and requirement is not None:
+            snapshot = _with_generation_digest(
+                snapshot, requirement.panel_scope, rendered_digest
+            )
+            plan = plan_revision(previous_graph, snapshot)
         snapshot_payload_bytes = _json_member(snapshot_payload(snapshot))
         preview_payload = _json_member(
             {
@@ -215,6 +314,23 @@ class DeterministicReviewMaterializer:
             _member("preview", "preview", preview_payload),
             _member("snapshot", "json", snapshot_payload_bytes),
         ]
+        preview_member_id = "preview"
+        if round == 0 and self._preview_loader is not None:
+            page_png = self._preview_loader(self._target)
+            if page_png is not None:
+                members["page"] = page_png
+                member_records.append(_member("page", "png", page_png))
+                preview_member_id = "page"
+        elif staged_preview is not None:
+            members["page"] = staged_preview
+            member_records.append(_member("page", "png", staged_preview))
+            preview_member_id = "page"
+        if rendered_png is not None and requirement is not None:
+            member_id = f"draft:{requirement.panel_scope}"
+            members[member_id] = rendered_png
+            member_records.append(_member(member_id, "png", rendered_png))
+            if preview_member_id == "preview":
+                preview_member_id = member_id
         for overlay in overlays:
             data = self._overlay_bytes.get(overlay.slot)
             if data is None and previous is not None:
@@ -247,7 +363,7 @@ class DeterministicReviewMaterializer:
             removed_nodes=tuple(node_label(node) for node in plan.removed),
             members=tuple(member_records),
             overlays=overlays,
-            preview_member_id="preview",
+            preview_member_id=preview_member_id,
         )
         return PreparedCandidate(
             manifest=manifest,
@@ -324,5 +440,7 @@ __all__ = [
     "DeterministicReviewMaterializer",
     "PreparedCandidate",
     "ReviewMaterializer",
+    "StageExecutionResult",
+    "StageExecutor",
     "candidate_from_store",
 ]

@@ -11,7 +11,6 @@ from uuid import UUID
 from nemu_graph.domain.concepts import ConceptDecisionRecordV1
 from nemu_graph.domain.incremental_review import (
     AcceptedBaselineV1,
-    PublishedBaselineV1,
     RevisionDecisionV1,
     RevisionReviewStartV1,
 )
@@ -39,6 +38,48 @@ def _read_bounded(workspace: Workspace, relative: str) -> bytes:
         raise StorageError("review input file could not be read") from None
 
 
+def find_workspace_file_by_sha256(
+    root: Path,
+    digest: str,
+    *,
+    directory: str = "scripts",
+    suffixes: tuple[str, ...] = (".md", ".json"),
+    max_files: int = 256,
+) -> bytes:
+    """Locate one bounded workspace source by its verified content digest."""
+
+    if not isinstance(digest, str) or len(digest) != 64:
+        raise InvalidDataError("review source digest is invalid")
+    base = owned_path(root, directory)
+    try:
+        if not base.is_dir():
+            raise NotFoundError("review source directory not found")
+    except OSError:
+        raise StorageError("review source directory could not be inspected") from None
+    inspected = 0
+    for path in sorted(base.rglob("*")):
+        inspected += 1
+        if inspected > max_files:
+            break
+        if path.is_symlink():
+            continue
+        try:
+            status = path.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(status.st_mode) or path.suffix not in suffixes:
+            continue
+        if status.st_size > _MAX_REQUEST_BYTES:
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise StorageError("review source file could not be read") from None
+        if hashlib.sha256(data).hexdigest() == digest:
+            return data
+    raise NotFoundError("review stage source not found")
+
+
 def _decode(data: bytes) -> dict[str, object]:
     try:
         payload = json.loads(data)
@@ -51,8 +92,13 @@ def _decode(data: bytes) -> dict[str, object]:
 
 def read_review_start(
     root: Path, relative: str
-) -> tuple[RevisionReviewStartV1, bytes]:
-    """Read one start request plus its verified baseline snapshot bytes."""
+) -> tuple[RevisionReviewStartV1, bytes | None]:
+    """Read one start request plus a verified accepted-baseline snapshot.
+
+    A ``published`` baseline returns ``None`` so the composition root can derive
+    the round-zero snapshot from the exact published direction, structural
+    layout and optional page export named by the request.
+    """
 
     workspace = Workspace(root)
     payload = _decode(_read_bounded(workspace, relative))
@@ -61,43 +107,42 @@ def read_review_start(
     except ValueError:
         raise InvalidDataError("review start request is invalid") from None
     baseline = start.baseline
-    if isinstance(baseline, AcceptedBaselineV1):
-        from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
+    if not isinstance(baseline, AcceptedBaselineV1):
+        return start, None
+    from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
 
-        reviews = RevisionReviewRepository(workspace)
-        accepted = reviews.accepted(start.chapter_id)
-        if (
-            accepted is None
-            or accepted.revision_id != baseline.accepted_revision_id
-            or accepted.manifest_digest != baseline.manifest_digest
-        ):
-            raise WorkflowConflictError("accepted review baseline changed")
-        candidate = reviews.get_candidate(accepted.revision_id)
-        if candidate is None:
-            raise NotFoundError("accepted review candidate not found")
-        manifest, _ = candidate
-        data = reviews.read_member(manifest.candidate_id, "snapshot")
-        return start, data
-    if not isinstance(baseline, PublishedBaselineV1) or baseline.snapshot_path is None:
-        raise InvalidDataError("review start requires a verified baseline snapshot")
-    data = _read_bounded(workspace, baseline.snapshot_path)
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != baseline.snapshot_sha256:
-        raise InvalidDataError("review baseline digest does not match")
-    snapshot = _decode(data)
+    reviews = RevisionReviewRepository(workspace)
+    accepted = reviews.accepted(start.chapter_id)
+    if (
+        accepted is None
+        or accepted.revision_id != baseline.accepted_revision_id
+        or accepted.manifest_digest != baseline.manifest_digest
+    ):
+        raise WorkflowConflictError("accepted review baseline changed")
+    candidate = reviews.get_candidate(accepted.revision_id)
+    if candidate is None:
+        raise NotFoundError("accepted review candidate not found")
+    manifest, _ = candidate
+    data = reviews.read_member(manifest.candidate_id, "snapshot")
     if start.concept_run_id is not None:
-        from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
-
-        repository = WorkflowRuntimeRepository(workspace.root)
-        with repository.open_concept_read() as store:
-            record = store.get_decision(start.concept_decision_id or UUID(int=0))
-        if record is None or record.run_id != start.concept_run_id:
-            raise NotFoundError("concept decision not found")
-        snapshot = _apply_concept_decision(snapshot, start, record)
-        data = json.dumps(
-            snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
+        data = _with_concept_decision(workspace, start, data)
     return start, data
+
+
+def _with_concept_decision(
+    workspace: Workspace, start: RevisionReviewStartV1, data: bytes
+) -> bytes:
+    from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
+
+    repository = WorkflowRuntimeRepository(workspace.root)
+    with repository.open_concept_read() as store:
+        record = store.get_decision(start.concept_decision_id or UUID(int=0))
+    if record is None or record.run_id != start.concept_run_id:
+        raise NotFoundError("concept decision not found")
+    snapshot = _apply_concept_decision(_decode(data), start, record)
+    return json.dumps(
+        snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def _apply_concept_decision(

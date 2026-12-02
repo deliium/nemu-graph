@@ -132,6 +132,49 @@ def test_known_and_unknown_provider_usage_are_separate(tmp_path) -> None:
     assert direction.estimated_input_tokens_avoided is None
 
 
+def test_reused_direction_uses_a_comparable_pinned_estimate(tmp_path) -> None:
+    fixture = make_review_fixture(tmp_path)
+    service, repository, request, status = _setup(fixture)
+    change = DialoguePlacementEditV1(
+        page_id=fixture.page_ids[0],
+        panel_id=fixture.panel_ids[0],
+        text_id=fixture.page_ids[0],
+        box=EDGES,
+        anchor="left",
+    )
+    service.decide(
+        request.run_id,
+        status.active_interrupt_id or "",
+        decision_for(status, fixture.head, action="revise", edit=change),
+    )
+    reused = [
+        receipt
+        for receipt in repository.stages(request.run_id, 1)
+        if receipt.node_stage == "direction" and receipt.disposition == "reused"
+    ]
+    assert reused
+    attempt = repository.reserve_attempt(
+        run_id=request.run_id,
+        round=1,
+        effect_key="e" * 64,
+        stage="direction",
+        node_scope=reused[0].node_scope,
+    )
+    repository.complete_attempt(
+        run_id=request.run_id,
+        round=1,
+        effect_key="e" * 64,
+        ordinal=attempt.ordinal,
+        state="completed",
+        input_tokens=120,
+        output_tokens=30,
+    )
+    usage = service.usage(request.run_id)
+    direction = next(stage for stage in usage.stages if stage.stage == "direction")
+    assert direction.estimated_input_tokens_avoided == 120
+    assert direction.avoided_units_without_estimate == len(reused) - 1
+
+
 def test_retry_budget_is_stable_across_restart(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     service, repository, request, status = _setup(fixture, retry_budget=3)

@@ -876,7 +876,7 @@ review; it never edits creative revisions or artist files directly.
 
 | Command | Purpose |
 |---|---|
-| `workflow review-start --project-root ROOT --request-file RELATIVE_JSON` | Register and run one review over a verified baseline snapshot |
+| `workflow review-start --project-root ROOT --request-file RELATIVE_JSON` | Register and run one review over a verified published baseline (direction, structural layout, story plan, continuity, optional export) |
 | `workflow review-status RUN_ID --project-root ROOT` | Read thread, round, candidate, active interrupt, and remaining credits |
 | `workflow review-preview RUN_ID --project-root ROOT --candidate UUID [--member ID]` | Read the sealed manifest or one machine-generated member |
 | `workflow review-resume RUN_ID --project-root ROOT --interrupt-id ID --decision-file RELATIVE_JSON` | Journal and apply one exact human decision |
@@ -905,11 +905,45 @@ pointer.
 | `story_beat` | scene | affected scene narrative/continuity, local direction, changed panels, page outputs |
 | `artist_paint` | page/panel | composition and page outputs only; generation and direction are reused |
 
-Revision requests carry a verified baseline snapshot reference. `published`
-selects exact direction/layout IDs; `accepted` selects the current accepted
-candidate. A request may also name an exact v1-07 concept run, decision, and slot
-to derive the approved-slot change; concept approval itself still runs through
-`workflow concept-decide`.
+Revision requests carry exact published IDs, not a hand-authored snapshot.
+`published` names the v1-08 direction, v1-09 structural layout and optional
+v1-11 export; the Core derives the round-zero snapshot from those artifacts and
+rejects missing, foreign or non-reproducible lineage. `accepted` selects the
+current accepted candidate. A request may also name an exact v1-07 concept run,
+decision, and slot to derive the approved-slot change; concept approval itself
+still runs through `workflow concept-decide`. A review that can issue panel
+regeneration pins the render `recipe_id`, `model`, `model_version`, `seed`,
+`width` and `height` in the start request; `review-render` refuses to invent
+them.
+
+### Implementation status
+
+Implemented and exercised offline:
+
+- verified baseline derivation and target membership checks;
+- authored `story_beat` edits through the real `StoryPlan`, deterministic
+  continuity reducer and page-scoped direction provider;
+- `dialogue_placement` and `layout` through `layout_page` validators, with
+  geometry and lettering identities kept separate;
+- round-zero preview of the verified v1-11 page PNG through
+  `review-preview --member page`;
+- edited pages recomposed through the v1-11 page composer and served as a real
+  PNG; draft-bearing pages use their verified v1-10 published media, and
+  overlay-bearing pages use the overlay PNGs located by exact digest in the
+  workspace. If an overlay byte cannot be resolved, the candidate stays on the
+  JSON manifest rather than dropping artist pixels;
+- usage estimates from comparable completed attempts.
+
+`panel_regeneration` dispatches its explicit requirement through the v1-10
+render runtime when the start request pins `recipe_id`, `model`,
+`model_version`, `seed`, `width` and `height`. The published media is verified,
+stored under the review namespace and attached to the candidate. Fixture
+completion remains opt-in for tests; production `review-render` fails with
+`workflow_conflict` instead of pretending media was published when no render
+configuration or backend is available. Previews are recomposed for art-free,
+draft-bearing and overlay-bearing pages when their verified media can be
+resolved. Scoped direction is the review's only LLM provider stage and reserves
+retry credits; render reconciliation never spends LLM credits.
 
 ### Invalidation and content keys
 
@@ -921,11 +955,13 @@ font/backend pins, the direct semantic projection, and ordered consumed
 projections. Run IDs, creative heads, and accepted revision IDs are provenance
 and write preconditions, never cross-revision cache keys.
 
-A node is reused only when its key is byte-identical. A dirty upstream whose
-downstream projection is unchanged stops propagation: unrelated pages, sibling
-panels, and lettering-free generation keys remain reusable. Removed targets are
-tombstoned and excluded from the successor; they are never silently matched by
-ordinal.
+A node is reused only when its key is byte-identical. Page geometry hashes only
+panel rectangles, reading order and template identity; source text and line
+placement are a separate lettering identity, so moving dialogue never dirties
+geometry or generation. A dirty upstream whose downstream projection is
+unchanged stops propagation: unrelated pages, sibling panels, and lettering-free
+generation keys remain reusable. Removed targets are tombstoned and excluded
+from the successor; they are never silently matched by ordinal.
 
 ### Durable decisions and acceptance
 
@@ -940,14 +976,15 @@ continued without a decision.
 
 ### Retry and usage
 
-The run owns one finite retry budget of 0–3 credits. The first attempt for an
-effect key is free; each later admission reserves and consumes one credit in the
-same transaction before dispatch. An exhausted budget records `retry_exhausted`.
-`review-usage` separates measured provider attempts from reused units and
-reports estimated input-token savings only when a comparable pinned estimate
-exists; otherwise the estimate is `null` and the avoided unit is counted as
-unknown. Deterministic lettering, layout, and artist stages never claim LLM
-savings.
+The ledger owns one finite retry budget of 0–3 credits and exposes an atomic
+reservation/credit path with `retry_exhausted` on depletion. Story-beat page
+direction attempts reserve and complete through that path, recording observed
+input/output tokens. Other stage dispatch does not yet route every provider
+attempt through the reservation; the remaining wiring is tracked above. `review-usage` separates measured provider attempts from
+reused units and reports estimated input-token savings only when a completed
+attempt with the same stage/scope provides a comparable pinned estimate;
+otherwise the estimate is `null` and the avoided unit is counted as unknown.
+Deterministic lettering, layout, and artist stages never claim LLM savings.
 
 ## Version matrix
 

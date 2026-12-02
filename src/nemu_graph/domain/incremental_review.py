@@ -94,21 +94,14 @@ ReviewTargetV1 = Annotated[
 
 
 class PublishedBaselineV1(FrozenDomainModel):
-    """Exact published direction/layout lineage used to seed round zero."""
+    """Exact published direction, structural layout and optional export lineage."""
 
     kind: Literal["published"] = "published"
     direction_id: Sha256
     layout_id: Sha256
     export_id: Sha256 | None = None
+    preset: Literal["manga", "compact"] = "compact"
     direction_binding: Literal["fixture", "structured"] = "fixture"
-    snapshot_path: WorkspacePath | None = None
-    snapshot_sha256: Sha256 | None = None
-
-    @model_validator(mode="after")
-    def _snapshot_is_paired(self) -> PublishedBaselineV1:
-        if (self.snapshot_path is None) != (self.snapshot_sha256 is None):
-            raise ValueError("baseline: snapshot_pairing")
-        return self
 
 
 class AcceptedBaselineV1(FrozenDomainModel):
@@ -125,6 +118,17 @@ BaselineSelectorV1 = Annotated[
 ]
 
 
+class ReviewRenderOptionsV1(FrozenDomainModel):
+    """Pinned render configuration for one review-scoped panel regeneration."""
+
+    recipe_id: NonBlankText
+    model: NonBlankText
+    model_version: NonBlankText
+    seed: NonNegativeInt
+    width: PositiveInt
+    height: PositiveInt
+
+
 class RevisionReviewStartV1(FrozenDomainModel):
     """A review run registration bound to one verified baseline."""
 
@@ -138,6 +142,7 @@ class RevisionReviewStartV1(FrozenDomainModel):
     baseline: BaselineSelectorV1
     requester_id: UUID
     retry_budget: int = Field(default=1, strict=True, ge=0, le=MAX_RETRY_BUDGET)
+    render: ReviewRenderOptionsV1 | None = None
     concept_run_id: UUID | None = None
     concept_decision_id: UUID | None = None
     concept_slot: NonBlankText | None = None
@@ -441,6 +446,7 @@ class GenerationRequirementV1(FrozenDomainModel):
     draft_id: UUID
     binding: NonBlankText
     status: Literal["waiting", "published", "failed", "cancelled", "stale"]
+    media_digest: Sha256 | None = None
 
 
 
@@ -458,6 +464,7 @@ class ReviewRunRecordV1(FrozenDomainModel):
     accepted_parent: UUID | None
     baseline_kind: Literal["published", "accepted"]
     retry_budget: int = Field(strict=True, ge=0, le=MAX_RETRY_BUDGET)
+    render: ReviewRenderOptionsV1 | None = None
     status: Literal["running", "interrupted", "completed", "rejected", "failed"]
 
 
@@ -556,6 +563,7 @@ __all__ = [
     "PanelReviewTargetV1",
     "PromptOverrideV1",
     "PublishedBaselineV1",
+    "ReviewRenderOptionsV1",
     "ReviewRunRecordV1",
     "ReviewTargetV1",
     "RevisionDecisionV1",

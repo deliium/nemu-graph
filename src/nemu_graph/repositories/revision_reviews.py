@@ -27,6 +27,7 @@ from nemu_graph.domain.incremental_review import (
     CandidateManifestV1,
     DecisionRecordV1,
     GenerationRequirementV1,
+    ReviewRenderOptionsV1,
     ReviewRunRecordV1,
     ReviewTargetV1,
     RevisionDecisionV1,
@@ -74,6 +75,7 @@ _SCHEMA = (
         baseline_kind TEXT NOT NULL,
         baseline_digest TEXT,
         retry_budget INTEGER NOT NULL,
+        render_json TEXT,
         status TEXT NOT NULL,
         interrupt_id TEXT,
         interrupt_kind TEXT,
@@ -167,6 +169,7 @@ _SCHEMA = (
         draft_id TEXT NOT NULL,
         binding TEXT NOT NULL,
         status TEXT NOT NULL,
+        media_digest TEXT,
         updated_at TEXT NOT NULL
     )
     """,
@@ -359,8 +362,8 @@ class RevisionReviewRepository:
                 connection.execute(
                     "INSERT INTO revision_review_run (run_id, project_id, chapter_id, "
                     "request_digest, requester_id, target_json, creative_head, accepted_parent, "
-                    "baseline_kind, retry_budget, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
+                    "baseline_kind, retry_budget, render_json, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)",
                     (
                         str(start.run_id),
                         str(start.project_id),
@@ -374,6 +377,11 @@ class RevisionReviewRepository:
                         else str(start.accepted_incremental_revision_id),
                         start.baseline.kind,
                         start.retry_budget,
+                        None
+                        if start.render is None
+                        else json.dumps(
+                            start.render.model_dump(mode="json"), sort_keys=True
+                        ),
                         now,
                         now,
                     ),
@@ -998,6 +1006,31 @@ class RevisionReviewRepository:
         self._verify_candidate(manifest)
         return manifest, data
 
+    def store_render_media(self, digest: str, data: bytes) -> None:
+        key = _sha(data)
+        if key != digest:
+            raise InvalidDataError("review render media digest is invalid")
+        self._publish_file(
+            owned_path(
+                self._workspace.root, f".nemu/revision-review/media/{key}.png"
+            ),
+            data,
+        )
+
+    def read_render_media(self, digest: str) -> bytes:
+        path = owned_path(
+            self._workspace.root, f".nemu/revision-review/media/{digest}.png"
+        )
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            raise NotFoundError("review render media not found") from None
+        except OSError:
+            raise StorageError("review render media could not be read") from None
+        if _sha(data) != digest:
+            raise StorageError("review render media digest is inconsistent")
+        return data
+
     def read_member(self, candidate_id: UUID, member_id: str) -> bytes:
         candidate = self.get_candidate(candidate_id)
         if candidate is None:
@@ -1222,9 +1255,9 @@ class RevisionReviewRepository:
                 connection.execute(
                     "INSERT INTO revision_review_generation (requirement_id, run_id, "
                     "round_index, effect_key, panel_scope, draft_id, binding, status, "
-                    "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "media_digest, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(requirement_id) DO UPDATE SET status = excluded.status, "
-                    "updated_at = excluded.updated_at",
+                    "media_digest = excluded.media_digest, updated_at = excluded.updated_at",
                     (
                         str(requirement.requirement_id),
                         str(requirement.run_id),
@@ -1234,6 +1267,7 @@ class RevisionReviewRepository:
                         str(requirement.draft_id),
                         requirement.binding,
                         requirement.status,
+                        requirement.media_digest,
                         _now(),
                     ),
                 )
@@ -1267,6 +1301,9 @@ class RevisionReviewRepository:
                 Literal["waiting", "published", "failed", "cancelled", "stale"],
                 str(row["status"]),
             ),
+            media_digest=(
+                None if row["media_digest"] is None else str(row["media_digest"])
+            ),
         )
 
     # -- row mapping ---------------------------------------------------------
@@ -1284,6 +1321,11 @@ class RevisionReviewRepository:
             accepted_parent=_uuid_or_none(row["accepted_parent"]),
             baseline_kind=cast(Literal["published", "accepted"], str(row["baseline_kind"])),
             retry_budget=int(row["retry_budget"]),
+            render=(
+                None
+                if row["render_json"] is None
+                else ReviewRenderOptionsV1.model_validate_json(str(row["render_json"]))
+            ),
             status=cast(
                 Literal["running", "interrupted", "completed", "rejected", "failed"],
                 str(row["status"]),

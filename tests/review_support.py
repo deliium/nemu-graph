@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import sqlite3
 from collections.abc import Iterator
@@ -21,6 +20,7 @@ from nemu_graph.domain.incremental_review import (
 )
 from nemu_graph.domain.structural_nemu import NormalizedEdgesV1
 from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
+from nemu_graph.repositories.structural_exports import StructuralExportRepository
 from nemu_graph.repositories.workspace import Workspace, owned_path
 from nemu_graph.services.revision_dependencies import (
     PageState,
@@ -30,6 +30,11 @@ from nemu_graph.services.revision_dependencies import (
     snapshot_payload,
 )
 from nemu_graph.services.revision_review_runs import RevisionReviewService
+from nemu_graph.transport.workflow_runtime import (
+    export_pages,
+    export_structural_nemu,
+    read_direction,
+)
 from nemu_graph.workflows.incremental_review import (
     IncrementalReviewDeps,
     build_incremental_review_graph,
@@ -46,8 +51,24 @@ class ReviewFixture:
     head: UUID
     chapter_id: UUID
     snapshot: RevisionSnapshot
-    page_ids: tuple[UUID, UUID, UUID]
-    panel_ids: tuple[UUID, UUID, UUID]
+    page_ids: tuple[UUID, ...]
+    panel_ids: tuple[UUID, ...]
+
+
+@dataclass(frozen=True)
+class PublishedReviewFixture:
+    workspace: Workspace
+    head: UUID
+    chapter_id: UUID
+    direction_id: str
+    layout_id: str
+    export_id: str
+    preset: str
+    page_ids: tuple[UUID, ...]
+    panel_ids: tuple[UUID, ...]
+    text_ids: tuple[UUID, ...]
+    scene_ids: tuple[str, ...]
+    beat_ids: tuple[str, ...]
 
 
 def make_review_fixture(tmp_path: Path) -> ReviewFixture:
@@ -161,13 +182,66 @@ def make_review_fixture(tmp_path: Path) -> ReviewFixture:
     )
 
 
+def make_published_review_fixture(tmp_path: Path) -> PublishedReviewFixture:
+    """Publish the real v1-05/08/09/11 fixture chain for baseline derivation."""
+
+    ctx = support.publish_structural_direction_fixture(
+        tmp_path, "chapter-story-plan-sfx.md"
+    )
+    root = ctx["workspace"].root
+    structural = export_structural_nemu(
+        root, direction_id=ctx["direction_id"], preset="compact"
+    )
+    support.write_page_export_request(ctx["workspace"])
+    exported = export_pages(
+        root,
+        structural_manifest_id=structural.manifest_id,
+        inputs_path="scripts/page-export.json",
+    )
+    page_ids = tuple(page.page_id for page in structural.manifest.pages)
+    panel_ids: list[UUID] = []
+    text_ids: list[UUID] = []
+    layouts = StructuralExportRepository(ctx["workspace"])
+    for page in structural.manifest.pages:
+        direction = read_direction(
+            root, direction_id=ctx["direction_id"], page=page.page_number
+        )
+        if direction.page is None:
+            raise AssertionError("published direction page is missing")
+        panel_ids.extend(panel.id for panel in direction.page.panels)
+        layout = layouts.read_page_layout(structural.manifest_id, page.page_number)
+        text_ids.extend(text.text_id for panel in layout.panels for text in panel.texts)
+    plan = ctx["plan"]
+    return PublishedReviewFixture(
+        workspace=ctx["workspace"],
+        head=ctx["revision"].manifest.revision_id,
+        chapter_id=plan.chapter_id,
+        direction_id=ctx["direction_id"],
+        layout_id=structural.manifest_id,
+        export_id=exported.export_id,
+        preset="compact",
+        page_ids=page_ids,
+        panel_ids=tuple(panel_ids),
+        text_ids=tuple(text_ids),
+        scene_ids=tuple(scene.scene_id for scene in plan.scenes),
+        beat_ids=tuple(beat.beat_id for beat in plan.beats),
+    )
+
+
 def open_service(
     workspace: Workspace,
     *,
     render_policy: str = "fixture",
     overlay_loader=None,
+    stage_executor=None,
+    preview_loader=None,
+    executor_factory=None,
+    allow_fixture_render: bool = True,
+    render_executor=None,
 ) -> tuple[RevisionReviewService, RevisionReviewRepository]:
     repository = RevisionReviewRepository(workspace)
+    if executor_factory is not None:
+        stage_executor = executor_factory(repository)
     checkpoints = owned_path(workspace.root, ".nemu/review-checkpoints.sqlite3")
 
     @contextlib.contextmanager
@@ -194,6 +268,10 @@ def open_service(
             build_graph,
             render_policy=render_policy,
             overlay_loader=overlay_loader,
+            stage_executor=stage_executor,
+            preview_loader=preview_loader,
+            allow_fixture_render=allow_fixture_render,
+            render_executor=render_executor,
         ),
         repository,
     )
@@ -214,6 +292,7 @@ def start_request(
     *,
     retry_budget: int = 1,
     run_id: UUID | None = None,
+    render=None,
 ) -> RevisionReviewStartV1:
     return RevisionReviewStartV1(
         run_id=run_id or uuid4(),
@@ -227,29 +306,48 @@ def start_request(
         ),
         requester_id=uuid4(),
         retry_budget=retry_budget,
+        render=render,
+    )
+
+
+def published_start_request(
+    fixture: PublishedReviewFixture,
+    target,
+    *,
+    retry_budget: int = 1,
+    run_id: UUID | None = None,
+    render=None,
+) -> RevisionReviewStartV1:
+    return RevisionReviewStartV1(
+        run_id=run_id or uuid4(),
+        project_id=fixture.workspace.descriptor().project_id,
+        chapter_id=fixture.chapter_id,
+        expected_creative_head=fixture.head,
+        target=target,
+        baseline=PublishedBaselineV1(
+            direction_id=fixture.direction_id,
+            layout_id=fixture.layout_id,
+            export_id=fixture.export_id,
+            preset="compact",  # type: ignore[arg-type]
+        ),
+        requester_id=uuid4(),
+        retry_budget=retry_budget,
+        render=render,
     )
 
 
 def write_start_request(
-    fixture: ReviewFixture,
+    fixture,
     start: RevisionReviewStartV1,
     *,
     folder: str = "review",
 ) -> str:
     root = fixture.workspace.root
     (root / folder).mkdir(parents=True, exist_ok=True)
-    data = baseline_bytes(fixture)
-    baseline_path = f"{folder}/baseline.json"
-    (root / baseline_path).write_bytes(data)
-    payload = start.model_dump(mode="json")
-    payload["baseline"] = PublishedBaselineV1(
-        direction_id="a" * 64,
-        layout_id="b" * 64,
-        snapshot_path=baseline_path,
-        snapshot_sha256=hashlib.sha256(data).hexdigest(),
-    ).model_dump(mode="json")
     request_path = f"{folder}/request.json"
-    (root / request_path).write_text(json.dumps(payload), encoding="utf-8")
+    (root / request_path).write_text(
+        json.dumps(start.model_dump(mode="json")), encoding="utf-8"
+    )
     return request_path
 
 

@@ -8,9 +8,11 @@ from review_support import EDGES, make_review_fixture
 
 from nemu_graph.domain.incremental_review import (
     ArtistPaintEditV1,
+    BeatPartitionV1,
     CropWindowV1,
     DialoguePlacementEditV1,
     LayoutEditV1,
+    PageAssignmentV1,
     PanelRegenerationEditV1,
     PromptOverrideV1,
     StoryBeatEditV1,
@@ -144,6 +146,28 @@ def test_story_beat_converges_before_unaffected_pages(tmp_path) -> None:
         f"export:{first_page}",
     }
     assert NodeKey("direction", second_page) in plan.reused
+    assert NodeKey("narrative", "scene-2") in plan.reused
+
+
+def test_story_beat_partition_carries_forward_continuity(tmp_path) -> None:
+    fixture = make_review_fixture(tmp_path)
+    baseline = build_graph(fixture.snapshot)
+    edit = StoryBeatEditV1(
+        scene_id="scene-1",
+        beat_id="beat-1",
+        partition=(
+            BeatPartitionV1(beat_id="beat-1", event_ids=(1,)),
+            BeatPartitionV1(beat_id="beat-2", event_ids=(2,)),
+        ),
+        page_assignments=(
+            PageAssignmentV1(page_number=1, beat_ids=("beat-1",)),
+            PageAssignmentV1(page_number=2, beat_ids=("beat-2",)),
+        ),
+    )
+    candidate = apply_edit(fixture.snapshot, edit)
+    plan = plan_revision(baseline, candidate)
+    assert NodeKey("continuity", "scene-1") in plan.required
+    assert NodeKey("continuity", "scene-2") in plan.required
     assert NodeKey("narrative", "scene-2") in plan.reused
 
 

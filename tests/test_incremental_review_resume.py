@@ -170,6 +170,13 @@ def test_missing_checkpoint_after_progress_fails_closed(tmp_path) -> None:
 
 
 def test_generic_decision_cannot_replace_native_concept_authority(tmp_path) -> None:
+    from dataclasses import replace
+
+    from nemu_graph.services.revision_dependencies import (
+        ConceptSlotState,
+        snapshot_payload,
+    )
+
     fixture = make_review_fixture(tmp_path)
     service, repository = open_service(fixture.workspace)
     target = ConceptReviewTargetV1(
@@ -178,8 +185,22 @@ def test_generic_decision_cannot_replace_native_concept_authority(tmp_path) -> N
         approval=VersionRef(id=uuid4(), version=1),
         candidate_id=uuid4(),
     )
+    snapshot = replace(
+        fixture.snapshot,
+        concept_slots=(
+            ConceptSlotState(slot="costume", version="1", digest="d" * 64),
+        ),
+    )
     request = start_request(fixture, target)
-    service.start(request, baseline_bytes(fixture))
+    service.start(
+        request,
+        json.dumps(
+            snapshot_payload(snapshot),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8"),
+    )
     status = service.status(request.run_id)
     decision = decision_for(status, fixture.head, action="approve")
     with pytest.raises(WorkflowConflictError):

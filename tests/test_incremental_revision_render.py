@@ -105,6 +105,97 @@ def test_crop_rounding_and_aspect_are_explicit() -> None:
     assert not crop_has_aspect(rect, 300, 200)
 
 
+def test_published_panel_regeneration_dispatches_real_render(tmp_path) -> None:
+    from uuid import UUID
+
+    import support
+    from review_support import (
+        make_published_review_fixture,
+        published_start_request,
+    )
+
+    from nemu_graph.domain.incremental_review import (
+        PanelReviewTargetV1,
+        PublishedBaselineV1,
+        ReviewRenderOptionsV1,
+    )
+    from nemu_graph.transport.review_baseline import build_published_review_baseline
+    from nemu_graph.transport.review_stage_context import (
+        build_review_render_executor,
+    )
+
+    fixture = make_published_review_fixture(tmp_path)
+    baseline = PublishedBaselineV1(
+        direction_id=fixture.direction_id,
+        layout_id=fixture.layout_id,
+        export_id=fixture.export_id,
+        preset="compact",
+    )
+    data = build_published_review_baseline(fixture.workspace.root, baseline)
+    png = support.make_png(64, 64)
+    backend = support.FakeRenderJobBackend(png)
+    service, repository = open_service(
+        fixture.workspace,
+        render_policy="deferred",
+        allow_fixture_render=False,
+        render_executor=build_review_render_executor(
+            fixture.workspace.root, backend=backend
+        ),
+    )
+    request = published_start_request(
+        fixture,
+        PanelReviewTargetV1(
+            page_id=fixture.page_ids[1], panel_id=fixture.panel_ids[1]
+        ),
+        render=ReviewRenderOptionsV1(
+            recipe_id="baseline-v1",
+            model="fixture.safetensors",
+            model_version="fixture-1",
+            seed=7,
+            width=64,
+            height=64,
+        ),
+    )
+    status = service.start(request, data)
+    assert status.render_requirement_id is not None
+    completed = service.complete_render(
+        request.run_id, UUID(status.render_requirement_id)
+    )
+    assert completed.status == "interrupted"
+    assert completed.active_interrupt_id is not None
+    manifest, _ = service.preview(request.run_id, completed.candidate_id)[:2]
+    member = next(
+        item for item in manifest.members if item.member_id.startswith("draft:")
+    )
+    import hashlib
+
+    returned = service.preview(
+        request.run_id, completed.candidate_id, member.member_id
+    )[1]
+    assert returned.startswith(b"\x89PNG\r\n\x1a\n")
+    assert hashlib.sha256(returned).hexdigest() == member.sha256
+
+
+def test_fixture_render_completion_is_opt_in(tmp_path) -> None:
+    from nemu_graph.errors import WorkflowConflictError
+
+    fixture = make_review_fixture(tmp_path)
+    service, repository = open_service(
+        fixture.workspace,
+        render_policy="deferred",
+        allow_fixture_render=False,
+    )
+    request = start_request(
+        fixture, PageReviewTargetV1(page_id=fixture.page_ids[0])
+    )
+    waiting = service.start(request, baseline_bytes(fixture))
+    assert waiting.render_requirement_id is not None
+    with pytest.raises(WorkflowConflictError):
+        service.complete_render(
+            request.run_id, __import__("uuid").UUID(waiting.render_requirement_id)
+        )
+
+
 def test_deferred_render_blocks_then_resumes_exactly(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     service, repository = open_service(fixture.workspace, render_policy="deferred")

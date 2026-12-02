@@ -390,6 +390,10 @@ class RevisionReviewStore(Protocol):
 
     def get_requirement(self, requirement_id: UUID) -> GenerationRequirementV1 | None: ...
 
+    def store_render_media(self, digest: str, data: bytes) -> None: ...
+
+    def read_render_media(self, digest: str) -> bytes: ...
+
 
 class ConceptMediaCache(Protocol):
     """Cache immutable fixture output by exact request content."""

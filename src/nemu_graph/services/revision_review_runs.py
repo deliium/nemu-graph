@@ -19,6 +19,7 @@ from nemu_graph.domain.incremental_review import (
     CandidateManifestV1,
     GenerationRequirementV1,
     ReviewRunRecordV1,
+    ReviewTargetV1,
     RevisionDecisionV1,
     RevisionEditV1,
     RevisionReviewStartV1,
@@ -27,6 +28,7 @@ from nemu_graph.errors import StorageError, WorkflowConflictError
 from nemu_graph.services.incremental_stages import (
     DeterministicReviewMaterializer,
     ReviewMaterializer,
+    StageExecutor,
 )
 from nemu_graph.services.ports import RevisionReviewStore
 from nemu_graph.services.revision_dependencies import (
@@ -42,6 +44,10 @@ _GraphBuilder = Callable[
 ]
 
 _SHA256_LENGTH = 64
+
+RenderExecutor = Callable[
+    [ReviewRunRecordV1, GenerationRequirementV1], tuple[str, bytes]
+]
 
 
 @dataclass(frozen=True)
@@ -105,6 +111,51 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _decode_snapshot(data: bytes) -> RevisionSnapshot:
+    try:
+        payload = json.loads(data)
+    except (TypeError, ValueError):
+        raise StorageError("review baseline is invalid") from None
+    if not isinstance(payload, dict):
+        raise StorageError("review baseline is invalid")
+    return snapshot_from_payload(payload)
+
+
+def _validate_baseline(
+    request: RevisionReviewStartV1, snapshot: RevisionSnapshot
+) -> None:
+    if (
+        snapshot.project_id != request.project_id
+        or snapshot.chapter_id != request.chapter_id
+        or snapshot.creative_head != request.expected_creative_head
+    ):
+        raise WorkflowConflictError("review baseline scope is stale")
+    target = request.target
+    if target.kind == "scene":
+        if not any(scene.scene_id == target.scene_id for scene in snapshot.scenes):
+            raise WorkflowConflictError("review scene target is not in scope")
+        return
+    if target.kind == "page":
+        if not any(str(page.page_id) == str(target.page_id) for page in snapshot.pages):
+            raise WorkflowConflictError("review page target is not in scope")
+        return
+    if target.kind == "panel":
+        page = next(
+            (page for page in snapshot.pages if str(page.page_id) == str(target.page_id)),
+            None,
+        )
+        if page is None or not any(
+            panel.panel_id == str(target.panel_id) for panel in page.panels
+        ):
+            raise WorkflowConflictError("review panel target is not in scope")
+        return
+    slot = next(
+        (item for item in snapshot.concept_slots if item.slot == target.slot), None
+    )
+    if slot is None or slot.version != str(target.entry.version):
+        raise WorkflowConflictError("review concept target is not in scope")
+
+
 def _interrupt_kind(interrupt: object) -> str | None:
     value = getattr(interrupt, "value", None)
     if isinstance(value, Mapping):
@@ -124,16 +175,26 @@ class RevisionReviewService:
         *,
         render_policy: str = "fixture",
         overlay_loader: Callable[[ArtistPaintEditV1], bytes] | None = None,
+        stage_executor: StageExecutor | None = None,
+        preview_loader: Callable[[ReviewTargetV1], bytes | None] | None = None,
+        allow_fixture_render: bool = False,
+        render_executor: RenderExecutor | None = None,
     ) -> None:
         self._store = store
         self._open_checkpointer = open_checkpointer
         self._build_graph = build_graph
         self._render_policy = render_policy
         self._overlay_loader = overlay_loader
+        self._stage_executor = stage_executor
+        self._preview_loader = preview_loader
+        self._allow_fixture_render = allow_fixture_render
+        self._render_executor = render_executor
 
     # -- public operations ---------------------------------------------------
 
     def start(self, request: RevisionReviewStartV1, baseline_bytes: bytes) -> ReviewStatus:
+        baseline_snapshot = _decode_snapshot(baseline_bytes)
+        _validate_baseline(request, baseline_snapshot)
         run = self._store.register_run(request)
         self._store.store_baseline(run.run_id, baseline_bytes)
         with self._open_checkpointer() as checkpointer:
@@ -288,23 +349,23 @@ class RevisionReviewService:
     def complete_render(self, run_id: UUID, requirement_id: UUID) -> ReviewStatus:
         """Explicit offline render completion for one exact requirement."""
 
-        self._store.require_run(run_id)
+        if not self._allow_fixture_render and self._render_executor is None:
+            raise WorkflowConflictError("review render requires a live backend")
+        run = self._store.require_run(run_id)
         requirement = self._store.get_requirement(requirement_id)
         if requirement is None or requirement.run_id != run_id:
             from nemu_graph.errors import NotFoundError
 
             raise NotFoundError("review render requirement not found")
         if requirement.status == "waiting":
-            updated = GenerationRequirementV1(
-                requirement_id=requirement.requirement_id,
-                run_id=requirement.run_id,
-                round=requirement.round,
-                effect_key=requirement.effect_key,
-                panel_scope=requirement.panel_scope,
-                draft_id=requirement.draft_id,
-                binding=requirement.binding,
-                status="published",
-            )
+            if self._render_executor is not None:
+                media_digest, media = self._render_executor(run, requirement)
+                self._store.store_render_media(media_digest, media)
+                updated = requirement.model_copy(
+                    update={"status": "published", "media_digest": media_digest}
+                )
+            else:
+                updated = requirement.model_copy(update={"status": "published"})
             self._store.record_requirement(updated)
             _LOGGER.info(
                 "review render attached",
@@ -345,8 +406,26 @@ class RevisionReviewService:
                 for item in stage_attempts
                 if item.state == "failed"
             )
-            reused = sum(1 for item in stage_receipts if item.disposition == "reused")
+            reused_receipts = [
+                item for item in stage_receipts if item.disposition == "reused"
+            ]
+            reused = len(reused_receipts)
             paid = stage in {"direction", "concept", "narrative"}
+            estimates: list[int] = []
+            unknown_reused = 0
+            if paid:
+                for receipt in reused_receipts:
+                    comparable = [
+                        item.input_tokens
+                        for item in stage_attempts
+                        if item.node_scope == receipt.node_scope
+                        and item.state == "completed"
+                        and item.input_tokens is not None
+                    ]
+                    if comparable:
+                        estimates.append(max(comparable))
+                    else:
+                        unknown_reused += 1
             stages.append(
                 StageUsage(
                     stage=stage,
@@ -361,8 +440,10 @@ class RevisionReviewService:
                     observed_input_tokens=sum(known_input) if known_input else None,
                     observed_output_tokens=sum(known_output) if known_output else None,
                     unknown_usage_attempts=len(unknown),
-                    estimated_input_tokens_avoided=None,
-                    avoided_units_without_estimate=reused if paid else 0,
+                    estimated_input_tokens_avoided=(
+                        sum(estimates) if estimates else None
+                    ),
+                    avoided_units_without_estimate=unknown_reused,
                     failed_attempts=failed,
                 )
             )
@@ -377,6 +458,21 @@ class RevisionReviewService:
         )
 
     # -- internals -----------------------------------------------------------
+
+    def _published_media(
+        self, requirement_id: UUID
+    ) -> tuple[str, bytes] | None:
+        requirement = self._store.get_requirement(requirement_id)
+        if (
+            requirement is None
+            or requirement.status != "published"
+            or requirement.media_digest is None
+        ):
+            return None
+        return (
+            requirement.media_digest,
+            self._store.read_render_media(requirement.media_digest),
+        )
 
     def _graph(
         self,
@@ -398,6 +494,9 @@ class RevisionReviewService:
             baseline_digest=_sha(baseline_data),
             overlay_bytes=overlay_bytes,
             render_policy=self._render_policy,
+            stage_executor=self._stage_executor,
+            preview_loader=self._preview_loader,
+            published_media=self._published_media,
         )
         return self._build_graph(run, checkpointer, materializer, self._store)
 
@@ -530,6 +629,7 @@ class RevisionReviewService:
 
 
 __all__ = [
+    "RenderExecutor",
     "ReviewStatus",
     "ReviewUsage",
     "RevisionReviewService",

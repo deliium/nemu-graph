@@ -39,6 +39,7 @@ from nemu_graph.domain.incremental_review import (
     ArtistPaintEditV1,
     CandidateManifestV1,
     ReviewRunRecordV1,
+    ReviewTargetV1,
 )
 from nemu_graph.domain.panel_direction import (
     build_manifest,
@@ -156,7 +157,7 @@ from nemu_graph.services.generation_gateway import (
     GenerationPolicy,
     StructuredGenerationGateway,
 )
-from nemu_graph.services.incremental_stages import ReviewMaterializer
+from nemu_graph.services.incremental_stages import ReviewMaterializer, StageExecutor
 from nemu_graph.services.panel_direction import (
     build_direction_seed,
     build_direction_stage_input,
@@ -172,6 +173,7 @@ from nemu_graph.services.ports import (
     StructuredLLMProvider,
 )
 from nemu_graph.services.revision_review_runs import (
+    RenderExecutor,
     ReviewStatus,
     ReviewUsage,
     RevisionReviewService,
@@ -2688,6 +2690,10 @@ def open_review_service(
     project_root: Path,
     *,
     render_policy: str = "fixture",
+    stage_executor: StageExecutor | None = None,
+    preview_loader: Callable[[ReviewTargetV1], bytes | None] | None = None,
+    allow_fixture_render: bool = False,
+    render_executor: RenderExecutor | None = None,
 ) -> RevisionReviewService:
     """Assemble the review service with the official SQLite saver."""
 
@@ -2734,12 +2740,22 @@ def open_review_service(
             checkpointer,
         )
 
+    if stage_executor is None:
+        from nemu_graph.transport.review_stage_context import (
+            build_structural_stage_executor,
+        )
+
+        stage_executor = build_structural_stage_executor(project_root)
     return RevisionReviewService(
         store,
         open_checkpointer,
         build_review_graph,
         render_policy=render_policy,
         overlay_loader=overlay_loader,
+        stage_executor=stage_executor,
+        preview_loader=preview_loader,
+        allow_fixture_render=allow_fixture_render,
+        render_executor=render_executor,
     )
 
 
@@ -2747,8 +2763,48 @@ def start_review(
     project_root: Path, request_file: str, *, render_policy: str = "fixture"
 ) -> ReviewStatus:
     start, baseline = read_review_start(project_root, request_file)
+    if baseline is None:
+        from nemu_graph.domain.incremental_review import PublishedBaselineV1
+        from nemu_graph.transport.review_baseline import (
+            build_published_review_baseline,
+        )
+
+        if not isinstance(start.baseline, PublishedBaselineV1):
+            raise InvalidDataError("review baseline is invalid")
+        baseline = build_published_review_baseline(project_root, start.baseline)
+    preview_loader: Callable[[ReviewTargetV1], bytes | None] | None = None
+    if isinstance(start.baseline, PublishedBaselineV1) and start.baseline.export_id:
+        from nemu_graph.repositories.page_exports import PageExportRepository
+
+        export_id = start.baseline.export_id
+        repository = PageExportRepository(Workspace(project_root))
+
+        def preview_loader(target: ReviewTargetV1) -> bytes | None:
+            page_id = getattr(target, "page_id", None)
+            if page_id is None:
+                return None
+            manifest, _ = repository.read_verified(export_id)
+            page = next(
+                (
+                    item
+                    for item in manifest.pages
+                    if str(item.page_id) == str(page_id)
+                ),
+                None,
+            )
+            if page is None:
+                return None
+            member = next(
+                (item for item in page.members if item.kind == "png"), None
+            )
+            if member is None:
+                return None
+            return repository.read_member(page.page_id, member)
+
     return open_review_service(
-        project_root, render_policy=render_policy
+        project_root,
+        render_policy=render_policy,
+        preview_loader=preview_loader,
     ).start(start, baseline)
 
 
@@ -2786,7 +2842,14 @@ def review_continue(project_root: Path, run_id: UUID) -> ReviewStatus:
 def review_render(
     project_root: Path, run_id: UUID, requirement_id: UUID
 ) -> ReviewStatus:
-    return open_review_service(project_root).complete_render(run_id, requirement_id)
+    from nemu_graph.transport.review_stage_context import (
+        build_review_render_executor,
+    )
+
+    return open_review_service(
+        project_root,
+        render_executor=build_review_render_executor(project_root),
+    ).complete_render(run_id, requirement_id)
 
 
 __all__ = [

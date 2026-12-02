@@ -890,9 +890,26 @@ def _apply_story_beat(snapshot: RevisionSnapshot, edit: StoryBeatEditV1) -> Revi
         narrative_digest=narrative,
         outgoing_continuity_digest=outgoing,
     )
-    scenes = tuple(
-        updated_scene if item.scene_id == scene.scene_id else item for item in snapshot.scenes
+    scene_index = next(
+        index
+        for index, item in enumerate(snapshot.scenes)
+        if item.scene_id == scene.scene_id
     )
+    scenes_list: list[SceneState] = list(snapshot.scenes[: scene_index + 1])
+    scenes_list[scene_index] = updated_scene
+    forward_digest = outgoing
+    for item in snapshot.scenes[scene_index + 1 :]:
+        # A changed outgoing state is the next scene's verified incoming state.
+        # Stop as soon as the fold converges so unaffected suffixes stay reused.
+        if item.incoming_continuity_digest == forward_digest:
+            break
+        forwarded = replace(item, incoming_continuity_digest=forward_digest)
+        scenes_list.append(forwarded)
+        forward_digest = forwarded.outgoing_continuity_digest
+    consumed = len(scenes_list)
+    if consumed <= len(snapshot.scenes):
+        scenes_list.extend(snapshot.scenes[consumed:])
+    scenes = tuple(scenes_list)
     pages: list[PageState] = []
     for page in snapshot.pages:
         if page.scene_id != scene.scene_id:
