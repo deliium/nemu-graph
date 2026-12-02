@@ -75,7 +75,7 @@ from nemu_graph.repositories.concept_sqlite import (
     registration_payload,
     validate_concept_schema,
 )
-from nemu_graph.repositories.workspace import owned_path
+from nemu_graph.repositories.workspace import Workspace, owned_path
 from nemu_graph.services.workflow_effects import (
     CONCEPT_EFFECT_BINDING_VERSION,
     CONTINUITY_RECIPE_REVISION,
@@ -592,7 +592,11 @@ def _registry_count(connection: sqlite3.Connection) -> int:
     return 0 if row is None else int(row[0])
 
 
-def _has_any_progress(connection: sqlite3.Connection, schema_version: int) -> bool:
+def _has_any_progress(
+    connection: sqlite3.Connection, schema_version: int, *, review_progress: bool = False
+) -> bool:
+    if review_progress:
+        return True
     query = "SELECT 1 FROM workflow_effect"
     if schema_version >= GENERATION_LEDGER_STORAGE_VERSION:
         query += (
@@ -2931,6 +2935,14 @@ class WorkflowRuntimeRepository:
     def paths(self) -> WorkflowPaths:
         return self._paths
 
+    def _review_progress_exists(self) -> bool:
+        from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
+
+        try:
+            return RevisionReviewRepository(Workspace(self._root)).has_progress()
+        except NotFoundError:
+            return False
+
     @contextmanager
     def open(self, *, initialize: bool, migrate: bool = False) -> Iterator[WorkflowSession]:
         gate_path = self._paths.gate
@@ -2980,7 +2992,11 @@ class WorkflowRuntimeRepository:
                 _validate_checkpoint_identity(self._paths.checkpoints)
                 checkpoints = _connect(self._paths.checkpoints)
             else:
-                if _has_any_progress(effects, effects_schema_version):
+                if _has_any_progress(
+                    effects,
+                    effects_schema_version,
+                    review_progress=self._review_progress_exists(),
+                ):
                     raise StorageError("workflow effects exist without checkpoint progress")
                 if initialize:
                     checkpoints = _connect(self._paths.checkpoints)

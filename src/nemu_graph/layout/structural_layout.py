@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil, floor
 from uuid import UUID
 
+from nemu_graph.domain.incremental_review import (
+    DialoguePlacementEditV1,
+    LayoutEditV1,
+)
 from nemu_graph.domain.structural_nemu import (
     STRUCTURAL_CELL_BUDGET,
     STRUCTURAL_FONT_SIZE,
@@ -35,6 +40,7 @@ from nemu_graph.domain.structural_nemu import (
     structural_text_id,
     xml_text_is_allowed,
 )
+from nemu_graph.errors import StructuralLayoutInvalidError
 from nemu_graph.layout.templates import (
     candidate_for_id,
     ranked_candidates,
@@ -807,4 +813,209 @@ def validate_layout(
     return tuple(_order_issues(_validate_invariants(page, layout), page)[0])
 
 
-__all__ = ["layout_page", "measure_text", "validate_layout"]
+def _fail(message: str) -> StructuralLayoutInvalidError:
+    return StructuralLayoutInvalidError(
+        ({"code": "incremental_edit_invalid", "message": message},)
+    )
+
+
+def _normalized_rect(edges: NormalizedEdgesV1, frame: RectPx) -> RectPx:
+    x0 = frame.x + floor(edges.x0_num * frame.width / edges.x_den)
+    x1 = frame.x + ceil(edges.x1_num * frame.width / edges.x_den)
+    y0 = frame.y + floor(edges.y0_num * frame.height / edges.y_den)
+    y1 = frame.y + ceil(edges.y1_num * frame.height / edges.y_den)
+    rect = RectPx(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+    if not frame.contains(rect):
+        raise _fail("dialogue placement leaves its panel")
+    return rect
+
+
+def apply_dialogue_placement(
+    page: StructuralPageInputV1,
+    layout: StructuralPageLayoutV1,
+    edit: DialoguePlacementEditV1,
+) -> StructuralPageLayoutV1:
+    """Move one existing reservation and reflow only its derived line geometry."""
+
+    issues = validate_layout(page, layout)
+    if issues:
+        raise _fail("baseline layout is not valid")
+    panels: list[PanelLayoutV1] = []
+    changed = False
+    for panel in layout.panels:
+        if panel.panel_id != edit.panel_id:
+            panels.append(panel)
+            continue
+        texts: list[TextReservationV1] = []
+        for reservation in panel.texts:
+            if reservation.text_id != edit.text_id:
+                texts.append(reservation)
+                continue
+            rect = _normalized_rect(edit.box, panel.rect)
+            try:
+                lines = measure_text(reservation.text, rect.width)
+            except _TextUnfit:
+                raise _fail("dialogue text does not fit the requested box") from None
+            height = _text_height(lines)
+            if height > rect.height:
+                raise _fail("dialogue text exceeds the requested box height")
+            box = RectPx(x=rect.x, y=rect.y, width=rect.width, height=height)
+            if not panel.rect.contains(box):
+                raise _fail("dialogue box leaves its panel")
+            texts.append(
+                reservation.model_copy(
+                    update={
+                        "box": box,
+                        "normalized": normalized_edges(box, panel.rect),
+                        "anchor": edit.anchor,
+                        "lines": lines,
+                    }
+                )
+            )
+            changed = True
+        panels.append(panel.model_copy(update={"texts": tuple(texts)}))
+    if not changed:
+        raise _fail("dialogue reservation is not in the selected panel")
+    candidate = layout.model_copy(update={"panels": tuple(panels)})
+    validate_incremental_edit(
+        page,
+        layout,
+        candidate,
+        allowed_panels={edit.panel_id},
+        allowed_text_ids={edit.text_id},
+    )
+    return candidate
+
+
+def apply_layout_template(
+    page: StructuralPageInputV1,
+    layout: StructuralPageLayoutV1,
+    edit: LayoutEditV1,
+) -> StructuralPageLayoutV1:
+    """Build an explicit catalog template without ranking or unsafe fallback."""
+
+    issues = validate_layout(page, layout)
+    if issues:
+        raise _fail("baseline layout is not valid")
+    try:
+        candidate = candidate_for_id(page, edit.template_id)
+    except ValueError:
+        raise _fail("requested template is not in the catalog") from None
+    rebuilt, rebuild_issues = _build_candidate(page, candidate)
+    if rebuilt is None:
+        raise StructuralLayoutInvalidError(
+            tuple(
+                {"code": issue.code, "message": issue.message}
+                for issue in rebuild_issues
+            )
+        )
+    validate_incremental_edit(
+        page,
+        layout,
+        rebuilt,
+        allowed_panels={panel.panel_id for panel in page.panels},
+        allowed_text_ids={
+            text.text_id for panel in layout.panels for text in panel.texts
+        },
+    )
+    return rebuilt
+
+
+def crop_source_rect(
+    edges: NormalizedEdgesV1, source_width: int, source_height: int
+) -> RectPx:
+    """Map normalized edges to a nonempty integer source rectangle."""
+
+    if source_width <= 0 or source_height <= 0:
+        raise _fail("source raster is empty")
+    x0 = floor(edges.x0_num * source_width / edges.x_den)
+    x1 = ceil(edges.x1_num * source_width / edges.x_den)
+    y0 = floor(edges.y0_num * source_height / edges.y_den)
+    y1 = ceil(edges.y1_num * source_height / edges.y_den)
+    x1 = min(source_width, max(x1, x0 + 1))
+    y1 = min(source_height, max(y1, y0 + 1))
+    if x0 < 0 or y0 < 0 or x1 > source_width or y1 > source_height:
+        raise _fail("crop is outside the source raster")
+    return RectPx(x=x0, y=y0, width=x1 - x0, height=y1 - y0)
+
+
+def crop_has_aspect(rect: RectPx, frame_width: int, frame_height: int) -> bool:
+    """Require the rounded crop to preserve the destination frame aspect."""
+
+    if frame_width <= 0 or frame_height <= 0:
+        return False
+    return rect.width * frame_height == frame_width * rect.height
+
+
+def validate_incremental_edit(
+    page: StructuralPageInputV1,
+    baseline: StructuralPageLayoutV1,
+    candidate: StructuralPageLayoutV1,
+    *,
+    allowed_panels: set[UUID],
+    allowed_text_ids: set[UUID],
+) -> None:
+    """Reject any difference outside the requested scoped fields."""
+
+    if (
+        candidate.project_id != baseline.project_id
+        or candidate.chapter_id != baseline.chapter_id
+        or candidate.page_id != baseline.page_id
+        or candidate.page_number != baseline.page_number
+        or candidate.preset != baseline.preset
+        or candidate.geometry != baseline.geometry
+        or candidate.reading_order != baseline.reading_order
+        or len(candidate.panels) != len(baseline.panels)
+    ):
+        raise _fail("incremental edit changed page identity")
+    by_id = {panel.panel_id: panel for panel in baseline.panels}
+    for panel in candidate.panels:
+        previous = by_id.get(panel.panel_id)
+        if previous is None:
+            raise _fail("incremental edit introduced a panel")
+        if panel.panel_id not in allowed_panels:
+            if panel != previous:
+                raise _fail("incremental edit changed an out-of-scope panel")
+            continue
+        if panel.z_index != previous.z_index or panel.beat_ids != previous.beat_ids:
+            raise _fail("incremental edit changed panel identity")
+        if panel.role != previous.role or panel.shot_scale != previous.shot_scale:
+            raise _fail("incremental edit changed direction fields")
+        if panel.camera_angle != previous.camera_angle:
+            raise _fail("incremental edit changed direction fields")
+        if panel.blocking != previous.blocking or panel.eyelines != previous.eyelines:
+            raise _fail("incremental edit changed direction fields")
+        previous_texts = {text.text_id: text for text in previous.texts}
+        for text in panel.texts:
+            before = previous_texts.get(text.text_id)
+            if before is None:
+                raise _fail("incremental edit introduced lettering")
+            if text.text_id not in allowed_text_ids and text != before:
+                raise _fail("incremental edit changed out-of-scope lettering")
+            if (
+                text.text != before.text
+                or text.sha256 != before.sha256
+                or text.event_id != before.event_id
+                or text.kind != before.kind
+            ):
+                raise _fail("incremental edit changed source lettering")
+        if len(panel.texts) != len(previous.texts):
+            raise _fail("incremental edit changed lettering count")
+        for text in panel.texts:
+            if not panel.rect.contains(text.box):
+                raise _fail("lettering leaves its panel")
+        for text in panel.texts:
+            if text.box.height < _text_height(text.lines):
+                raise _fail("lettering box is too short")
+
+
+__all__ = [
+    "apply_dialogue_placement",
+    "apply_layout_template",
+    "crop_has_aspect",
+    "crop_source_rect",
+    "layout_page",
+    "measure_text",
+    "validate_incremental_edit",
+    "validate_layout",
+]
