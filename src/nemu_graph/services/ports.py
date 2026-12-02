@@ -6,7 +6,7 @@ Protocols are structural and synchronous; concrete adapters live in
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
@@ -15,6 +15,18 @@ from nemu_graph.domain.assets import AssetManifest, CatalogBlobRef
 from nemu_graph.domain.concepts import ConceptApprovalPublication
 from nemu_graph.domain.editor_map import EditorMap
 from nemu_graph.domain.execution import ExecutionControl
+from nemu_graph.domain.incremental_review import (
+    AcceptedRevisionV1,
+    AttemptRecordV1,
+    CandidateManifestV1,
+    DecisionRecordV1,
+    GenerationRequirementV1,
+    ReviewRunRecordV1,
+    RevisionDecisionV1,
+    RevisionReviewStartV1,
+    RoundRecordV1,
+    StageReceiptV1,
+)
 from nemu_graph.domain.project import Project
 from nemu_graph.domain.render_drafts import (
     PreparedRenderInputV1,
@@ -277,6 +289,106 @@ class RenderArtifactStore(Protocol):
     def read_published_manifest(self, job: RenderJobV1) -> RenderManifestV1: ...
 
     def read_published_media(self, job: RenderJobV1, media_id: str) -> bytes: ...
+
+
+class RevisionReviewStore(Protocol):
+    """Durable review ledger and verified candidate boundary."""
+
+    def schema_version(self) -> int | None: ...
+
+    def has_progress(self) -> bool: ...
+
+    def register_run(self, start: RevisionReviewStartV1) -> ReviewRunRecordV1: ...
+
+    def store_baseline(self, run_id: UUID, data: bytes) -> str: ...
+
+    def get_baseline(self, run_id: UUID) -> bytes: ...
+
+    def get_run(self, run_id: UUID) -> ReviewRunRecordV1 | None: ...
+
+    def require_run(self, run_id: UUID) -> ReviewRunRecordV1: ...
+
+    def start_round(
+        self,
+        *,
+        run_id: UUID,
+        round: int,
+        review_id: UUID,
+        candidate_id: UUID,
+        candidate_digest: str,
+        materialization_parent: UUID | None,
+        accepted_parent: UUID | None,
+    ) -> RoundRecordV1: ...
+
+    def get_round(self, run_id: UUID, round: int) -> RoundRecordV1 | None: ...
+
+    def close_round(self, run_id: UUID, round: int, status: str) -> None: ...
+
+    def journal_decision(
+        self,
+        run_id: UUID,
+        interrupt_id: str | None,
+        decision: RevisionDecisionV1,
+    ) -> DecisionRecordV1: ...
+
+    def get_decision(self, decision_id: UUID) -> DecisionRecordV1 | None: ...
+
+    def record_outcome(self, decision_id: UUID, outcome: str) -> DecisionRecordV1: ...
+
+    def set_status(self, run_id: UUID, status: str, *, error_code: str | None = None) -> None: ...
+
+    def set_interrupt(self, run_id: UUID, interrupt_id: str | None, kind: str | None) -> None: ...
+
+    def find_round_decision(self, run_id: UUID, round: int) -> DecisionRecordV1 | None: ...
+
+    def accept(
+        self, decision: DecisionRecordV1, manifest: CandidateManifestV1
+    ) -> AcceptedRevisionV1: ...
+
+    def reject(self, decision: DecisionRecordV1) -> None: ...
+
+    def accepted(self, chapter_id: UUID) -> AcceptedRevisionV1 | None: ...
+
+    def put_candidate(
+        self, manifest: CandidateManifestV1, members: Mapping[str, bytes]
+    ) -> tuple[CandidateManifestV1, str]: ...
+
+    def get_candidate(self, candidate_id: UUID) -> tuple[CandidateManifestV1, bytes] | None: ...
+
+    def read_member(self, candidate_id: UUID, member_id: str) -> bytes: ...
+
+    def record_stage(self, receipt: StageReceiptV1) -> None: ...
+
+    def stages(self, run_id: UUID, round: int | None = None) -> tuple[StageReceiptV1, ...]: ...
+
+    def reserve_attempt(
+        self,
+        *,
+        run_id: UUID,
+        round: int,
+        effect_key: str,
+        stage: str,
+        node_scope: str,
+    ) -> AttemptRecordV1: ...
+
+    def complete_attempt(
+        self,
+        *,
+        run_id: UUID,
+        round: int,
+        effect_key: str,
+        ordinal: int,
+        state: str,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        error_code: str | None = None,
+    ) -> AttemptRecordV1: ...
+
+    def attempts(self, run_id: UUID) -> tuple[AttemptRecordV1, ...]: ...
+
+    def record_requirement(self, requirement: GenerationRequirementV1) -> None: ...
+
+    def get_requirement(self, requirement_id: UUID) -> GenerationRequirementV1 | None: ...
 
 
 class ConceptMediaCache(Protocol):

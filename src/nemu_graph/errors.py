@@ -59,6 +59,15 @@ class WorkflowConflictError(NemuError):
     code = "workflow_conflict"
 
 
+class RetryExhaustedError(NemuError):
+    """A bounded safe-retry budget has no credit remaining."""
+
+    code = "retry_exhausted"
+
+    def __init__(self) -> None:
+        super().__init__("safe retry budget is exhausted")
+
+
 class ConceptMediaRequiredError(WorkflowConflictError):
     """A concept round has no complete review alternative."""
 
