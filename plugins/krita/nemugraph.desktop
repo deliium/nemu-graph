@@ -1,0 +1,6 @@
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=nemugraph
+X-Python-2-Compatible=false
+Name=NemuGraph
+Comment=Connect Krita to a local NemuGraph Core workspace

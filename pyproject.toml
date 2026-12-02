@@ -69,6 +69,11 @@ exclude = [
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# The Krita plugin targets the host's bundled Python 3.9+ runtime, so PEP 585/604
+# builtins and unions cannot be assumed even though Core targets 3.12.
+"plugins/**" = ["UP006", "UP007", "UP035", "UP045"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true

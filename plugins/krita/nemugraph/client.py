@@ -1,0 +1,363 @@
+"""Asynchronous HTTP client and optional Qt transport for the Krita docker.
+
+Only the Python standard library is imported at module load. The Qt transport is
+created lazily and never imported in host-free tests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlencode
+
+JSON = Dict[str, Any]
+Callback = Callable[[bool, int, Dict[str, str], bytes, str], None]
+MAX_JSON = 256 * 1024
+MAX_ARTIFACT = 128 * 1024 * 1024
+
+
+class ClientError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class TransportResponse:
+    status: int
+    headers: Dict[str, str]
+    body: bytes
+
+
+class Transport:
+    """Callback transport; implementations must never follow cross-origin links."""
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        body: Optional[bytes],
+        callback: Callback,
+        timeout_ms: int,
+    ) -> None:
+        raise NotImplementedError
+
+
+class ApiClient:
+    """Minimal contract decoder over one explicit loopback endpoint."""
+
+    def __init__(self, transport: Transport, *, port: int, token: str) -> None:
+        if not 0 < port < 65536:
+            raise ClientError("invalid_port", "port is invalid")
+        self._transport = transport
+        self._base = f"http://127.0.0.1:{port}"
+        self._token = token
+
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/json",
+        }
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+        *,
+        body: Optional[bytes] = None,
+        timeout_ms: int = 10000,
+        content_type: str = "application/json",
+        binary: bool = False,
+    ) -> None:
+        headers = self._headers()
+        if body is not None:
+            headers["Content-Type"] = content_type
+            headers["Content-Length"] = str(len(body))
+        url = self._base + path
+
+        def done(
+            ok: bool,
+            status: int,
+            response_headers: Dict[str, str],
+            payload: bytes,
+            error_code: str,
+        ) -> None:
+            if not ok:
+                callback(None, ClientError(error_code or "network_error", "request failed"))
+                return
+            if status >= 400:
+                code = f"http_{status}"
+                try:
+                    decoded = json.loads(payload.decode("utf-8"))
+                    code = str(decoded.get("error", {}).get("code", code))
+                except (ValueError, UnicodeDecodeError, AttributeError):
+                    pass
+                callback(None, ClientError(code, "request was rejected"))
+                return
+            if binary:
+                callback({"body": payload, "headers": response_headers}, None)  # type: ignore[arg-type]
+                return
+            if len(payload) > MAX_JSON:
+                callback(None, ClientError("response_too_large", "response is too large"))
+                return
+            try:
+                decoded = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                callback(None, ClientError("invalid_response", "response is not JSON"))
+                return
+            if not isinstance(decoded, dict):
+                callback(None, ClientError("invalid_response", "response is not an object"))
+                return
+            callback(decoded, None)
+
+        self._transport.request(method, url, headers, body, done, timeout_ms)
+
+    def capabilities(
+        self, callback: Callable[[Optional[JSON], Optional[ClientError]], None]
+    ) -> None:
+        self._request("GET", "/v1/capabilities", callback)
+
+    def projects(self, callback: Callable[[Optional[JSON], Optional[ClientError]], None]) -> None:
+        self._request("GET", "/v1/projects", callback)
+
+    def pages(
+        self,
+        project_id: str,
+        revision_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+        *,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> None:
+        query = urlencode({"offset": offset, "limit": limit})
+        path = f"/v1/projects/{quote(project_id)}/revisions/{quote(revision_id)}/pages?{query}"
+        self._request("GET", path, callback)
+
+    def panels(
+        self,
+        project_id: str,
+        revision_id: str,
+        page_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = f"/v1/projects/{quote(project_id)}/revisions/{quote(revision_id)}/pages/{quote(page_id)}/panels"
+        self._request("GET", path, callback)
+
+    def concept_round(
+        self,
+        project_id: str,
+        run_id: str,
+        round_number: int,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = (
+            f"/v1/projects/{quote(project_id)}/concept-runs/{quote(run_id)}/rounds/{round_number}"
+        )
+        self._request("GET", path, callback)
+
+    def concept_runs(
+        self,
+        project_id: str,
+        chapter_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        query = urlencode({"chapter_id": chapter_id})
+        path = f"/v1/projects/{quote(project_id)}/concept-runs?{query}"
+        self._request("GET", path, callback)
+
+    def reserve_job(
+        self,
+        project_id: str,
+        command: JSON,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = f"/v1/projects/{quote(project_id)}/editor-commands/jobs"
+        self._request("POST", path, callback, body=_json_bytes(command))
+
+    def execute_job(
+        self,
+        project_id: str,
+        command: JSON,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+        *,
+        timeout_ms: int = 30 * 60 * 1000,
+    ) -> None:
+        command_id = str(command.get("command_id", ""))
+        path = f"/v1/projects/{quote(project_id)}/editor-commands/jobs/{quote(command_id)}/execute"
+        self._request("POST", path, callback, body=_json_bytes(command), timeout_ms=timeout_ms)
+
+    def job_status(
+        self,
+        project_id: str,
+        command_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = f"/v1/projects/{quote(project_id)}/editor-commands/jobs/{quote(command_id)}"
+        self._request("GET", path, callback)
+
+    def download(
+        self,
+        path: str,
+        callback: Callable[[Optional[Tuple[bytes, Dict[str, str]]], Optional[ClientError]], None],
+        *,
+        expected_sha256: Optional[str] = None,
+        timeout_ms: int = 60000,
+    ) -> None:
+        def done(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if error is not None or payload is None:
+                callback(None, error)
+                return
+            data = payload.get("body", b"")  # type: ignore[assignment]
+            headers = payload.get("headers", {})  # type: ignore[assignment]
+            if not isinstance(data, bytes) or len(data) > MAX_ARTIFACT:
+                callback(None, ClientError("artifact_too_large", "artifact is too large"))
+                return
+            digest = hashlib.sha256(data).hexdigest()
+            if expected_sha256 is not None and digest != expected_sha256:
+                callback(None, ClientError("digest_mismatch", "artifact digest does not match"))
+                return
+            callback((data, headers), None)  # type: ignore[arg-type]
+
+        self._request("GET", path, done, timeout_ms=timeout_ms, binary=True)
+
+    def stage_snapshot(
+        self,
+        project_id: str,
+        snapshot_id: str,
+        data: bytes,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = f"/v1/projects/{quote(project_id)}/editor-commands/concept-snapshots/{quote(snapshot_id)}"
+        headers = self._headers()
+        headers["Content-Type"] = "image/png"
+        headers["X-Content-SHA256"] = hashlib.sha256(data).hexdigest()
+        headers["Content-Length"] = str(len(data))
+        url = self._base + path
+
+        def done(
+            ok: bool,
+            status: int,
+            response_headers: Dict[str, str],
+            payload: bytes,
+            error_code: str,
+        ) -> None:
+            if not ok:
+                callback(None, ClientError(error_code or "network_error", "request failed"))
+                return
+            if status >= 400:
+                callback(None, ClientError(f"http_{status}", "request was rejected"))
+                return
+            try:
+                decoded = json.loads(payload.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                callback(None, ClientError("invalid_response", "response is not JSON"))
+                return
+            callback(decoded, None)
+
+        self._transport.request("PUT", url, headers, data, done, 60000)
+
+
+def _json_bytes(payload: JSON) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
+class QtTransport(Transport):
+    """Bounded Qt 5 transport; constructed only inside the Krita UI thread."""
+
+    def __init__(self) -> None:
+        try:
+            from PyQt5.QtCore import QTimer, QUrl  # type: ignore
+            from PyQt5.QtNetwork import (  # type: ignore
+                QNetworkAccessManager,
+                QNetworkProxy,
+                QNetworkRequest,
+            )
+        except ImportError:
+            raise ClientError("qt_unavailable", "PyQt5 transport is unavailable") from None
+        self._QTimer = QTimer
+        self._QUrl = QUrl
+        self._QNetworkRequest = QNetworkRequest
+        self._manager = QNetworkAccessManager()
+        self._manager.setProxy(QNetworkProxy(QNetworkProxy.NoProxy))
+        self._pending: List[Any] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        body: Optional[bytes],
+        callback: Callback,
+        timeout_ms: int,
+    ) -> None:
+        from PyQt5.QtCore import QByteArray  # type: ignore
+        from PyQt5.QtNetwork import QNetworkReply, QNetworkRequest  # type: ignore
+
+        request = QNetworkRequest(self._QUrl(url))
+        if hasattr(QNetworkRequest, "RedirectPolicyAttribute"):
+            request.setAttribute(
+                QNetworkRequest.RedirectPolicyAttribute,
+                QNetworkRequest.ManualRedirectPolicy,
+            )
+        else:
+            request.setAttribute(QNetworkRequest.FollowRedirectsAttribute, False)
+        try:
+            request.setMaximumRedirectsAllowed(0)
+        except AttributeError:
+            pass
+        for key, value in headers.items():
+            request.setRawHeader(key.encode("latin-1"), value.encode("latin-1"))
+        if method == "GET":
+            reply = self._manager.get(request)
+        elif method == "POST":
+            reply = self._manager.post(request, QByteArray(body or b""))
+        elif method == "PUT":
+            reply = self._manager.put(request, QByteArray(body or b""))
+        else:
+            callback(False, 0, {}, b"", "invalid_method")
+            return
+        timer = self._QTimer()
+        timer.setSingleShot(True)
+
+        def on_timeout() -> None:
+            reply.abort()
+            callback(False, 0, {}, b"", "timeout")
+
+        timer.timeout.connect(on_timeout)
+        timer.start(timeout_ms)
+
+        def on_finished() -> None:
+            timer.stop()
+            status = int(reply.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0)
+            payload = bytes(reply.readAll())
+            response_headers = {
+                bytes(key).decode("latin-1"): bytes(value).decode("latin-1")
+                for key, value in reply.rawHeaderPairs()
+            }
+            error = reply.error()
+            ok = error == QNetworkReply.NoError
+            reply.deleteLater()
+            if len(payload) > MAX_ARTIFACT:
+                callback(False, status, response_headers, b"", "response_too_large")
+                return
+            callback(ok, status, response_headers, payload, "" if ok else "network_error")
+
+        reply.finished.connect(on_finished)
+
+
+__all__ = [
+    "ApiClient",
+    "Callback",
+    "ClientError",
+    "JSON",
+    "QtTransport",
+    "Transport",
+    "TransportResponse",
+]
