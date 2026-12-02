@@ -150,9 +150,7 @@ def load_review_stage_context(
     manifest = published.manifest
     plan_result = read_story_plan(project_root, plan_id=manifest.story_plan_id)
     plan = plan_result.plan
-    continuity_result = read_continuity(
-        project_root, run_id=selectors.continuity_run_id
-    )
+    continuity_result = read_continuity(project_root, run_id=selectors.continuity_run_id)
     if continuity_result.continuity_id != manifest.continuity_id:
         raise WorkflowConflictError("review continuity lineage changed")
     plan_source = find_workspace_file_by_sha256(
@@ -168,9 +166,7 @@ def load_review_stage_context(
     if document.story_plan_id != manifest.story_plan_id:
         raise WorkflowConflictError("review continuity input names another plan")
 
-    reader = SQLiteProjectStore.open_existing(
-        workspace, FilesystemArtifactStore(workspace)
-    )
+    reader = SQLiteProjectStore.open_existing(workspace, FilesystemArtifactStore(workspace))
     try:
         base_revision = reader.load_project_revision(manifest.base_revision_id)
         visual_revision = reader.load_project_revision(manifest.visual_revision_id)
@@ -183,9 +179,7 @@ def load_review_stage_context(
         document,
         selectors.continuity_input_sha256,
     )
-    if not _same_continuity_core(
-        evaluate_continuity(bound), continuity_result.artifact
-    ):
+    if not _same_continuity_core(evaluate_continuity(bound), continuity_result.artifact):
         raise WorkflowConflictError("review continuity artifact is not reproducible")
 
     structural_repository = StructuralExportRepository(workspace)
@@ -203,14 +197,11 @@ def load_review_stage_context(
         structural_repository.read_page_layout(layout_id, reference.page_number)
         for reference in structural.pages
     )
-    if tuple(page.page_id for page in chapter.pages) != tuple(
-        page.page_id for page in layouts
-    ):
+    if tuple(page.page_id for page in chapter.pages) != tuple(page.page_id for page in layouts):
         raise WorkflowConflictError("review structural page order changed")
 
     pages = tuple(
-        _direction_page(project_root, direction_id, page.page_number)
-        for page in manifest.pages
+        _direction_page(project_root, direction_id, page.page_number) for page in manifest.pages
     )
     return ReviewStageContext(
         plan=plan,
@@ -244,20 +235,14 @@ class RebuiltNarrative:
     bound_continuity: BoundContinuityInput
 
 
-def rebuild_narrative_for_plan(
-    context: ReviewStageContext, plan: StoryPlan
-) -> RebuiltNarrative:
+def rebuild_narrative_for_plan(context: ReviewStageContext, plan: StoryPlan) -> RebuiltNarrative:
     """Rebind continuity to a changed plan and rerun the deterministic reducer."""
 
     plan_id = story_plan_digest(encode_story_plan(plan))
-    document = context.continuity_document.model_copy(
-        update={"story_plan_id": plan_id}
-    )
+    document = context.continuity_document.model_copy(update={"story_plan_id": plan_id})
     document_bytes = encode_json(document)
     digest = hashlib.sha256(document_bytes).hexdigest()
-    bound = bind_continuity_inputs(
-        plan, plan_id, context.base_revision, document, digest
-    )
+    bound = bind_continuity_inputs(plan, plan_id, context.base_revision, document, digest)
     return RebuiltNarrative(
         plan=plan,
         plan_id=plan_id,
@@ -305,9 +290,7 @@ def regenerate_page_direction(
         context.visual_revision,
         lambda base, child: verify_concept_ancestry(workspace, base, child),
     )
-    seed = next(
-        (item for item in seed_bundle.pages if item.page_number == page_number), None
-    )
+    seed = next((item for item in seed_bundle.pages if item.page_number == page_number), None)
     if seed is None:
         raise InvalidDataError("review direction page is not in scope")
     stage_input = build_direction_stage_input(seed, policy)
@@ -337,9 +320,7 @@ def rebuild_snapshot_after_narrative(
     """Project real plan/continuity/direction outputs back into the review DAG."""
 
     states: dict[str, str] = {}
-    for direction_page in sorted(
-        direction_pages.values(), key=lambda item: item.page_number
-    ):
+    for direction_page in sorted(direction_pages.values(), key=lambda item: item.page_number):
         for captured in direction_page.continuity:
             states[captured.scene_id] = _digest(
                 captured.scene_id,
@@ -404,9 +385,7 @@ def rebuild_snapshot_after_narrative(
                     # same-order match with identical beat membership.
                     candidate = directed.panels[index]
                     if set(candidate.beat_ids) != set(state_panel.beat_ids):
-                        raise WorkflowConflictError(
-                            "review direction panel identity changed"
-                        )
+                        raise WorkflowConflictError("review direction panel identity changed")
                     directed_panel = candidate
             panels.append(
                 replace(
@@ -430,9 +409,7 @@ def rebuild_snapshot_after_narrative(
     )
 
 
-def _find_workspace_bytes(
-    root: Path, digest: str, directories: tuple[str, ...]
-) -> bytes | None:
+def _find_workspace_bytes(root: Path, digest: str, directories: tuple[str, ...]) -> bytes | None:
     for directory in directories:
         try:
             return find_workspace_file_by_sha256(
@@ -609,9 +586,7 @@ def apply_structural_edit(
         (page for page in context.structural_pages if page.page_number == page_number),
         None,
     )
-    layout = next(
-        (item for item in context.layouts if item.page_number == page_number), None
-    )
+    layout = next((item for item in context.layouts if item.page_number == page_number), None)
     if page_input is None or layout is None:
         raise WorkflowConflictError("review structural page is missing")
     if isinstance(edit, DialoguePlacementEditV1):
@@ -631,9 +606,7 @@ def rebuild_snapshot_after_layout(
     """Project the edited layout and its scoped crop effects into the review DAG."""
 
     crops = (
-        {crop.panel_id: crop.edges for crop in edit.crops}
-        if isinstance(edit, LayoutEditV1)
-        else {}
+        {crop.panel_id: crop.edges for crop in edit.crops} if isinstance(edit, LayoutEditV1) else {}
     )
     updated_pages: list[PageState] = []
     for page in snapshot.pages:
@@ -648,16 +621,10 @@ def rebuild_snapshot_after_layout(
                 raise WorkflowConflictError("review layout panel identity changed")
             crop = crops.get(current.panel_id)
             if crop is None:
-                panels.append(
-                    replace(panel, crop_digest=None, prompt_digest=panel.prompt_digest)
-                )
+                panels.append(replace(panel, crop_digest=None, prompt_digest=panel.prompt_digest))
                 continue
-            rect = crop_source_rect(
-                crop, current.art.width, current.art.height
-            )
-            compatible = crop_has_aspect(
-                rect, current.art.width, current.art.height
-            )
+            rect = crop_source_rect(crop, current.art.width, current.art.height)
+            compatible = crop_has_aspect(rect, current.art.width, current.art.height)
             panels.append(
                 replace(
                     panel,
@@ -701,9 +668,7 @@ def build_review_render_executor(
         render_start,
     )
 
-    def execute(
-        run: ReviewRunRecordV1, requirement: GenerationRequirementV1
-    ) -> tuple[str, bytes]:
+    def execute(run: ReviewRunRecordV1, requirement: GenerationRequirementV1) -> tuple[str, bytes]:
         del run
         try:
             binding = json.loads(requirement.binding)
@@ -756,7 +721,9 @@ def build_review_render_executor(
             height=height,
         )
         result = render_start(
-            project_root, options, backend=backend  # type: ignore[arg-type]
+            project_root,
+            options,
+            backend=backend,  # type: ignore[arg-type]
         )
         if result.job.state != "published":
             result = render_resume(
@@ -796,14 +763,10 @@ def build_structural_stage_executor(project_root: Path) -> StageExecutor:
         if not isinstance(edit, (DialoguePlacementEditV1, LayoutEditV1)):
             return apply_edit(snapshot, edit)
         direction_id = next(
-            item.split(":", 1)[1]
-            for item in snapshot.pins
-            if item.startswith("direction:")
+            item.split(":", 1)[1] for item in snapshot.pins if item.startswith("direction:")
         )
         layout_id = next(
-            item.split(":", 1)[1]
-            for item in snapshot.pins
-            if item.startswith("structural:")
+            item.split(":", 1)[1] for item in snapshot.pins if item.startswith("structural:")
         )
         context = load_review_stage_context(project_root, direction_id, layout_id)
         number = next(
@@ -817,20 +780,12 @@ def build_structural_stage_executor(project_root: Path) -> StageExecutor:
         if number is None:
             raise WorkflowConflictError("review structural page is out of scope")
         layout = apply_structural_edit(context, number, edit)
-        rebuilt = rebuild_snapshot_after_layout(
-            context, snapshot, number, edit, layout
-        )
+        rebuilt = rebuild_snapshot_after_layout(context, snapshot, number, edit, layout)
         export_id = next(
-            (
-                item.split(":", 1)[1]
-                for item in snapshot.pins
-                if item.startswith("export:")
-            ),
+            (item.split(":", 1)[1] for item in snapshot.pins if item.startswith("export:")),
             None,
         )
-        return StageExecutionResult(
-            rebuilt, compose_edited_preview(context, layout, export_id)
-        )
+        return StageExecutionResult(rebuilt, compose_edited_preview(context, layout, export_id))
 
     return execute
 
@@ -857,14 +812,10 @@ def build_scoped_stage_executor(
         edit: RevisionEditV1,
     ) -> RevisionSnapshot | StageExecutionResult:
         direction_id = next(
-            item.split(":", 1)[1]
-            for item in snapshot.pins
-            if item.startswith("direction:")
+            item.split(":", 1)[1] for item in snapshot.pins if item.startswith("direction:")
         )
         layout_id = next(
-            item.split(":", 1)[1]
-            for item in snapshot.pins
-            if item.startswith("structural:")
+            item.split(":", 1)[1] for item in snapshot.pins if item.startswith("structural:")
         )
         context = load_review_stage_context(project_root, direction_id, layout_id)
         if isinstance(edit, StoryBeatEditV1):
@@ -939,28 +890,18 @@ def build_scoped_stage_executor(
             if number is None:
                 raise WorkflowConflictError("review structural page is out of scope")
             layout = apply_structural_edit(context, number, edit)
-            rebuilt = rebuild_snapshot_after_layout(
-                context, snapshot, number, edit, layout
-            )
+            rebuilt = rebuild_snapshot_after_layout(context, snapshot, number, edit, layout)
             export_id = next(
-                (
-                    item.split(":", 1)[1]
-                    for item in snapshot.pins
-                    if item.startswith("export:")
-                ),
+                (item.split(":", 1)[1] for item in snapshot.pins if item.startswith("export:")),
                 None,
             )
-            return StageExecutionResult(
-                rebuilt, compose_edited_preview(context, layout, export_id)
-            )
+            return StageExecutionResult(rebuilt, compose_edited_preview(context, layout, export_id))
         return apply_edit(snapshot, edit)
 
     return execute
 
 
-def _same_continuity_core(
-    rebuilt: ContinuityArtifactV1, published: ContinuityArtifactV1
-) -> bool:
+def _same_continuity_core(rebuilt: ContinuityArtifactV1, published: ContinuityArtifactV1) -> bool:
     if (
         rebuilt.recipe_version != published.recipe_version
         or rebuilt.project_id != published.project_id
@@ -985,9 +926,7 @@ def _same_continuity_core(
     return True
 
 
-def _direction_page(
-    project_root: Path, direction_id: str, page_number: int
-) -> PageDirectionV1:
+def _direction_page(project_root: Path, direction_id: str, page_number: int) -> PageDirectionV1:
     from nemu_graph.transport.workflow_runtime import read_direction
 
     result = read_direction(project_root, direction_id=direction_id, page=page_number)

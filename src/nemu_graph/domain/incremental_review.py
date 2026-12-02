@@ -177,9 +177,7 @@ class PanelRegenerationEditV1(FrozenDomainModel):
     kind: Literal["panel_regeneration"] = "panel_regeneration"
     page_id: UUID
     panel_id: UUID
-    overrides: tuple[PromptOverrideV1, ...] = Field(
-        default=(), max_length=MAX_OVERRIDE_ENTRIES
-    )
+    overrides: tuple[PromptOverrideV1, ...] = Field(default=(), max_length=MAX_OVERRIDE_ENTRIES)
     seed: NonNegativeInt | None = None
 
     @model_validator(mode="after")
@@ -256,9 +254,7 @@ class StoryBeatEditV1(FrozenDomainModel):
     scene_id: NonBlankText
     beat_id: NonBlankText
     emphasis: Emphasis | None = None
-    partition: tuple[BeatPartitionV1, ...] = Field(
-        default=(), max_length=MAX_PARTITION_ENTRIES
-    )
+    partition: tuple[BeatPartitionV1, ...] = Field(default=(), max_length=MAX_PARTITION_ENTRIES)
     page_assignments: tuple[PageAssignmentV1, ...] = Field(
         default=(), max_length=MAX_PAGE_ASSIGNMENTS
     )
@@ -447,7 +443,6 @@ class GenerationRequirementV1(FrozenDomainModel):
     binding: NonBlankText
     status: Literal["waiting", "published", "failed", "cancelled", "stale"]
     media_digest: Sha256 | None = None
-
 
 
 class ReviewRunRecordV1(FrozenDomainModel):

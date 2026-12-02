@@ -27,9 +27,7 @@ from nemu_graph.domain.incremental_review import (
 from nemu_graph.domain.structural_nemu import NormalizedEdgesV1
 from nemu_graph.domain.values import VersionRef
 
-EDGES = NormalizedEdgesV1(
-    x0_num=1, x1_num=5, x_den=10, y0_num=1, y1_num=5, y_den=10
-)
+EDGES = NormalizedEdgesV1(x0_num=1, x1_num=5, x_den=10, y0_num=1, y1_num=5, y_den=10)
 
 
 def _decision(**values):
@@ -60,9 +58,7 @@ def test_start_targets_are_scoped_and_typed() -> None:
             approval=VersionRef(id=uuid4(), version=1),
             candidate_id=uuid4(),
         ),
-        baseline=PublishedBaselineV1(
-            direction_id="d" * 64, layout_id="b" * 64
-        ),
+        baseline=PublishedBaselineV1(direction_id="d" * 64, layout_id="b" * 64),
         requester_id=uuid4(),
         retry_budget=3,
     )
@@ -99,9 +95,7 @@ def test_decision_action_edit_pairing() -> None:
 
 def test_edit_variants_require_changes_and_owned_scope() -> None:
     with pytest.raises(ValidationError):
-        PanelRegenerationEditV1(
-            page_id=uuid4(), panel_id=uuid4(), overrides=(), seed=None
-        )
+        PanelRegenerationEditV1(page_id=uuid4(), panel_id=uuid4(), overrides=(), seed=None)
     with pytest.raises(ValidationError):
         ArtistPaintEditV1(
             scope="panel",
@@ -133,9 +127,7 @@ def test_story_beat_requires_one_form_and_page_assignment() -> None:
         StoryBeatEditV1(
             scene_id=scene,
             beat_id=beat,
-            partition=(
-                {"beat_id": "replacement", "event_ids": (1, 2)},
-            ),
+            partition=({"beat_id": "replacement", "event_ids": (1, 2)},),
         )
 
 

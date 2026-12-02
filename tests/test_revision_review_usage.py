@@ -22,9 +22,7 @@ from nemu_graph.errors import RetryExhaustedError
 
 
 def _setup(fixture, *, retry_budget: int = 1, overlay_loader=None):
-    service, repository = open_service(
-        fixture.workspace, overlay_loader=overlay_loader
-    )
+    service, repository = open_service(fixture.workspace, overlay_loader=overlay_loader)
     request = start_request(
         fixture,
         PageReviewTargetV1(page_id=fixture.page_ids[0]),
@@ -52,9 +50,7 @@ def test_deterministic_edits_report_zero_llm_attempts(tmp_path, edit: str) -> No
         def loader(change):
             return (fixture.workspace.root / change.png_path).read_bytes()
 
-    service, repository, request, status = _setup(
-        fixture, overlay_loader=loader
-    )
+    service, repository, request, status = _setup(fixture, overlay_loader=loader)
     if edit == "dialogue":
         change = DialoguePlacementEditV1(
             page_id=fixture.page_ids[0],
@@ -64,9 +60,7 @@ def test_deterministic_edits_report_zero_llm_attempts(tmp_path, edit: str) -> No
             anchor="left",
         )
     elif edit == "layout":
-        change = LayoutEditV1(
-            page_id=fixture.page_ids[0], template_id="grid_2x2"
-        )
+        change = LayoutEditV1(page_id=fixture.page_ids[0], template_id="grid_2x2")
     else:
         change = ArtistPaintEditV1(
             scope="page",

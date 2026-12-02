@@ -37,9 +37,7 @@ def test_dialogue_placement_reflows_only_the_selected_reservation() -> None:
     layout = result.layout
     selected = layout.panels[0]
     text = selected.texts[0]
-    box = NormalizedEdgesV1(
-        x0_num=1, x1_num=8, x_den=10, y0_num=1, y1_num=2, y_den=10
-    )
+    box = NormalizedEdgesV1(x0_num=1, x1_num=8, x_den=10, y0_num=1, y1_num=2, y_den=10)
     edited = apply_dialogue_placement(
         page,
         layout,
@@ -96,9 +94,7 @@ def test_incremental_delta_rejects_out_of_scope_panel_changes() -> None:
 
 
 def test_crop_rounding_and_aspect_are_explicit() -> None:
-    edges = NormalizedEdgesV1(
-        x0_num=1, x1_num=2, x_den=3, y0_num=0, y1_num=1, y_den=2
-    )
+    edges = NormalizedEdgesV1(x0_num=1, x1_num=2, x_den=3, y0_num=0, y1_num=1, y_den=2)
     rect = crop_source_rect(edges, 300, 200)
     assert (rect.x, rect.y, rect.width, rect.height) == (100, 0, 100, 100)
     assert crop_has_aspect(rect, 200, 200)
@@ -138,15 +134,11 @@ def test_published_panel_regeneration_dispatches_real_render(tmp_path) -> None:
         fixture.workspace,
         render_policy="deferred",
         allow_fixture_render=False,
-        render_executor=build_review_render_executor(
-            fixture.workspace.root, backend=backend
-        ),
+        render_executor=build_review_render_executor(fixture.workspace.root, backend=backend),
     )
     request = published_start_request(
         fixture,
-        PanelReviewTargetV1(
-            page_id=fixture.page_ids[1], panel_id=fixture.panel_ids[1]
-        ),
+        PanelReviewTargetV1(page_id=fixture.page_ids[1], panel_id=fixture.panel_ids[1]),
         render=ReviewRenderOptionsV1(
             recipe_id="baseline-v1",
             model="fixture.safetensors",
@@ -158,20 +150,14 @@ def test_published_panel_regeneration_dispatches_real_render(tmp_path) -> None:
     )
     status = service.start(request, data)
     assert status.render_requirement_id is not None
-    completed = service.complete_render(
-        request.run_id, UUID(status.render_requirement_id)
-    )
+    completed = service.complete_render(request.run_id, UUID(status.render_requirement_id))
     assert completed.status == "interrupted"
     assert completed.active_interrupt_id is not None
     manifest, _ = service.preview(request.run_id, completed.candidate_id)[:2]
-    member = next(
-        item for item in manifest.members if item.member_id.startswith("draft:")
-    )
+    member = next(item for item in manifest.members if item.member_id.startswith("draft:"))
     import hashlib
 
-    returned = service.preview(
-        request.run_id, completed.candidate_id, member.member_id
-    )[1]
+    returned = service.preview(request.run_id, completed.candidate_id, member.member_id)[1]
     assert returned.startswith(b"\x89PNG\r\n\x1a\n")
     assert hashlib.sha256(returned).hexdigest() == member.sha256
 
@@ -185,9 +171,7 @@ def test_fixture_render_completion_is_opt_in(tmp_path) -> None:
         render_policy="deferred",
         allow_fixture_render=False,
     )
-    request = start_request(
-        fixture, PageReviewTargetV1(page_id=fixture.page_ids[0])
-    )
+    request = start_request(fixture, PageReviewTargetV1(page_id=fixture.page_ids[0]))
     waiting = service.start(request, baseline_bytes(fixture))
     assert waiting.render_requirement_id is not None
     with pytest.raises(WorkflowConflictError):
@@ -199,16 +183,12 @@ def test_fixture_render_completion_is_opt_in(tmp_path) -> None:
 def test_deferred_render_blocks_then_resumes_exactly(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     service, repository = open_service(fixture.workspace, render_policy="deferred")
-    request = start_request(
-        fixture, PageReviewTargetV1(page_id=fixture.page_ids[0])
-    )
+    request = start_request(fixture, PageReviewTargetV1(page_id=fixture.page_ids[0]))
     waiting = service.start(request, baseline_bytes(fixture))
     assert waiting.status == "interrupted"
     assert waiting.render_requirement_id is not None
     assert waiting.active_interrupt_id is None
-    requirement = repository.get_requirement(
-        __import__("uuid").UUID(waiting.render_requirement_id)
-    )
+    requirement = repository.get_requirement(__import__("uuid").UUID(waiting.render_requirement_id))
     assert requirement is not None and requirement.status == "waiting"
     resumed = service.complete_render(
         request.run_id, __import__("uuid").UUID(waiting.render_requirement_id)
@@ -217,7 +197,5 @@ def test_deferred_render_blocks_then_resumes_exactly(tmp_path) -> None:
     assert resumed.active_interrupt_id is not None
     assert resumed.candidate_id is not None
     decision = decision_for(resumed, fixture.head, action="approve")
-    completed = service.decide(
-        request.run_id, resumed.active_interrupt_id or "", decision
-    )
+    completed = service.decide(request.run_id, resumed.active_interrupt_id or "", decision)
     assert completed.status == "completed"

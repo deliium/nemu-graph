@@ -90,9 +90,7 @@ def _decode(data: bytes) -> dict[str, object]:
     return payload
 
 
-def read_review_start(
-    root: Path, relative: str
-) -> tuple[RevisionReviewStartV1, bytes | None]:
+def read_review_start(root: Path, relative: str) -> tuple[RevisionReviewStartV1, bytes | None]:
     """Read one start request plus a verified accepted-baseline snapshot.
 
     A ``published`` baseline returns ``None`` so the composition root can derive
@@ -140,9 +138,9 @@ def _with_concept_decision(
     if record is None or record.run_id != start.concept_run_id:
         raise NotFoundError("concept decision not found")
     snapshot = _apply_concept_decision(_decode(data), start, record)
-    return json.dumps(
-        snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
+    return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
 
 def _apply_concept_decision(

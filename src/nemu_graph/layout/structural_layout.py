@@ -814,9 +814,7 @@ def validate_layout(
 
 
 def _fail(message: str) -> StructuralLayoutInvalidError:
-    return StructuralLayoutInvalidError(
-        ({"code": "incremental_edit_invalid", "message": message},)
-    )
+    return StructuralLayoutInvalidError(({"code": "incremental_edit_invalid", "message": message},))
 
 
 def _normalized_rect(edges: NormalizedEdgesV1, frame: RectPx) -> RectPx:
@@ -904,26 +902,19 @@ def apply_layout_template(
     rebuilt, rebuild_issues = _build_candidate(page, candidate)
     if rebuilt is None:
         raise StructuralLayoutInvalidError(
-            tuple(
-                {"code": issue.code, "message": issue.message}
-                for issue in rebuild_issues
-            )
+            tuple({"code": issue.code, "message": issue.message} for issue in rebuild_issues)
         )
     validate_incremental_edit(
         page,
         layout,
         rebuilt,
         allowed_panels={panel.panel_id for panel in page.panels},
-        allowed_text_ids={
-            text.text_id for panel in layout.panels for text in panel.texts
-        },
+        allowed_text_ids={text.text_id for panel in layout.panels for text in panel.texts},
     )
     return rebuilt
 
 
-def crop_source_rect(
-    edges: NormalizedEdgesV1, source_width: int, source_height: int
-) -> RectPx:
+def crop_source_rect(edges: NormalizedEdgesV1, source_width: int, source_height: int) -> RectPx:
     """Map normalized edges to a nonempty integer source rectangle."""
 
     if source_width <= 0 or source_height <= 0:

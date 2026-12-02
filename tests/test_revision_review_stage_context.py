@@ -66,9 +66,7 @@ def test_emphasis_edit_revalidates_and_rebuilds_continuity(tmp_path) -> None:
         if scene.event_start <= beat.event_ids[0] <= scene.event_end
     )
     emphasis = "low" if beat.emphasis != "low" else "high"
-    edit = StoryBeatEditV1(
-        scene_id=scene.scene_id, beat_id=beat.beat_id, emphasis=emphasis
-    )
+    edit = StoryBeatEditV1(scene_id=scene.scene_id, beat_id=beat.beat_id, emphasis=emphasis)
     plan = apply_story_beat_plan(context.plan, edit)
     assert plan.beats[0].emphasis == emphasis
     assert plan.events == context.plan.events
@@ -112,9 +110,7 @@ def test_scoped_direction_page_uses_the_fixture_provider(tmp_path) -> None:
         repair_credits=0,
         throttle_credits=0,
     )
-    page = regenerate_page_direction(
-        context, narrative, 1, provider, policy
-    )
+    page = regenerate_page_direction(context, narrative, 1, provider, policy)
     assert page.page_number == 1
     assert page.story_plan_id == narrative.plan_id
     assert page.continuity_id == continuity_artifact_digest(narrative.continuity)
@@ -152,16 +148,10 @@ def test_review_revise_executes_real_narrative_continuity_and_direction(
             root, provider, policy, store=repo
         ),
     )
-    request = published_start_request(
-        fixture, SceneReviewTargetV1(scene_id=fixture.scene_ids[0])
-    )
+    request = published_start_request(fixture, SceneReviewTargetV1(scene_id=fixture.scene_ids[0]))
     status = service.start(request, baseline_bytes)
-    context = load_review_stage_context(
-        root, fixture.direction_id, fixture.layout_id
-    )
-    scene = next(
-        item for item in context.plan.scenes if item.scene_id == fixture.scene_ids[0]
-    )
+    context = load_review_stage_context(root, fixture.direction_id, fixture.layout_id)
+    scene = next(item for item in context.plan.scenes if item.scene_id == fixture.scene_ids[0])
     beat = next(
         item
         for item in context.plan.beats
@@ -184,9 +174,7 @@ def test_review_revise_executes_real_narrative_continuity_and_direction(
     assert revised.round == 1
     assert f"narrative:{fixture.scene_ids[0]}" in revised.required_nodes
     assert f"continuity:{fixture.scene_ids[0]}" in revised.required_nodes
-    assert any(
-        node.startswith("direction:") for node in revised.required_nodes
-    )
+    assert any(node.startswith("direction:") for node in revised.required_nodes)
     assert provider.call_count >= 1
     assert repository.stages(request.run_id, 1)
     assert any(
@@ -224,21 +212,15 @@ def test_dialogue_placement_uses_real_lettering_without_generation(
 ) -> None:
     fixture = make_published_review_fixture(tmp_path)
     root = fixture.workspace.root
-    context = load_review_stage_context(
-        root, fixture.direction_id, fixture.layout_id
-    )
-    layout = next(
-        item for item in context.layouts if any(panel.texts for panel in item.panels)
-    )
+    context = load_review_stage_context(root, fixture.direction_id, fixture.layout_id)
+    layout = next(item for item in context.layouts if any(panel.texts for panel in item.panels))
     panel = next(item for item in layout.panels if item.texts)
     text = panel.texts[0]
     edit = DialoguePlacementEditV1(
         page_id=layout.page_id,
         panel_id=panel.panel_id,
         text_id=text.text_id,
-        box=NormalizedEdgesV1(
-            x0_num=1, x1_num=5, x_den=10, y0_num=1, y1_num=3, y_den=10
-        ),
+        box=NormalizedEdgesV1(x0_num=1, x1_num=5, x_den=10, y0_num=1, y1_num=3, y_den=10),
         anchor="left",
     )
     baseline, baseline_bytes = _published_baseline(root, fixture)
@@ -248,9 +230,7 @@ def test_dialogue_placement_uses_real_lettering_without_generation(
         fixture.workspace,
         stage_executor=build_scoped_stage_executor(root, provider, _policy()),
     )
-    request = published_start_request(
-        fixture, PageReviewTargetV1(page_id=layout.page_id)
-    )
+    request = published_start_request(fixture, PageReviewTargetV1(page_id=layout.page_id))
     status = service.start(request, baseline_bytes)
     revised = service.decide(
         request.run_id,
@@ -269,9 +249,7 @@ def test_dialogue_placement_uses_real_lettering_without_generation(
 def test_layout_template_reuses_generation_without_a_crop(tmp_path) -> None:
     fixture = make_published_review_fixture(tmp_path)
     root = fixture.workspace.root
-    context = load_review_stage_context(
-        root, fixture.direction_id, fixture.layout_id
-    )
+    context = load_review_stage_context(root, fixture.direction_id, fixture.layout_id)
     page_input = None
     current = None
     template_id = None
@@ -301,9 +279,7 @@ def test_layout_template_reuses_generation_without_a_crop(tmp_path) -> None:
         fixture.workspace,
         stage_executor=build_scoped_stage_executor(root, provider, _policy()),
     )
-    request = published_start_request(
-        fixture, PageReviewTargetV1(page_id=current.page_id)
-    )
+    request = published_start_request(fixture, PageReviewTargetV1(page_id=current.page_id))
     status = service.start(request, baseline_bytes)
     revised = service.decide(
         request.run_id,
@@ -312,9 +288,7 @@ def test_layout_template_reuses_generation_without_a_crop(tmp_path) -> None:
     )
     page = str(current.page_id)
     assert f"geometry:{page}" in revised.required_nodes
-    assert not any(
-        node.startswith("generation:") for node in revised.required_nodes
-    )
+    assert not any(node.startswith("generation:") for node in revised.required_nodes)
     assert provider.call_count == 0
 
 
@@ -324,9 +298,7 @@ def test_round_zero_preview_serves_the_verified_page_png(tmp_path) -> None:
     fixture = make_published_review_fixture(tmp_path)
     repository = PageExportRepository(fixture.workspace)
     manifest, _ = repository.read_verified(fixture.export_id)
-    export_page = next(
-        page for page in manifest.pages if page.page_id == fixture.page_ids[0]
-    )
+    export_page = next(page for page in manifest.pages if page.page_id == fixture.page_ids[0])
     member = next(item for item in export_page.members if item.kind == "png")
     png = repository.read_member(export_page.page_id, member)
 
@@ -335,17 +307,11 @@ def test_round_zero_preview_serves_the_verified_page_png(tmp_path) -> None:
             return None
         return png
 
-    _baseline, baseline_bytes = _published_baseline(
-        fixture.workspace.root, fixture
-    )
+    _baseline, baseline_bytes = _published_baseline(fixture.workspace.root, fixture)
     service, _ = open_service(fixture.workspace, preview_loader=loader)
-    request = published_start_request(
-        fixture, PageReviewTargetV1(page_id=fixture.page_ids[0])
-    )
+    request = published_start_request(fixture, PageReviewTargetV1(page_id=fixture.page_ids[0]))
     status = service.start(request, baseline_bytes)
-    manifest, data, media = service.preview(
-        request.run_id, status.candidate_id, "page"
-    )
+    manifest, data, media = service.preview(request.run_id, status.candidate_id, "page")
     assert manifest.preview_member_id == "page"
     assert media == "image/png"
     assert data.startswith(b"\x89PNG\r\n\x1a\n")
@@ -380,12 +346,8 @@ def test_overlay_bearing_edited_page_recomposes(tmp_path) -> None:
 
     fixture = make_published_review_fixture(tmp_path)
     root = fixture.workspace.root
-    context = load_review_stage_context(
-        root, fixture.direction_id, fixture.layout_id
-    )
-    layout = next(
-        item for item in context.layouts if any(panel.texts for panel in item.panels)
-    )
+    context = load_review_stage_context(root, fixture.direction_id, fixture.layout_id)
+    layout = next(item for item in context.layouts if any(panel.texts for panel in item.panels))
     panel = next(item for item in layout.panels if item.texts)
     text = panel.texts[0]
     trim = layout.geometry.trim
@@ -426,17 +388,13 @@ def test_overlay_bearing_edited_page_recomposes(tmp_path) -> None:
         fixture.workspace,
         stage_executor=build_structural_stage_executor(root),
     )
-    request = published_start_request(
-        published, PageReviewTargetV1(page_id=layout.page_id)
-    )
+    request = published_start_request(published, PageReviewTargetV1(page_id=layout.page_id))
     status = service.start(request, baseline_bytes)
     edit = DialoguePlacementEditV1(
         page_id=layout.page_id,
         panel_id=panel.panel_id,
         text_id=text.text_id,
-        box=NormalizedEdgesV1(
-            x0_num=0, x1_num=9, x_den=10, y0_num=0, y1_num=9, y_den=10
-        ),
+        box=NormalizedEdgesV1(x0_num=0, x1_num=9, x_den=10, y0_num=0, y1_num=9, y_den=10),
         anchor="left",
     )
     revised = service.decide(
@@ -446,9 +404,9 @@ def test_overlay_bearing_edited_page_recomposes(tmp_path) -> None:
     )
     manifest, _ = service.preview(request.run_id, revised.candidate_id)[:2]
     assert any(item.member_id == "page" for item in manifest.members)
-    assert service.preview(
-        request.run_id, revised.candidate_id, "page"
-    )[1].startswith(b"\x89PNG\r\n\x1a\n")
+    assert service.preview(request.run_id, revised.candidate_id, "page")[1].startswith(
+        b"\x89PNG\r\n\x1a\n"
+    )
 
 
 def test_stage_context_rejects_a_missing_script(tmp_path) -> None:
@@ -456,6 +414,4 @@ def test_stage_context_rejects_a_missing_script(tmp_path) -> None:
     script = fixture.workspace.root / "scripts" / "chapter.md"
     script.write_bytes(script.read_bytes() + b"\nchanged")
     with pytest.raises(NotFoundError):
-        load_review_stage_context(
-            fixture.workspace.root, fixture.direction_id, fixture.layout_id
-        )
+        load_review_stage_context(fixture.workspace.root, fixture.direction_id, fixture.layout_id)

@@ -92,9 +92,7 @@ def test_incompatible_crop_requires_one_panel_generation(tmp_path) -> None:
     edit = LayoutEditV1(
         page_id=fixture.page_ids[0],
         template_id="grid_2x2",
-        crops=(
-            CropWindowV1(panel_id=fixture.panel_ids[0], edges=EDGES),
-        ),
+        crops=(CropWindowV1(panel_id=fixture.panel_ids[0], edges=EDGES),),
     )
     candidate = apply_edit(fixture.snapshot, edit)
     plan = plan_revision(baseline, candidate)
@@ -130,9 +128,7 @@ def test_panel_regeneration_leaves_siblings_and_geometry_alone(tmp_path) -> None
 def test_story_beat_converges_before_unaffected_pages(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     baseline = build_graph(fixture.snapshot)
-    edit = StoryBeatEditV1(
-        scene_id="scene-1", beat_id="beat-1", emphasis="high"
-    )
+    edit = StoryBeatEditV1(scene_id="scene-1", beat_id="beat-1", emphasis="high")
     candidate = apply_edit(fixture.snapshot, edit)
     plan = plan_revision(baseline, candidate)
     first_page = str(fixture.page_ids[0])
@@ -204,16 +200,12 @@ def test_concept_change_stales_only_consumers(tmp_path) -> None:
             ),
         ),
         scenes=tuple(
-            replace(scene, concept_slots=("costume",))
-            if scene.scene_id == "scene-1"
-            else scene
+            replace(scene, concept_slots=("costume",)) if scene.scene_id == "scene-1" else scene
             for scene in fixture.snapshot.scenes
         ),
     )
     baseline = build_graph(snapshot)
-    candidate = apply_concept_change(
-        snapshot, "costume", version="2", digest="new"
-    )
+    candidate = apply_concept_change(snapshot, "costume", version="2", digest="new")
     plan = plan_revision(baseline, candidate)
     assert NodeKey("concept", "costume") in plan.required
     assert NodeKey("direction", str(fixture.page_ids[0])) in plan.required

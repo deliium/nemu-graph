@@ -103,18 +103,14 @@ def _with_generation_digest(
     pages = []
     for page in snapshot.pages:
         panels = tuple(
-            replace(panel, generation_digest=digest)
-            if panel.panel_id == panel_id
-            else panel
+            replace(panel, generation_digest=digest) if panel.panel_id == panel_id else panel
             for panel in page.panels
         )
         pages.append(replace(page, panels=panels))
     return replace(
         snapshot,
         pages=tuple(pages),
-        revision_digest=_sha(
-            f"{snapshot.revision_digest}:{panel_id}:{digest}".encode()
-        ),
+        revision_digest=_sha(f"{snapshot.revision_digest}:{panel_id}:{digest}".encode()),
     )
 
 
@@ -179,13 +175,11 @@ class DeterministicReviewMaterializer:
         if edit is not None:
             if isinstance(edit, ArtistPaintEditV1):
                 overlay = self._overlay(edit)
-                overlays = tuple(
-                    item for item in overlays if item.slot != overlay.slot
-                ) + (overlay,)
+                overlays = tuple(item for item in overlays if item.slot != overlay.slot) + (
+                    overlay,
+                )
             staged_preview: bytes | None = None
-            if self._stage_executor is not None and not isinstance(
-                edit, ArtistPaintEditV1
-            ):
+            if self._stage_executor is not None and not isinstance(edit, ArtistPaintEditV1):
                 executed = self._stage_executor(run, round, snapshot, edit)
                 if isinstance(executed, StageExecutionResult):
                     snapshot = executed.snapshot
@@ -202,24 +196,18 @@ class DeterministicReviewMaterializer:
         rendered_png: bytes | None = None
         rendered_digest: str | None = None
         if self._render_policy == "deferred":
-            required_generation = [
-                node for node in plan.required if node.stage == "generation"
-            ]
+            required_generation = [node for node in plan.required if node.stage == "generation"]
             if required_generation:
                 panel_scope = required_generation[0].scope_id
                 page_number = next(
                     (
                         page.page_number
                         for page in snapshot.pages
-                        if any(
-                            panel.panel_id == panel_scope for panel in page.panels
-                        )
+                        if any(panel.panel_id == panel_scope for panel in page.panels)
                     ),
                     None,
                 )
-                effect = hashlib.sha256(
-                    f"{run.run_id}:{round}:{panel_scope}".encode()
-                ).hexdigest()
+                effect = hashlib.sha256(f"{run.run_id}:{round}:{panel_scope}".encode()).hexdigest()
                 requirement = GenerationRequirementV1(
                     requirement_id=uuid5(
                         NAMESPACE_URL,
@@ -232,8 +220,7 @@ class DeterministicReviewMaterializer:
                     panel_scope=required_generation[0].scope_id,
                     draft_id=uuid5(
                         NAMESPACE_URL,
-                        f"nemu:review-draft:{run.run_id}:{round}:"
-                        f"{required_generation[0].scope_id}",
+                        f"nemu:review-draft:{run.run_id}:{round}:{required_generation[0].scope_id}",
                     ),
                     binding=_json_member(
                         {
@@ -241,14 +228,10 @@ class DeterministicReviewMaterializer:
                             "round": round,
                             "creative_head": str(run.creative_head),
                             "accepted_parent": (
-                                None
-                                if run.accepted_parent is None
-                                else str(run.accepted_parent)
+                                None if run.accepted_parent is None else str(run.accepted_parent)
                             ),
                             "node": node_label(required_generation[0]),
-                            "content_key": plan.graph.refs[
-                                required_generation[0]
-                            ].content_key,
+                            "content_key": plan.graph.refs[required_generation[0]].content_key,
                             "page_number": page_number,
                             "panel_id": panel_scope,
                             "direction_id": next(
@@ -268,9 +251,7 @@ class DeterministicReviewMaterializer:
                                 None,
                             ),
                             "render": (
-                                None
-                                if run.render is None
-                                else run.render.model_dump(mode="json")
+                                None if run.render is None else run.render.model_dump(mode="json")
                             ),
                         }
                     ).decode("utf-8"),
@@ -281,9 +262,7 @@ class DeterministicReviewMaterializer:
                     if published is not None:
                         rendered_digest, rendered_png = published
         if rendered_digest is not None and requirement is not None:
-            snapshot = _with_generation_digest(
-                snapshot, requirement.panel_scope, rendered_digest
-            )
+            snapshot = _with_generation_digest(snapshot, requirement.panel_scope, rendered_digest)
             plan = plan_revision(previous_graph, snapshot)
         snapshot_payload_bytes = _json_member(snapshot_payload(snapshot))
         preview_payload = _json_member(
@@ -350,14 +329,10 @@ class DeterministicReviewMaterializer:
             chapter_id=run.chapter_id,
             creative_head=run.creative_head,
             accepted_parent=run.accepted_parent,
-            materialization_parent=(
-                None if previous is None else previous.manifest.candidate_id
-            ),
+            materialization_parent=(None if previous is None else previous.manifest.candidate_id),
             baseline_digest=self._baseline_digest,
             target_kind=self._target.kind,
-            target_digest=_sha(
-                _json_member(self._target.model_dump(mode="json"))
-            ),
+            target_digest=_sha(_json_member(self._target.model_dump(mode="json"))),
             required_nodes=tuple(node_label(node) for node in plan.required),
             reused_nodes=tuple(node_label(node) for node in plan.reused),
             removed_nodes=tuple(node_label(node) for node in plan.removed),
@@ -386,9 +361,7 @@ class DeterministicReviewMaterializer:
             page_id=edit.page_id,
             panel_id=edit.panel_id,
             owner="artist",
-            artifact_id=uuid5(
-                NAMESPACE_URL, f"nemu:review-overlay:{edit.png_sha256}"
-            ),
+            artifact_id=uuid5(NAMESPACE_URL, f"nemu:review-overlay:{edit.png_sha256}"),
             sha256=edit.png_sha256,
             artist_save_id=edit.artist_save_id,
             artist_layer_tag=edit.artist_layer_tag,

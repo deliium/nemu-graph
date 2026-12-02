@@ -216,7 +216,8 @@ def snapshot_payload(snapshot: RevisionSnapshot) -> dict[str, object]:
         "chapter_id": str(snapshot.chapter_id),
         "creative_head": str(snapshot.creative_head),
         "incremental_revision_id": (
-            None if snapshot.incremental_revision_id is None
+            None
+            if snapshot.incremental_revision_id is None
             else str(snapshot.incremental_revision_id)
         ),
         "source_digest": snapshot.source_digest,
@@ -435,31 +436,41 @@ def _scene_nodes(
 ) -> Iterable[tuple[NodeKey, NodeInputs, str, tuple[NodeKey, ...]]]:
     for scene in snapshot.scenes:
         narrative = NodeKey("narrative", scene.scene_id)
-        yield narrative, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=_digest(
-                "narrative",
-                scene.scene_id,
-                scene.narrative_digest,
-                scene.event_ids,
-                scene.beat_ids,
-                snapshot.source_digest,
+        yield (
+            narrative,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=_digest(
+                    "narrative",
+                    scene.scene_id,
+                    scene.narrative_digest,
+                    scene.event_ids,
+                    scene.beat_ids,
+                    snapshot.source_digest,
+                ),
             ),
-        ), scene.narrative_digest, ()
+            scene.narrative_digest,
+            (),
+        )
         continuity = NodeKey("continuity", scene.scene_id)
         links = (("narrative", narrative, scene.narrative_digest),)
-        yield continuity, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=_digest(
-                "continuity",
-                scene.scene_id,
-                scene.incoming_continuity_digest,
-                scene.event_ids,
+        yield (
+            continuity,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=_digest(
+                    "continuity",
+                    scene.scene_id,
+                    scene.incoming_continuity_digest,
+                    scene.event_ids,
+                ),
+                ordered_links=links,
             ),
-            ordered_links=links,
-        ), scene.outgoing_continuity_digest, ()
+            scene.outgoing_continuity_digest,
+            (),
+        )
 
 
 def _page_nodes(
@@ -494,12 +505,17 @@ def _page_nodes(
             if page.page_id not in slot.consumers:
                 continue
             links.append(("concept", NodeKey("concept", slot_name), slot.digest))
-        yield direction, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=panel_direction,
-            ordered_links=tuple(links),
-        ), panel_direction, (direction,)
+        yield (
+            direction,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=panel_direction,
+                ordered_links=tuple(links),
+            ),
+            panel_direction,
+            (direction,),
+        )
 
         geometry = NodeKey("geometry", page.page_id)
         geometry_projection = _digest(
@@ -509,40 +525,55 @@ def _page_nodes(
             page.layout_digest,
             [(panel.panel_id, panel.crop_digest) for panel in page.panels],
         )
-        yield geometry, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=_digest("geometry", page.template_id, page.layout_digest),
-            ordered_links=(("direction", direction, _geometry_direction_projection(page)),),
-        ), geometry_projection, (geometry,)
+        yield (
+            geometry,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=_digest("geometry", page.template_id, page.layout_digest),
+                ordered_links=(("direction", direction, _geometry_direction_projection(page)),),
+            ),
+            geometry_projection,
+            (geometry,),
+        )
 
         lettering = NodeKey("lettering", page.page_id)
-        yield lettering, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=_digest(
-                "lettering", page.page_id, page.lettering_digest, page.layout_digest
+        yield (
+            lettering,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=_digest(
+                    "lettering", page.page_id, page.lettering_digest, page.layout_digest
+                ),
+                ordered_links=(("geometry", geometry, geometry_projection),),
             ),
-            ordered_links=(("geometry", geometry, geometry_projection),),
-        ), page.lettering_digest, (lettering,)
+            page.lettering_digest,
+            (lettering,),
+        )
 
         for panel in page.panels:
             generation = NodeKey("generation", panel.panel_id)
             prompt_projection = _digest("generation", panel.panel_id, panel.prompt_digest)
-            yield generation, NodeInputs(
-                contract_version=_DEPENDENCY_CONTRACT_VERSION,
-                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-                direct_projection_digest=_digest(
-                    "generation",
-                    panel.panel_id,
-                    panel.prompt_digest,
-                    panel.direction_digest,
+            yield (
+                generation,
+                NodeInputs(
+                    contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                    implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                    direct_projection_digest=_digest(
+                        "generation",
+                        panel.panel_id,
+                        panel.prompt_digest,
+                        panel.direction_digest,
+                    ),
+                    ordered_links=(
+                        ("direction", direction, panel.direction_digest),
+                        ("crop", geometry, _crop_consumed(panel)),
+                    ),
                 ),
-                ordered_links=(
-                    ("direction", direction, panel.direction_digest),
-                    ("crop", geometry, _crop_consumed(panel)),
-                ),
-            ), prompt_projection, (generation,)
+                prompt_projection,
+                (generation,),
+            )
 
         composition = NodeKey("composition", page.page_id)
         composition_projection = _digest(
@@ -565,26 +596,36 @@ def _page_nodes(
                     _generation_projection(panel),
                 )
             )
-        yield composition, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=_digest(
-                "composition",
-                page.page_id,
-                panel_direction,
-                page.overlay_digest,
-                [panel.overlay_digest for panel in page.panels],
+        yield (
+            composition,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=_digest(
+                    "composition",
+                    page.page_id,
+                    panel_direction,
+                    page.overlay_digest,
+                    [panel.overlay_digest for panel in page.panels],
+                ),
+                ordered_links=tuple(composition_links),
             ),
-            ordered_links=tuple(composition_links),
-        ), composition_projection, (composition,)
+            composition_projection,
+            (composition,),
+        )
 
         export = NodeKey("export", page.page_id)
-        yield export, NodeInputs(
-            contract_version=_DEPENDENCY_CONTRACT_VERSION,
-            implementation_version=_STAGE_IMPLEMENTATION_VERSION,
-            direct_projection_digest=_digest("export", page.page_id, snapshot.pins),
-            ordered_links=(("composition", composition, composition_projection),),
-        ), composition_projection, (export,)
+        yield (
+            export,
+            NodeInputs(
+                contract_version=_DEPENDENCY_CONTRACT_VERSION,
+                implementation_version=_STAGE_IMPLEMENTATION_VERSION,
+                direct_projection_digest=_digest("export", page.page_id, snapshot.pins),
+                ordered_links=(("composition", composition, composition_projection),),
+            ),
+            composition_projection,
+            (export,),
+        )
 
 
 def _page_narrative_projection(scene: SceneState, page: PageState) -> str:
@@ -637,7 +678,9 @@ def build_graph(snapshot: RevisionSnapshot) -> DependencyGraph:
     def record(node: NodeKey, node_inputs: NodeInputs, projection: str, _parents: object) -> None:
         if node in inputs:
             raise StorageError("revision graph contains a duplicate node")
-        ordered_links = tuple(sorted(node_inputs.ordered_links, key=lambda item: (item[0], item[1])))
+        ordered_links = tuple(
+            sorted(node_inputs.ordered_links, key=lambda item: (item[0], item[1]))
+        )
         resolved = replace(node_inputs, ordered_links=ordered_links)
         inputs[node] = resolved
         projections[node] = projection
@@ -685,9 +728,7 @@ def build_graph(snapshot: RevisionSnapshot) -> DependencyGraph:
     )
 
 
-def _require_parents(
-    inputs: Mapping[NodeKey, NodeInputs], parents: tuple[NodeKey, ...]
-) -> None:
+def _require_parents(inputs: Mapping[NodeKey, NodeInputs], parents: tuple[NodeKey, ...]) -> None:
     for parent in parents:
         if parent not in inputs:
             raise StorageError("revision graph edge references a missing node")
@@ -747,8 +788,10 @@ def _replace_page(snapshot: RevisionSnapshot, page: PageState) -> RevisionSnapsh
             "snapshot",
             snapshot.source_digest,
             [(item.page_id, item.layout_digest, item.lettering_digest) for item in pages],
-            [(item.scene_id, item.narrative_digest, item.outgoing_continuity_digest)
-             for item in snapshot.scenes],
+            [
+                (item.scene_id, item.narrative_digest, item.outgoing_continuity_digest)
+                for item in snapshot.scenes
+            ],
             [(slot.slot, slot.digest) for slot in snapshot.concept_slots],
         ),
     )
@@ -791,9 +834,7 @@ def _panel(page: PageState, panel_id: UUID) -> PanelState:
     raise InvalidDataError("revision edit panel is not in scope")
 
 
-def _apply_dialogue(
-    snapshot: RevisionSnapshot, edit: DialoguePlacementEditV1
-) -> RevisionSnapshot:
+def _apply_dialogue(snapshot: RevisionSnapshot, edit: DialoguePlacementEditV1) -> RevisionSnapshot:
     page = _page(snapshot, edit.page_id)
     _panel(page, edit.panel_id)
     lettering = _digest(
@@ -865,9 +906,7 @@ def _apply_panel_regeneration(
 
 
 def _apply_story_beat(snapshot: RevisionSnapshot, edit: StoryBeatEditV1) -> RevisionSnapshot:
-    scene = next(
-        (item for item in snapshot.scenes if item.scene_id == edit.scene_id), None
-    )
+    scene = next((item for item in snapshot.scenes if item.scene_id == edit.scene_id), None)
     if scene is None:
         raise InvalidDataError("revision beat scene is not in scope")
     if edit.emphasis is not None:
@@ -891,9 +930,7 @@ def _apply_story_beat(snapshot: RevisionSnapshot, edit: StoryBeatEditV1) -> Revi
         outgoing_continuity_digest=outgoing,
     )
     scene_index = next(
-        index
-        for index, item in enumerate(snapshot.scenes)
-        if item.scene_id == scene.scene_id
+        index for index, item in enumerate(snapshot.scenes) if item.scene_id == scene.scene_id
     )
     scenes_list: list[SceneState] = list(snapshot.scenes[: scene_index + 1])
     scenes_list[scene_index] = updated_scene
@@ -941,9 +978,7 @@ def _beat_panel(
     )
 
 
-def _apply_artist_paint(
-    snapshot: RevisionSnapshot, edit: ArtistPaintEditV1
-) -> RevisionSnapshot:
+def _apply_artist_paint(snapshot: RevisionSnapshot, edit: ArtistPaintEditV1) -> RevisionSnapshot:
     page = _page(snapshot, edit.page_id)
     if edit.scope == "page":
         return _replace_page(snapshot, replace(page, overlay_digest=edit.png_sha256))
@@ -962,14 +997,10 @@ def apply_concept_change(
     if not any(item.slot == slot for item in snapshot.concept_slots):
         raise InvalidDataError("revision concept slot is not in scope")
     slots = tuple(
-        replace(item, version=version, digest=digest)
-        if item.slot == slot
-        else item
+        replace(item, version=version, digest=digest) if item.slot == slot else item
         for item in snapshot.concept_slots
     )
-    consumers = {
-        item.slot: set(item.consumers) for item in slots if item.slot == slot
-    }
+    consumers = {item.slot: set(item.consumers) for item in slots if item.slot == slot}
     pages: list[PageState] = []
     for page in snapshot.pages:
         if not consumers.get(slot) or page.page_id not in consumers[slot]:

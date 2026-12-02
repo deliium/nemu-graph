@@ -22,9 +22,7 @@ from nemu_graph.repositories.sqlite import SQLiteProjectStore
 
 def _start(fixture):
     service, repository = open_service(fixture.workspace)
-    request = start_request(
-        fixture, PageReviewTargetV1(page_id=fixture.page_ids[0])
-    )
+    request = start_request(fixture, PageReviewTargetV1(page_id=fixture.page_ids[0]))
     status = service.start(request, baseline_bytes(fixture))
     return service, repository, request, status
 
@@ -49,9 +47,7 @@ def test_unknown_review_schema_fails_closed(tmp_path) -> None:
     connection.execute(
         "CREATE TABLE revision_review_schema (singleton INTEGER PRIMARY KEY, version INTEGER)"
     )
-    connection.execute(
-        "INSERT INTO revision_review_schema (singleton, version) VALUES (1, 9)"
-    )
+    connection.execute("INSERT INTO revision_review_schema (singleton, version) VALUES (1, 9)")
     connection.commit()
     connection.close()
     repository = RevisionReviewRepository(fixture.workspace)
@@ -65,16 +61,12 @@ def test_duplicate_round_intent_and_identical_replay(tmp_path) -> None:
     first = decision_for(status, fixture.head, action="approve")
     repository.journal_decision(request.run_id, status.active_interrupt_id, first)
     assert (
-        repository.journal_decision(
-            request.run_id, status.active_interrupt_id, first
-        ).decision_id
+        repository.journal_decision(request.run_id, status.active_interrupt_id, first).decision_id
         == first.decision_id
     )
     second = decision_for(status, fixture.head, action="approve")
     with pytest.raises(WorkflowConflictError):
-        repository.journal_decision(
-            request.run_id, status.active_interrupt_id, second
-        )
+        repository.journal_decision(request.run_id, status.active_interrupt_id, second)
 
 
 def test_acceptance_loses_to_a_creative_head_writer(tmp_path) -> None:

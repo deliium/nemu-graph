@@ -26,9 +26,7 @@ def _baseline(fixture, **overrides) -> PublishedBaselineV1:
 
 def test_baseline_is_derived_from_published_artifacts(tmp_path) -> None:
     fixture = make_published_review_fixture(tmp_path)
-    data = build_published_review_baseline(
-        fixture.workspace.root, _baseline(fixture)
-    )
+    data = build_published_review_baseline(fixture.workspace.root, _baseline(fixture))
     snapshot = snapshot_from_payload(json.loads(data))
     assert snapshot.project_id == fixture.workspace.descriptor().project_id
     assert snapshot.chapter_id == fixture.chapter_id
@@ -36,22 +34,16 @@ def test_baseline_is_derived_from_published_artifacts(tmp_path) -> None:
     assert tuple(page.page_id for page in snapshot.pages) == tuple(
         str(page_id) for page_id in fixture.page_ids
     )
-    assert {
-        panel.panel_id
-        for page in snapshot.pages
-        for panel in page.panels
-    } == {str(panel_id) for panel_id in fixture.panel_ids}
+    assert {panel.panel_id for page in snapshot.pages for panel in page.panels} == {
+        str(panel_id) for panel_id in fixture.panel_ids
+    }
     assert tuple(scene.scene_id for scene in snapshot.scenes) == fixture.scene_ids
     assert f"direction:{fixture.direction_id}" in snapshot.pins
     assert f"structural:{fixture.layout_id}" in snapshot.pins
     assert f"export:{fixture.export_id}" in snapshot.pins
     # The fixture export is an explicit art-free baseline: no selected drafts
     # exist, so generation digests stay typed-absent instead of being invented.
-    assert all(
-        panel.generation_digest is None
-        for page in snapshot.pages
-        for panel in page.panels
-    )
+    assert all(panel.generation_digest is None for page in snapshot.pages for panel in page.panels)
 
 
 def test_baseline_rejects_a_foreign_layout(tmp_path) -> None:

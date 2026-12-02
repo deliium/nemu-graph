@@ -22,9 +22,7 @@ from nemu_graph.errors import InvalidDataError
 def apply_story_beat_plan(plan: StoryPlan, edit: StoryBeatEditV1) -> StoryPlan:
     """Apply one authored beat change and return a revalidated StoryPlan."""
 
-    scene = next(
-        (item for item in plan.scenes if item.scene_id == edit.scene_id), None
-    )
+    scene = next((item for item in plan.scenes if item.scene_id == edit.scene_id), None)
     if scene is None:
         raise InvalidDataError("story beat scene is not in scope")
     if edit.emphasis is not None:
@@ -60,9 +58,7 @@ def _apply_partition(
     edit: StoryBeatEditV1,
 ) -> StoryPlan:
     scene_events = tuple(range(event_start, event_end + 1))
-    flattened = tuple(
-        event for entry in edit.partition for event in entry.event_ids
-    )
+    flattened = tuple(event for entry in edit.partition for event in entry.event_ids)
     if sorted(flattened) != list(scene_events):
         raise InvalidDataError("story beat partition does not cover the scene")
     for entry in edit.partition:
@@ -99,26 +95,18 @@ def _apply_partition(
         raise InvalidDataError("story beat partition is not in source order")
 
     first_index = next(
-        index
-        for index, beat in enumerate(plan.beats)
-        if beat.beat_id in old_scene_beats
+        index for index, beat in enumerate(plan.beats) if beat.beat_id in old_scene_beats
     )
     last_index = max(
-        index
-        for index, beat in enumerate(plan.beats)
-        if beat.beat_id in old_scene_beats
+        index for index, beat in enumerate(plan.beats) if beat.beat_id in old_scene_beats
     )
-    beats = (
-        plan.beats[:first_index] + new_beats + plan.beats[last_index + 1 :]
-    )
+    beats = plan.beats[:first_index] + new_beats + plan.beats[last_index + 1 :]
     if not _sorted_by_first_event(beats):
         raise InvalidDataError("story beat partition crosses another scene")
 
     page_of_beat = _page_assignment(plan, old_scene_beats, edit.page_assignments)
     pages = _rebuild_pages(beats, page_of_beat)
-    return _revalidate(
-        plan.model_copy(update={"beats": tuple(beats), "pages": pages})
-    )
+    return _revalidate(plan.model_copy(update={"beats": tuple(beats), "pages": pages}))
 
 
 def _sorted_by_first_event(beats: tuple[StoryBeatRecord, ...]) -> bool:

@@ -52,9 +52,7 @@ def _text_target(fixture):
     context = load_review_stage_context(
         fixture.workspace.root, fixture.direction_id, fixture.layout_id
     )
-    layout = next(
-        item for item in context.layouts if any(panel.texts for panel in item.panels)
-    )
+    layout = next(item for item in context.layouts if any(panel.texts for panel in item.panels))
     panel = next(item for item in layout.panels if item.texts)
     return layout.page_id, panel.panel_id, panel.texts[0].text_id
 
@@ -62,9 +60,7 @@ def _text_target(fixture):
 def _prepare(tmp_path: Path):
     fixture = make_published_review_fixture(tmp_path)
     page_id, _panel_id, _text_id = _text_target(fixture)
-    request = published_start_request(
-        fixture, PageReviewTargetV1(page_id=page_id)
-    )
+    request = published_start_request(fixture, PageReviewTargetV1(page_id=page_id))
     relative = write_start_request(fixture, request)
     repository = RevisionReviewRepository(fixture.workspace)
     return fixture, repository, request, relative
@@ -114,9 +110,7 @@ def test_full_cli_flow_start_status_preview_revise_approve(tmp_path) -> None:
         page_id=page_id,
         panel_id=panel_id,
         text_id=text_id,
-        box=NormalizedEdgesV1(
-            x0_num=0, x1_num=9, x_den=10, y0_num=0, y1_num=9, y_den=10
-        ),
+        box=NormalizedEdgesV1(x0_num=0, x1_num=9, x_den=10, y0_num=0, y1_num=9, y_den=10),
         anchor="left",
     )
     decision = {
@@ -131,9 +125,7 @@ def test_full_cli_flow_start_status_preview_revise_approve(tmp_path) -> None:
         "action": "revise",
         "edit": edit.model_dump(mode="json"),
     }
-    relative = write_decision(
-        fixture, RevisionDecisionV1.model_validate(decision)
-    )
+    relative = write_decision(fixture, RevisionDecisionV1.model_validate(decision))
     code, stdout, stderr = _run(
         "workflow",
         "review-resume",
@@ -183,9 +175,7 @@ def test_full_cli_flow_start_status_preview_revise_approve(tmp_path) -> None:
         }
     )
     approve.pop("edit")
-    approve_path = write_decision(
-        fixture, RevisionDecisionV1.model_validate(approve)
-    )
+    approve_path = write_decision(fixture, RevisionDecisionV1.model_validate(approve))
     code, stdout, stderr = _run(
         "workflow",
         "review-resume",
@@ -238,9 +228,7 @@ def test_layout_revise_runs_the_real_structural_path(tmp_path) -> None:
             template_id = alternative.template_id
             break
     assert page_input is not None and current is not None and template_id is not None
-    request = published_start_request(
-        fixture, PageReviewTargetV1(page_id=current.page_id)
-    )
+    request = published_start_request(fixture, PageReviewTargetV1(page_id=current.page_id))
     relative = write_start_request(fixture, request)
     root, started = _start_cli(fixture, request, relative)
     decision = {
@@ -353,9 +341,7 @@ def test_concept_review_defers_to_the_native_command(tmp_path) -> None:
         "actor_id": str(uuid4()),
         "action": "approve",
     }
-    decision_path = write_decision(
-        fixture, RevisionDecisionV1.model_validate(decision)
-    )
+    decision_path = write_decision(fixture, RevisionDecisionV1.model_validate(decision))
     code, _stdout, stderr = _run(
         "workflow",
         "review-resume",
@@ -374,9 +360,7 @@ def test_concept_review_defers_to_the_native_command(tmp_path) -> None:
 def test_artist_paint_cli_seals_and_serves_the_overlay(tmp_path) -> None:
     fixture = make_published_review_fixture(tmp_path)
     page_id, _panel_id, _text_id = _text_target(fixture)
-    request = published_start_request(
-        fixture, PageReviewTargetV1(page_id=page_id)
-    )
+    request = published_start_request(fixture, PageReviewTargetV1(page_id=page_id))
     relative = write_start_request(fixture, request)
     root, started = _start_cli(fixture, request, relative)
     data = support.make_alpha_png(48, 48)
@@ -403,9 +387,7 @@ def test_artist_paint_cli_seals_and_serves_the_overlay(tmp_path) -> None:
             "png_sha256": hashlib.sha256(data).hexdigest(),
         },
     }
-    decision_path = write_decision(
-        fixture, RevisionDecisionV1.model_validate(decision)
-    )
+    decision_path = write_decision(fixture, RevisionDecisionV1.model_validate(decision))
     code, stdout, stderr = _run(
         "workflow",
         "review-resume",

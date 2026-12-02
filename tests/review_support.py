@@ -40,9 +40,7 @@ from nemu_graph.workflows.incremental_review import (
     build_incremental_review_graph,
 )
 
-EDGES = NormalizedEdgesV1(
-    x0_num=1, x1_num=5, x_den=10, y0_num=1, y1_num=5, y_den=10
-)
+EDGES = NormalizedEdgesV1(x0_num=1, x1_num=5, x_den=10, y0_num=1, y1_num=5, y_den=10)
 
 
 @dataclass(frozen=True)
@@ -75,9 +73,7 @@ def make_review_fixture(tmp_path: Path) -> ReviewFixture:
     workspace, head = support.publish_example_project(tmp_path)
     project_id = workspace.descriptor().project_id
     chapter_id = uuid4()
-    page_ids = tuple(
-        uuid5(NAMESPACE_URL, f"nemu:review-test:page:{index}") for index in (1, 2, 3)
-    )
+    page_ids = tuple(uuid5(NAMESPACE_URL, f"nemu:review-test:page:{index}") for index in (1, 2, 3))
     panel_ids = tuple(
         uuid5(NAMESPACE_URL, f"nemu:review-test:panel:{index}") for index in (1, 2, 3)
     )
@@ -185,13 +181,9 @@ def make_review_fixture(tmp_path: Path) -> ReviewFixture:
 def make_published_review_fixture(tmp_path: Path) -> PublishedReviewFixture:
     """Publish the real v1-05/08/09/11 fixture chain for baseline derivation."""
 
-    ctx = support.publish_structural_direction_fixture(
-        tmp_path, "chapter-story-plan-sfx.md"
-    )
+    ctx = support.publish_structural_direction_fixture(tmp_path, "chapter-story-plan-sfx.md")
     root = ctx["workspace"].root
-    structural = export_structural_nemu(
-        root, direction_id=ctx["direction_id"], preset="compact"
-    )
+    structural = export_structural_nemu(root, direction_id=ctx["direction_id"], preset="compact")
     support.write_page_export_request(ctx["workspace"])
     exported = export_pages(
         root,
@@ -203,9 +195,7 @@ def make_published_review_fixture(tmp_path: Path) -> PublishedReviewFixture:
     text_ids: list[UUID] = []
     layouts = StructuralExportRepository(ctx["workspace"])
     for page in structural.manifest.pages:
-        direction = read_direction(
-            root, direction_id=ctx["direction_id"], page=page.page_number
-        )
+        direction = read_direction(root, direction_id=ctx["direction_id"], page=page.page_number)
         if direction.page is None:
             raise AssertionError("published direction page is missing")
         panel_ids.extend(panel.id for panel in direction.page.panels)
@@ -255,9 +245,7 @@ def open_service(
 
     def build_graph(run, checkpointer, materializer, store):
         return build_incremental_review_graph(
-            IncrementalReviewDeps(
-                run=run, store=store, materializer=materializer
-            ),
+            IncrementalReviewDeps(run=run, store=store, materializer=materializer),
             checkpointer,
         )
 
@@ -345,9 +333,7 @@ def write_start_request(
     root = fixture.workspace.root
     (root / folder).mkdir(parents=True, exist_ok=True)
     request_path = f"{folder}/request.json"
-    (root / request_path).write_text(
-        json.dumps(start.model_dump(mode="json")), encoding="utf-8"
-    )
+    (root / request_path).write_text(json.dumps(start.model_dump(mode="json")), encoding="utf-8")
     return request_path
 
 
@@ -357,9 +343,7 @@ def write_decision(
     root = fixture.workspace.root
     (root / folder).mkdir(parents=True, exist_ok=True)
     relative = f"{folder}/decision-{decision.decision_id}.json"
-    (root / relative).write_text(
-        json.dumps(decision.model_dump(mode="json")), encoding="utf-8"
-    )
+    (root / relative).write_text(json.dumps(decision.model_dump(mode="json")), encoding="utf-8")
     return relative
 
 

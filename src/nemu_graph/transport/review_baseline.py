@@ -301,10 +301,7 @@ def build_published_review_baseline(
         structural = structural_repository.read_manifest(baseline.layout_id)
     except (InvalidDataError, StorageError):
         raise WorkflowConflictError("review structural baseline is not published") from None
-    if (
-        structural.direction_id != baseline.direction_id
-        or structural.preset != baseline.preset
-    ):
+    if structural.direction_id != baseline.direction_id or structural.preset != baseline.preset:
         raise WorkflowConflictError("review baseline lineage changed")
     try:
         direction_result = _direction_manifest(project_root, baseline.direction_id)
@@ -331,9 +328,7 @@ def build_published_review_baseline(
     export_manifest: PageExportManifestV1 | None = None
     if baseline.export_id is not None:
         try:
-            export_manifest, _ = PageExportRepository(workspace).read_verified(
-                baseline.export_id
-            )
+            export_manifest, _ = PageExportRepository(workspace).read_verified(baseline.export_id)
         except (InvalidDataError, StorageError):
             raise WorkflowConflictError("review export baseline is not published") from None
         if (
@@ -355,13 +350,9 @@ def build_published_review_baseline(
     direction_pages: list[PageDirectionV1] = []
     pages: list[PageState] = []
     for reference in structural.pages:
-        layout = structural_repository.read_page_layout(
-            baseline.layout_id, reference.page_number
-        )
+        layout = structural_repository.read_page_layout(baseline.layout_id, reference.page_number)
         directed = _direction_page(project_root, baseline.direction_id, reference.page_number)
-        if {panel.id for panel in directed.panels} != {
-            panel.panel_id for panel in layout.panels
-        }:
+        if {panel.id for panel in directed.panels} != {panel.panel_id for panel in layout.panels}:
             raise WorkflowConflictError("review direction panel identity changed")
         direction_pages.append(directed)
         pages.append(_page_state(layout, directed, exports.get(reference.page_number)))
@@ -440,9 +431,7 @@ def build_published_review_baseline(
     ).encode("utf-8")
 
 
-def _direction_manifest(
-    project_root: Path, direction_id: str
-) -> PanelDirectionManifestV1:
+def _direction_manifest(project_root: Path, direction_id: str) -> PanelDirectionManifestV1:
     from nemu_graph.transport.workflow_runtime import read_direction
 
     return read_direction(project_root, direction_id=direction_id).manifest

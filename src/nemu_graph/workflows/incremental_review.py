@@ -74,9 +74,7 @@ def initial_review_state(run: ReviewRunRecordV1) -> IncrementalReviewState:
     )
 
 
-def _updated(
-    state: IncrementalReviewState, **values: object
-) -> IncrementalReviewState:
+def _updated(state: IncrementalReviewState, **values: object) -> IncrementalReviewState:
     payload = dict(state)
     payload.update(values)
     return cast(IncrementalReviewState, payload)
@@ -182,11 +180,7 @@ class _ReviewNodes:
                     candidate_digest=prepared.digest,
                 )
             if stored.status in {"failed", "cancelled", "stale"}:
-                code = (
-                    "retry_exhausted"
-                    if stored.status == "failed"
-                    else "workflow_conflict"
-                )
+                code = "retry_exhausted" if stored.status == "failed" else "workflow_conflict"
                 return _updated(
                     state,
                     status="failed" if stored.status == "failed" else "rejected",
@@ -382,18 +376,14 @@ def build_incremental_review_graph(
     graph.add_conditional_edges(
         "prepare",
         lambda state: (
-            END
-            if state.get("status") in {"failed", "rejected", "interrupted"}
-            else "materialize"
+            END if state.get("status") in {"failed", "rejected", "interrupted"} else "materialize"
         ),
         ["materialize", END],
     )
     graph.add_conditional_edges(
         "materialize",
         lambda state: (
-            END
-            if state.get("status") in {"failed", "rejected", "interrupted"}
-            else "preview_ready"
+            END if state.get("status") in {"failed", "rejected", "interrupted"} else "preview_ready"
         ),
         ["preview_ready", END],
     )
@@ -401,9 +391,7 @@ def build_incremental_review_graph(
     graph.add_edge("review", "apply_decision")
     graph.add_conditional_edges(
         "apply_decision",
-        lambda state: (
-            "prepare" if state.get("status") == "running" else END
-        ),
+        lambda state: "prepare" if state.get("status") == "running" else END,
         ["prepare", END],
     )
     return graph.compile(checkpointer=checkpointer)  # type: ignore[arg-type]

@@ -90,15 +90,11 @@ def test_watched_absence_slot_does_not_stale_unrelated_page(tmp_path) -> None:
             ),
         ),
         scenes=tuple(
-            replace(scene, concept_slots=("costume",))
-            if scene.scene_id == "scene-1"
-            else scene
+            replace(scene, concept_slots=("costume",)) if scene.scene_id == "scene-1" else scene
             for scene in fixture.snapshot.scenes
         ),
     )
-    changed = apply_concept_change(
-        snapshot, "costume", version="2", digest="new"
-    )
+    changed = apply_concept_change(snapshot, "costume", version="2", digest="new")
     assert changed.pages[0] != snapshot.pages[0]
     assert changed.pages[1] == snapshot.pages[1]
     assert changed.pages[2] == snapshot.pages[2]
@@ -108,11 +104,6 @@ def test_absent_slot_is_a_typed_no_op(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     snapshot = replace(
         fixture.snapshot,
-        concept_slots=(
-            ConceptSlotState(slot="costume", version="1", digest="same"),
-        ),
+        concept_slots=(ConceptSlotState(slot="costume", version="1", digest="same"),),
     )
-    assert (
-        apply_concept_change(snapshot, "costume", version="1", digest="same")
-        == snapshot
-    )
+    assert apply_concept_change(snapshot, "costume", version="1", digest="same") == snapshot

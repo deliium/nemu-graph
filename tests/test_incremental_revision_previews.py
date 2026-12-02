@@ -34,9 +34,7 @@ def _overlay_png(fixture) -> tuple[str, bytes, str]:
 
 def _start(fixture, loader):
     service, repository = open_service(fixture.workspace, overlay_loader=loader)
-    request = start_request(
-        fixture, PageReviewTargetV1(page_id=fixture.page_ids[0])
-    )
+    request = start_request(fixture, PageReviewTargetV1(page_id=fixture.page_ids[0]))
     status = service.start(request, baseline_bytes(fixture))
     return service, repository, request, status
 
@@ -44,16 +42,12 @@ def _start(fixture, loader):
 def test_preview_and_reject_leave_accepted_output_unchanged(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     service, repository, request, status = _start(fixture, None)
-    manifest, data, media = service.preview(
-        request.run_id, status.candidate_id
-    )
+    manifest, data, media = service.preview(request.run_id, status.candidate_id)
     assert media == "application/json"
     assert manifest.candidate_id == status.candidate_id
     assert data
     decision = decision_for(status, fixture.head, action="reject")
-    rejected = service.decide(
-        request.run_id, status.active_interrupt_id or "", decision
-    )
+    rejected = service.decide(request.run_id, status.active_interrupt_id or "", decision)
     assert rejected.status == "rejected"
     assert repository.accepted(fixture.chapter_id) is None
     assert service.preview(request.run_id, status.candidate_id)[1] == data
@@ -76,15 +70,11 @@ def test_artist_paint_is_sealed_and_inherited_by_later_ai_candidates(tmp_path) -
         png_sha256=digest,
     )
     revised = decision_for(status, fixture.head, action="revise", edit=paint)
-    second = service.decide(
-        request.run_id, status.active_interrupt_id or "", revised
-    )
+    second = service.decide(request.run_id, status.active_interrupt_id or "", revised)
     assert second.status == "interrupted"
     manifest, _ = service.preview(request.run_id, second.candidate_id)[:2]
     assert [overlay.slot for overlay in manifest.overlays] == ["author-page"]
-    assert service.preview(
-        request.run_id, second.candidate_id, "overlay:author-page"
-    )[1] == data
+    assert service.preview(request.run_id, second.candidate_id, "overlay:author-page")[1] == data
 
     (fixture.workspace.root / "krita" / "paint.png").unlink()
     restarted, _ = open_service(fixture.workspace, overlay_loader=loader)
@@ -93,24 +83,16 @@ def test_artist_paint_is_sealed_and_inherited_by_later_ai_candidates(tmp_path) -
         panel_id=fixture.panel_ids[0],
         overrides=(PromptOverrideV1(field="action_focus", value="run"),),
     )
-    third_decision = decision_for(
-        second, fixture.head, action="revise", edit=regeneration
-    )
-    third = restarted.decide(
-        request.run_id, second.active_interrupt_id or "", third_decision
-    )
+    third_decision = decision_for(second, fixture.head, action="revise", edit=regeneration)
+    third = restarted.decide(request.run_id, second.active_interrupt_id or "", third_decision)
     assert third.round == 2
     third_manifest, _ = restarted.preview(request.run_id, third.candidate_id)[:2]
     assert [overlay.slot for overlay in third_manifest.overlays] == ["author-page"]
-    assert restarted.preview(
-        request.run_id, third.candidate_id, "overlay:author-page"
-    )[1] == data
+    assert restarted.preview(request.run_id, third.candidate_id, "overlay:author-page")[1] == data
     sentinel = fixture.workspace.root / "krita" / "page-001.kra"
     before = sentinel.read_bytes()
     approve = decision_for(third, fixture.head, action="approve")
-    completed = restarted.decide(
-        request.run_id, third.active_interrupt_id or "", approve
-    )
+    completed = restarted.decide(request.run_id, third.active_interrupt_id or "", approve)
     assert completed.status == "completed"
     assert sentinel.read_bytes() == before
 
@@ -157,11 +139,9 @@ def test_tampered_sealed_preview_fails_closed(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     service, repository, request, status = _start(fixture, None)
     manifest, _ = service.preview(request.run_id, status.candidate_id)[:2]
-    preview = next(
-        member for member in manifest.members if member.member_id == "preview"
-    )
-    path = fixture.workspace.root / ".nemu" / "revision-review" / "members" / (
-        preview.sha256 + ".bin"
+    preview = next(member for member in manifest.members if member.member_id == "preview")
+    path = (
+        fixture.workspace.root / ".nemu" / "revision-review" / "members" / (preview.sha256 + ".bin")
     )
     path.write_bytes(b"tampered")
     with pytest.raises(StorageError):

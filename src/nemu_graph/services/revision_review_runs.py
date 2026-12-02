@@ -45,9 +45,7 @@ _GraphBuilder = Callable[
 
 _SHA256_LENGTH = 64
 
-RenderExecutor = Callable[
-    [ReviewRunRecordV1, GenerationRequirementV1], tuple[str, bytes]
-]
+RenderExecutor = Callable[[ReviewRunRecordV1, GenerationRequirementV1], tuple[str, bytes]]
 
 
 @dataclass(frozen=True)
@@ -121,9 +119,7 @@ def _decode_snapshot(data: bytes) -> RevisionSnapshot:
     return snapshot_from_payload(payload)
 
 
-def _validate_baseline(
-    request: RevisionReviewStartV1, snapshot: RevisionSnapshot
-) -> None:
+def _validate_baseline(request: RevisionReviewStartV1, snapshot: RevisionSnapshot) -> None:
     if (
         snapshot.project_id != request.project_id
         or snapshot.chapter_id != request.chapter_id
@@ -144,14 +140,10 @@ def _validate_baseline(
             (page for page in snapshot.pages if str(page.page_id) == str(target.page_id)),
             None,
         )
-        if page is None or not any(
-            panel.panel_id == str(target.panel_id) for panel in page.panels
-        ):
+        if page is None or not any(panel.panel_id == str(target.panel_id) for panel in page.panels):
             raise WorkflowConflictError("review panel target is not in scope")
         return
-    slot = next(
-        (item for item in snapshot.concept_slots if item.slot == target.slot), None
-    )
+    slot = next((item for item in snapshot.concept_slots if item.slot == target.slot), None)
     if slot is None or slot.version != str(target.entry.version):
         raise WorkflowConflictError("review concept target is not in scope")
 
@@ -216,9 +208,7 @@ class RevisionReviewService:
                 raise StorageError("review progress exists without a checkpoint")
             return self._project(run, snapshot)
 
-    def decide(
-        self, run_id: UUID, interrupt_id: str, decision: RevisionDecisionV1
-    ) -> ReviewStatus:
+    def decide(self, run_id: UUID, interrupt_id: str, decision: RevisionDecisionV1) -> ReviewStatus:
         run = self._store.require_run(run_id)
         if run.target.kind == "concept":
             raise WorkflowConflictError("concept decisions use the native concept command")
@@ -228,9 +218,7 @@ class RevisionReviewService:
             values = dict(getattr(snapshot, "values", {}) or {})
             interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
             prior = self._store.get_decision(decision.decision_id)
-            active = next(
-                (item for item in interrupts if str(item.id) == interrupt_id), None
-            )
+            active = next((item for item in interrupts if str(item.id) == interrupt_id), None)
             if prior is not None and active is None:
                 if prior.outcome is not None:
                     return self._project(run, snapshot)
@@ -238,17 +226,11 @@ class RevisionReviewService:
                     self._invoke(
                         graph,
                         Command(
-                            resume={
-                                prior.interrupt_id: {
-                                    "decision_id": str(prior.decision_id)
-                                }
-                            }
+                            resume={prior.interrupt_id: {"decision_id": str(prior.decision_id)}}
                         ),
                         run.run_id,
                     )
-                    return self._project(
-                        run, _get_state(graph, _config(run.run_id))
-                    )
+                    return self._project(run, _get_state(graph, _config(run.run_id)))
                 raise WorkflowConflictError("review decision has no active interrupt")
             if active is None:
                 raise WorkflowConflictError("review interrupt is stale")
@@ -256,9 +238,7 @@ class RevisionReviewService:
             record = self._store.journal_decision(run.run_id, interrupt_id, decision)
             self._invoke(
                 graph,
-                Command(
-                    resume={interrupt_id: {"decision_id": str(record.decision_id)}}
-                ),
+                Command(resume={interrupt_id: {"decision_id": str(record.decision_id)}}),
                 run.run_id,
             )
             return self._project(run, _get_state(graph, _config(run.run_id)))
@@ -271,9 +251,7 @@ class RevisionReviewService:
             values = dict(getattr(snapshot, "values", {}) or {})
             interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
             if any(_interrupt_kind(item) == "revision_review" for item in interrupts):
-                record = self._store.find_round_decision(
-                    run_id, int(str(values.get("round", 0)))
-                )
+                record = self._store.find_round_decision(run_id, int(str(values.get("round", 0))))
                 if (
                     record is not None
                     and record.outcome is None
@@ -282,28 +260,18 @@ class RevisionReviewService:
                     self._invoke(
                         graph,
                         Command(
-                            resume={
-                                record.interrupt_id: {
-                                    "decision_id": str(record.decision_id)
-                                }
-                            }
+                            resume={record.interrupt_id: {"decision_id": str(record.decision_id)}}
                         ),
                         run_id,
                     )
-                    return self._project(
-                        run, _get_state(graph, _config(run.run_id))
-                    )
-                raise WorkflowConflictError(
-                    "review is waiting for an explicit human decision"
-                )
+                    return self._project(run, _get_state(graph, _config(run.run_id)))
+                raise WorkflowConflictError("review is waiting for an explicit human decision")
             if values.get("status") in {"completed", "rejected", "failed"}:
                 return self._project(run, snapshot)
             if not interrupts and not getattr(snapshot, "next", ()):
                 requirement_id = values.get("render_requirement_id")
                 if values.get("status") == "interrupted" and requirement_id is not None:
-                    requirement = self._store.get_requirement(
-                        UUID(str(requirement_id))
-                    )
+                    requirement = self._store.get_requirement(UUID(str(requirement_id)))
                     if requirement is None:
                         raise StorageError("review render requirement is missing")
                     if requirement.status == "waiting":
@@ -314,9 +282,7 @@ class RevisionReviewService:
                         "render_requirement_id": None,
                     }
                     self._invoke(graph, resumed, run.run_id)
-                    return self._project(
-                        run, _get_state(graph, _config(run.run_id))
-                    )
+                    return self._project(run, _get_state(graph, _config(run.run_id)))
                 if self._has_run_progress(run_id):
                     raise WorkflowConflictError("review has no resumable progress")
                 self._invoke(graph, self._initial_state(run), run.run_id)
@@ -337,9 +303,7 @@ class RevisionReviewService:
             raise WorkflowConflictError("review candidate belongs to another run")
         if member_id is None:
             return manifest, manifest_bytes, "application/json"
-        member = next(
-            (item for item in manifest.members if item.member_id == member_id), None
-        )
+        member = next((item for item in manifest.members if item.member_id == member_id), None)
         if member is None:
             from nemu_graph.errors import NotFoundError
 
@@ -377,6 +341,7 @@ class RevisionReviewService:
                 },
             )
         return self.continue_run(run_id)
+
     def usage(self, run_id: UUID) -> ReviewUsage:
         run = self._store.require_run(run_id)
         receipts = self._store.stages(run_id)
@@ -406,9 +371,7 @@ class RevisionReviewService:
                 for item in stage_attempts
                 if item.state == "failed"
             )
-            reused_receipts = [
-                item for item in stage_receipts if item.disposition == "reused"
-            ]
+            reused_receipts = [item for item in stage_receipts if item.disposition == "reused"]
             reused = len(reused_receipts)
             paid = stage in {"direction", "concept", "narrative"}
             estimates: list[int] = []
@@ -434,22 +397,16 @@ class RevisionReviewService:
                         1 for item in stage_receipts if item.disposition == "required"
                     ),
                     reused_units=reused,
-                    provider_attempts=sum(
-                        1 for item in stage_attempts if item.state != "reserved"
-                    ),
+                    provider_attempts=sum(1 for item in stage_attempts if item.state != "reserved"),
                     observed_input_tokens=sum(known_input) if known_input else None,
                     observed_output_tokens=sum(known_output) if known_output else None,
                     unknown_usage_attempts=len(unknown),
-                    estimated_input_tokens_avoided=(
-                        sum(estimates) if estimates else None
-                    ),
+                    estimated_input_tokens_avoided=(sum(estimates) if estimates else None),
                     avoided_units_without_estimate=unknown_reused,
                     failed_attempts=failed,
                 )
             )
-        remaining = run.retry_budget - sum(
-            1 for item in attempts if item.credit_consumed
-        )
+        remaining = run.retry_budget - sum(1 for item in attempts if item.credit_consumed)
         return ReviewUsage(
             run_id=run_id,
             stages=tuple(stages),
@@ -459,9 +416,7 @@ class RevisionReviewService:
 
     # -- internals -----------------------------------------------------------
 
-    def _published_media(
-        self, requirement_id: UUID
-    ) -> tuple[str, bytes] | None:
+    def _published_media(self, requirement_id: UUID) -> tuple[str, bytes] | None:
         requirement = self._store.get_requirement(requirement_id)
         if (
             requirement is None
@@ -542,9 +497,7 @@ class RevisionReviewService:
         return bool(
             self._store.get_round(run_id, 0)
             or self._store.find_round_decision(run_id, 0)
-            or any(
-                item.run_id == run_id for item in self._store.stages(run_id)
-            )
+            or any(item.run_id == run_id for item in self._store.stages(run_id))
             or any(item.run_id == run_id for item in self._store.attempts(run_id))
         )
 
@@ -594,9 +547,7 @@ class RevisionReviewService:
             review_id=None if review_id is None else UUID(str(review_id)),
             round=round,
             status=status,
-            active_interrupt_id=(
-                None if active_interrupt is None else str(active_interrupt.id)
-            ),
+            active_interrupt_id=(None if active_interrupt is None else str(active_interrupt.id)),
             interrupt_kind=(
                 None if active_interrupt is None else _interrupt_kind(active_interrupt)
             ),
@@ -607,15 +558,9 @@ class RevisionReviewService:
                 else str(values.get("candidate_digest"))
             ),
             preview_ref=None if candidate_id is None else str(candidate_id),
-            required_nodes=tuple(
-                str(item) for item in values.get("required_nodes", [])
-            ),
-            reused_nodes=tuple(
-                str(item) for item in values.get("reused_nodes", [])
-            ),
-            removed_nodes=tuple(
-                str(item) for item in values.get("removed_nodes", [])
-            ),
+            required_nodes=tuple(str(item) for item in values.get("required_nodes", [])),
+            reused_nodes=tuple(str(item) for item in values.get("reused_nodes", [])),
+            removed_nodes=tuple(str(item) for item in values.get("removed_nodes", [])),
             render_requirement_id=(
                 None
                 if values.get("render_requirement_id") is None
