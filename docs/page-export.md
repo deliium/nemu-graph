@@ -1,0 +1,165 @@
+[← Structural Nemu](structural-nemu.md) · [Back to README](../README.md) · [ComfyUI Render Drafts →](comfyui-rendering.md)
+
+# Layered Page Export (v1-11)
+
+`nemu page-export` turns published structural pages into per-page OpenRaster
+`.ora` documents plus matching PNG and PDF previews. It is offline and derived:
+it never writes a creative revision, editor map, prompt, render draft, or
+artist `.kra` file.
+
+## Command
+
+```sh
+nemu page-export \
+  --project-root ./project \
+  --structural-manifest-id <sha256> \
+  --inputs scripts/page-export.json \
+  [--page N] \
+  [--log-level DEBUG|INFO|WARNING|ERROR]
+```
+
+- `--structural-manifest-id` addresses a chapter published by
+  `nemu structural-nemu`.
+- `--inputs` is one workspace-relative JSON document under `scripts/` (at most
+  256 KiB).
+- `--page` selects one one-based page; omitted means every page.
+- Stdout is canonical JSON: `{export_id, manifest_path, page_count}`.
+
+Exit codes: `0` success, `2` invalid/not-found request, missing selector, or
+missing optional export codecs, `1` storage or operational failure.
+
+## Input document
+
+```json
+{
+  "schema_version": 1,
+  "font": {
+    "path": "scripts/page-export-font.ttf",
+    "sha256": "<sha256>",
+    "index": 0
+  },
+  "pages": [
+    {
+      "page_id": "<page-uuid>",
+      "drafts": [{"panel_id": "<panel-uuid>", "draft_id": "<draft-uuid>"}],
+      "overlays": [
+        {
+          "overlay_id": "<overlay-uuid>",
+          "panel_id": null,
+          "path": "scripts/overlay.png",
+          "sha256": "<sha256>"
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Rule |
+|---|---|
+| `font` | Optional. Required only for pages that contain dialogue, caption, or SFX. `index` defaults to `0`; `.ttf`, `.otf`, and `.ttc` are accepted. |
+| `pages` | Omitted pages have no selected draft or overlay. Unknown page IDs are rejected globally. |
+| `drafts` | Explicit published draft IDs. At most eight per page; order is normalized to the page reading order. No implicit latest-draft selection. |
+| `overlays` | User-selected PNG snapshots, topmost first. At most eight per page. `panel_id: null` means page-wide; otherwise the PNG must match the panel rectangle exactly. |
+| Paths | Canonical relative paths under `scripts/`; symlinks, traversal, wrong suffixes, and digest mismatches are rejected. |
+
+Overlay PNGs must carry alpha (RGBA/LA/PA or palette transparency). Drafts are
+read as static PNGs from the immutable render journal and contained into each
+panel's art frame without cropping.
+
+## Layer tree
+
+One `.ora` is published per page. Top-to-bottom groups:
+
+| Group | Owner | Contents |
+|---|---|---|
+| Author Overlays | `artist` | Selected overlay PNG snapshots, separate from generated content. |
+| SFX | `generated` | One dark glyph layer per SFX reservation, no balloon. |
+| Balloons and Captions | `generated` | One drawn balloon/caption plus lettering layer per text event. |
+| Panel Borders | `generated` | Two-pixel inset border per panel at its exact origin. |
+| Structural Guides | `generated`, hidden | Safe area, art frame, and shot-note outlines; excluded from previews. |
+| Generated Drafts | `generated` | Contained published draft image per panel. |
+| Paper | `generated` | Opaque white page. |
+
+Empty optional groups are omitted. Panels follow the stored RTL reading order;
+never sort by `x` or mirror pixels. Dialogue and SFX remain verbatim JSON in the
+published `.text.json` member even though their ORA layers are rasterized.
+
+## Determinism and outputs
+
+A page publishes five immutable members under content-addressed paths:
+
+| Member | Path |
+|---|---|
+| `.ora` | `pages/layered/page-composition/<page-uuid>/<sha>.ora` |
+| PNG | `pages/exported/page-composition/<page-uuid>/<sha>.png` |
+| PDF | `pages/exported/page-composition/<page-uuid>/<sha>.pdf` |
+| Layer map | `pages/exported/page-composition/<page-uuid>/<sha>.layers.json` |
+| Source text | `pages/exported/page-composition/<page-uuid>/<sha>.text.json` |
+| Manifest | `pages/exported/page-composition/manifests/<export-id>.json` |
+
+The manifest is published last after every member is verified. Repeated exports
+on the same encoder build and pinned font reuse identical bytes. The ORA
+`mergedimage.png` is byte-identical to the preview PNG; the PDF embeds the same
+RGB samples with zlib instead of JPEG. The `.layers.json` map binds every ORA
+group/layer ID to page, panel, text, overlay, role, owner, and revision identity.
+
+The `.ora` follows the baseline OpenRaster layout: `mimetype` first in a stored
+ZIP entry, UTF-8 `stack.xml`, `data/<layer-uuid>.png` leaves, a bounded
+thumbnail, and `mergedimage.png`. Source dialogue is not promised as native
+editable text in Krita.
+
+## Diagnostics
+
+Failures return one bounded JSON diagnostic on stderr and no stdout. Findings
+use fixed codes such as `font_required`, `font_invalid`, `glyph_missing`,
+`text_unfit`, `invalid_layer_png`, `invalid_layer_dimensions`,
+`draft_not_published`, `draft_mismatch`, `overlay_mismatch`, and `layer_limit`.
+Logs contain only allowlisted fields; source text, paths, prompts, and raw
+exceptions are never logged.
+
+A selected-page export resolves only that page's optional inputs and publishes
+only that page's members. It does not read or rewrite sibling outputs, prior
+manifests, or artist files. Corrupt existing members fail verified reads; they
+are never silently repaired.
+
+## Future Krita migration
+
+The export is not a v1-02 creative artifact and does not update
+`editor-map.json`. A later Krita plugin may explicitly import a verified ORA and
+map, resolve structural-to-creative IDs, verify the imported tree, and then save
+an artist-selected `.kra` inside Krita. Generated refresh may replace only
+explicitly selected generated tags while preserving artist groups, manual
+lettering, and author overlays. Ambiguous IDs require an explicit choice. Core
+never reads or writes `.kra` files.
+
+## Recorded acceptance (2026-12-02)
+
+- Export: the compact three-page `chapter-story-plan-sfx.md` fixture, page 3 with
+  a verified draft and a panel overlay, produced all seven groups.
+- Static: ZIP order/timestamps, `stack.xml`, sidecar map, PNG equality, PDF xref
+  and inflated RGB samples passed offline.
+- Editor: Krita 6.0.5 on Linux opened the fixture `.ora` through `xvfb-run -a
+  krita --export --export-filename <png> <ora>` and flattened it byte-for-pixel
+  equal to the published preview PNG.
+- Outstanding: an interactive Krita session was not available, so visual
+  inspection of group names/order and toggling the hidden guides/author overlay
+  in the GUI is still an acceptance gate. Do not claim native editable text.
+
+## Verification
+
+```sh
+python -m pip install -e '.[dev,page-export]'
+python -m pytest -q tests/test_page_composition_inputs.py tests/test_page_raster.py \
+  tests/test_page_export_formats.py tests/test_page_export_store.py tests/test_page_export_cli.py
+```
+
+A real fixture open in Krita 5.2+ is required acceptance evidence. Until that
+inspection is recorded, editor import remains outstanding even when the static
+ZIP/XML/PNG/PDF checks pass.
+
+## See Also
+
+- [Structural Nemu](structural-nemu.md) — published page geometry, text reservations, manifests
+- [ComfyUI Render Drafts](comfyui-rendering.md) — optional draft journal and published media
+- [Krita Contract](krita-contract.md) — future API and editor ownership boundary

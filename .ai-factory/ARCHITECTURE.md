@@ -42,8 +42,8 @@ src/nemu_graph/
 ├── transport/       # Composition root; in-process assembly, render commands,
 │                    # future local API
 ├── layout/          # Pure structural input projection, templates, validation
-├── composition/     # Deterministic structural SVG assembly
-├── export/          # Reserved: layered/flattened output conversion
+├── composition/     # Deterministic structural SVG and bounded RGBA page assembly
+├── export/          # Deterministic OpenRaster, PNG, and PDF encoders
 ├── settings.py      # Typed configuration boundary
 ├── logging.py       # JSON Lines allowlisted logging
 ├── errors.py        # Stable NemuError taxonomy
@@ -64,7 +64,7 @@ Dependencies point inward. The allowlist is executable, not aspirational:
 - ✅ `workflows` → `domain`, `services`
 - ✅ `integrations` → `domain`, `generation`, `services.ports`, `settings`
 - ✅ `transport` → `settings`, `domain`, `generation`, `services`, `workflows`,
-  `repositories`, `integrations`, `layout`, `composition`
+  `repositories`, `integrations`, `layout`, `composition`, `export`
 - ✅ `cli.py` → `settings`, `transport` (assembly and DTO re-exports only)
 - ✅ `errors` and `logging` are shared leaves importable from any package
 - ❌ `domain`, `services`, or `workflows` importing `repositories`,
@@ -102,8 +102,10 @@ Dependencies point inward. The allowlist is executable, not aspirational:
    selectors, statuses, bounded warnings, retry budget, and safe error codes.
 6. **Offline by default:** no provider, renderer, server, or database is used
    unless explicitly selected, and tests run with sockets disabled.
-7. **Replaceable boundaries:** layout and composition implement only the pure
-   structural Nemu path; layering and `.kra` export stay separate future work.
+7. **Replaceable boundaries:** layout and composition implement the pure
+   structural Nemu path; `composition` adds bounded page rasters and `export`
+   encodes OpenRaster/PNG/PDF. Backend `.kra` writes and editor automation stay
+   separate future work.
 8. **Optional rendering is a discrete command:** ComfyUI drafts live in a
    versioned render-only journal and immutable overlay, never in graph
    checkpoints, creative revisions, or artist files. `domain/render_drafts.py`

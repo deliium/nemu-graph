@@ -12,9 +12,11 @@ sidecar schemas, JSON/SQLite local storage with v1 read-through migration, a
 read-only project-status graph, a durable checkpointed chapter workflow runtime
 with offline stubs, a replaceable DeepSeek adapter behind a bounded
 structured-generation gateway, an offline Structural Nemu SVG layout engine, and
-an opt-in loopback ComfyUI render-draft backend. Rendering is disabled by default
-and never replaces artist files, revisions, approvals, or dialogue. There is no
-localhost API, Krita plugin, layered `.kra` export, or custom UI yet.
+an opt-in loopback ComfyUI render-draft backend, and deterministic layered page
+export. Rendering is disabled by default and never replaces artist files,
+revisions, approvals, or dialogue. There is no localhost API, Krita plugin,
+backend `.kra` export, or custom UI yet; layered OpenRaster export is derived and
+read-only.
 
 ## Requirements
 
@@ -28,6 +30,8 @@ localhost API, Krita plugin, layered `.kra` export, or custom UI yet.
 python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[dev]'
+# optional layered PNG/PDF/ORA export codecs
+python -m pip install -e '.[dev,page-export]'
 ```
 
 ## CLI
@@ -38,6 +42,8 @@ nemu --version
 nemu config-check --env-file .env.example
 nemu workflow status --project-root ./project --run-id <uuid> --history 5
 nemu structural-nemu --project-root ./project --direction-id <sha256>
+nemu page-export --project-root ./project --structural-manifest-id <sha256> \
+  --inputs scripts/page-export.json [--page N]
 nemu render panel --help
 nemu render concept --help
 nemu render status --project-root ./project --draft-id <uuid>
@@ -67,6 +73,13 @@ content fingerprint, and writes an immutable chapter manifest under
 `pages/exported/structural-nemu/`. Presets are `manga` (default) and `compact`;
 no GPU, Krita, ComfyUI, provider, or concept approval is involved. See
 [Structural Nemu](docs/structural-nemu.md).
+
+`nemu page-export` assembles generated drafts, structural guides, panel borders,
+balloons, SFX, author overlay snapshots, and paper as separate layers. It
+publishes one OpenRaster `.ora`, PNG, PDF, layer map, source-text JSON, and a
+manifest per page, with manifest-last visibility and deterministic bytes. Page,
+panel, and RTL order are preserved; `.kra` files and the editorial sidecars are
+never touched. See [Layered Page Export](docs/page-export.md).
 
 `nemu render panel|concept|status|resume|cancel|media` creates or inspects one
 immutable render-only draft. Starts require an explicit draft UUID, an exact
@@ -180,6 +193,7 @@ credentials, model downloads, services, or live AI requests are required.
 | [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
 | [Workflow Runtime](docs/workflow-runtime.md) | Durable chapter runs, resume, effects, recovery |
 | [Structural Nemu](docs/structural-nemu.md) | Offline SVG layout command, geometry, manifests, selective reuse |
+| [Layered Page Export](docs/page-export.md) | OpenRaster/PNG/PDF export, layer map, deterministic publication, Krita migration |
 | [ComfyUI Render Drafts](docs/comfyui-rendering.md) | Optional local renderer, recipes, draft journal, hashes, retries, cancellation |
 | [Project Format](docs/project-format.md) | Schemas, sidecars, migration, paths, artist ownership |
 | [Krita Contract](docs/krita-contract.md) | Future loopback API and editor mapping contract |

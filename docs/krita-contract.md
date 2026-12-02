@@ -134,12 +134,44 @@ There is no project discovery, latest-head route, or import on failed
 negotiation. The v1 client has no write route; writes to its own working `.kra`
 stay in Krita.
 
+
+## Layered page export import (v1-11)
+
+`nemu page-export` now publishes a derived OpenRaster document plus a
+`PageLayerMapV1` sidecar (`*.layers.json`). This is not a v1-02 creative artifact
+and does not update `editor-map.json`. It is an immutable historical export that
+a later Krita client may import explicitly.
+
+The future import sequence must be:
+
+1. Verify the ORA SHA-256 and the manifest entry before opening anything.
+2. Read the layer map and match every stack/layer ID; reject unmatched,
+   duplicated, or ambiguous IDs rather than guessing from layer names.
+3. Resolve exact structural-to-creative IDs before any revision registration.
+   Structural page/panel IDs and render draft UUIDs are not catalog or creative
+   IDs.
+4. Import the verified ORA into a new artist-selected working `.kra` inside
+   Krita. Core never reads, writes, or replaces `.kra` files.
+5. Verify the imported tree against the map, then issue host-side opaque working
+   tags for verified counterparts only. A user rename after import must not be
+   used for identity.
+6. Store the artist working revision and working tags through a future
+   authorized transition. Generated refresh may replace only explicitly selected
+   generated tags and must preserve artist groups, manual lettering, and author
+   overlays.
+
+Dialogue/SFX are rasterized in v1-11. Native editable text layers in Krita are
+not promised until independently verified. ORA and its mapping remain immutable
+historical references; re-export creates new content-addressed members instead
+of mutating an imported document.
+
 ## Operational assumptions and limitations
 
 - The server is loopback-only and short-lived; remote access is unsupported.
 - Tokens are per session and supplied out of band; there is no token recovery
   endpoint.
-- Generated layers are immutable references, never editable project state.
+- Generated layers and exported ORA documents are immutable references, never
+  editable project state.
 - Rerendering creates a new artifact ID; it does not mutate an imported layer or
   any `.kra`.
 - Future work must add the server, plugin, authentication tests, and recorded

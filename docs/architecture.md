@@ -42,10 +42,10 @@ are forbidden, are checked with `ast`, and include imports under `TYPE_CHECKING`
 | `repositories` | `domain`, `services.ports`, `services.workflow_effects` | Filesystem, SQLite, revision, and workflow-runtime implementation |
 | `workflows` | `domain`, `services` | Core-owned orchestration |
 | `layout` | `domain` | Pure structural input projection, integer templates, validation |
-| `composition` | `domain`, `layout` | Deterministic structural SVG assembly |
-| `export` | `domain`, `composition` | Future layered/flattened output conversion |
+| `composition` | `domain`, `layout` | Deterministic structural SVG assembly and bounded RGBA page raster assembly |
+| `export` | `domain`, `composition` | Deterministic OpenRaster, PNG, and PDF encoders |
 | `integrations` | `domain`, `generation`, `services.ports`, `settings` | Replaceable external provider adapters |
-| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations`, `layout`, `composition` | In-process dependency assembly; future local API |
+| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations`, `layout`, `composition`, `export` | In-process dependency assembly; future local API |
 | `cli.py`, `__main__.py` | `settings`; `cli.py` may import `transport.workflow_runtime`; `__main__` may import `cli` | Installed entry points |
 
 Consequences:
@@ -63,9 +63,14 @@ Consequences:
   provider-free.
 - `transport` additionally imports `generation` because it is the composition
   root for the structured-generation gateway and its typed stage schemas.
-- `transport` imports `layout` and `composition` only to assemble the structural
-  Nemu export. `layout` and `composition` never import repositories, providers,
-  editors, or workflow schedulers.
+- `transport` imports `layout`, `composition`, and `export` only to assemble the
+  structural Nemu and layered page exports. `layout`, `composition`, and `export`
+  never import repositories, providers, editors, or workflow schedulers.
+- Optional Pillow/fontTools codecs are imported lazily inside the page-export
+  execution path; a base install can still import the CLI and every pure module.
+  Layered export is derived: it reads published structural pages and verified
+  render drafts, writes only content-addressed page members, and never opens a
+  `.kra` file or mutates `editor-map.json`.
 - No dynamic cross-boundary imports are used.
 
 ## Workspace ownership
