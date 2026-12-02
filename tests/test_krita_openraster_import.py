@@ -75,6 +75,8 @@ def test_verified_ora_matches_sidecar_and_binds_native_nodes(tmp_path: Path) -> 
     with zipfile.ZipFile(io.BytesIO(marked)) as archive:
         stack = archive.read("stack.xml").decode("utf-8")
     assert "NEMU-IMPORT:" in stack
+    assert stack.count("NEMU-IMPORT:") == len(verified.layers) * 1
+    assert "Paper [" not in stack
 
     nodes = []
     native: dict[UUID, str] = {}

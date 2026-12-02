@@ -1,3 +1,4 @@
+[Desktop Entry]
 Type=Service
 ServiceTypes=Krita/PythonPlugin
 X-KDE-Library=nemugraph

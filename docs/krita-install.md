@@ -6,7 +6,7 @@
 
 | Host | Status | Notes |
 |---|---|---|
-| KDE Krita **5.2.13**, Linux x86-64 AppImage, Qt 5/PyQt5 | **Required acceptance target** | Run `docs/krita-smoke.md` on the exact package before claiming support. |
+| KDE Krita **5.2.13**, Linux x86-64 AppImage, Qt 5/PyQt5 | **Verified target** | Host probe, packaged plugin load, ORA/KRA save-reopen, sync, rerender, variant attach, stale conflict and disconnect recorded in `krita-smoke.md`. Headless selection uses the documented manual fallback. |
 | Krita 5.2.x, Windows x64 / macOS | Unverified | The plugin is Qt 5/PyQt5 and Python 3.9+ source compatible; package-specific smoke is still required. |
 | Krita 6.x (Qt 6) | Out of scope for v1-13 | Prior local evidence is ORA inspection only. |
 

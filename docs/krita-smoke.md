@@ -8,12 +8,48 @@
 |---|---|
 | Acceptance target | KDE Krita **5.2.13**, Linux x86-64 AppImage |
 | Target runtime | Qt 5 / PyQt5, Python 3.9+ source compatibility |
-| Target smoke result | **NOT RUN in this checkout.** The environment used for implementation has Krita 6.0.5 (Qt 6), which is explicitly out of scope for v1-13 acceptance. |
-| Supplemental probe | `plugins/krita/tests/host_probe.py` exists and records the actual in-process versions when run on the target. |
+| Target smoke result | **Passed** the recorded host, import, save, sync, rerender, refresh, conflict and disconnect walk-through on 2026-12-02. |
+| Recorded build | `krita 5.2.13 (git 6d3651a)` AppImage, Python `3.10.7`, Qt/PyQt `5.15.7`, Linux x86-64 |
+| Probe | `plugins/krita/tests/host_probe.py` plus the repository smoke harness |
 
-Do not mark the plugin supported on a build until this page is filled with that
-build's real output. Offline contract tests are not a substitute for real GUI and
-layer operations.
+### Recorded host results
+
+| Check | Result |
+|---|---|
+| AppImage launches headless under Xvfb | yes |
+| `createDocument` / `openDocument` | yes |
+| KRA annotation save/reopen round-trip | yes |
+| Native layer UUID save/reopen round-trip | yes |
+| Rename then reopen by UUID | yes |
+| RGBA/U8 BGRA `setPixelData`/`pixelData` round-trip | yes |
+| Real page-3 ORA opens | yes, 960 x 1440, 16 nodes, 7 role groups |
+| `saveAs` new `.kra`, `save`, close, reopen | yes |
+| Add hidden paint layer under `Generated Drafts`, readback, remove | pixel/parent/visibility checks passed |
+| Packaged `nemugraph` plugin imported and docker instantiated | yes |
+| Extension action creation | yes when a window exists; guarded when none |
+| `PageWorkflow.import_page` with marked ORA | yes: 16 verified layers, 7 groups, annotation readback |
+| Multiple valid panel tags | returned explicit `choose`, never first/last |
+| `PageWorkflow.append_generated_draft` | yes: +1 hidden node under `Generated Drafts`, generated owner, 17 mapped layers |
+| Missing generated-drafts group | explicit group created above Paper, then draft appended |
+| Core page export over real loopback | succeeded; immutable manifest and members verified |
+| Core page sync over real loopback | succeeded; new artist head persisted, sentinel pixel preserved |
+| Core panel rerender with fake backend | succeeded; one submission, progress stage completed |
+| Compatible variant listing after sync | one compatible draft returned |
+| Variant download and additive attach | succeeded; 8 nodes/layers after group + draft insertion |
+| Stale-head sync | `conflict` / `revision_conflict` |
+| Unreachable Core | `URLError` classified as a network failure |
+| Single panel tag selection in headless session | `manual` fallback; `setActiveNode` did not stick |
+| Reopen final `.kra` | 8 nodes retained, working-map annotation present |
+| `Document.setActiveNode` in this headless session | did **not** stick; `activeNode()` stayed `null` |
+
+The selection result is why the plugin keeps the explicit **Layers-docker selection
++ Confirm active layer** fallback. A real interactive GUI session must record
+whether `setActiveNode` succeeds there; the fallback is never inferred from names
+or indexes.
+
+Do not mark the plugin fully supported on a build until the remaining checklist
+rows below are filled with that build's real output. Offline contract tests are
+not a substitute for real GUI and layer operations.
 
 ## 1. Host probe
 

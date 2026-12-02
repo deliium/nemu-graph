@@ -335,6 +335,9 @@ def prepare_marked_ora(ora_bytes: bytes, verified: VerifiedOra) -> bytes:
 
     members = _read_archive(ora_bytes)
     root = _parse_xml(members["stack.xml"])
+    outer = next((child for child in list(root) if child.tag == "stack"), None)
+    if outer is None:
+        raise OraImportError("invalid_stack", "OpenRaster root stack is missing")
     order = list(verified.layers)
     index = 0
 
@@ -347,7 +350,9 @@ def prepare_marked_ora(ora_bytes: bytes, verified: VerifiedOra) -> bytes:
                 if child.tag == "stack":
                     assign(child)
 
-    assign(root)
+    assign(outer)
+    if index != len(order):
+        raise OraImportError("marker_mismatch", "OpenRaster marker count is inconsistent")
     members["stack.xml"] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     return _write_archive(members)
 

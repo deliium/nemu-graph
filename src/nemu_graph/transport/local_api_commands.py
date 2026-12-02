@@ -279,7 +279,7 @@ class LocalApiCommands:
             direction_id=manifest.direction_id,
             structural_manifest_id=bound.chapter.structural_manifest_id,
             page_number=bound.layout.page_number,
-            panel_id=command.panel_id,
+            panel_id=mapping.structural_panel_id,
         )
         options = RenderStartOptions(
             draft_id=_draft_id(command.command_id),

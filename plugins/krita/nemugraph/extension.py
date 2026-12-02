@@ -23,7 +23,7 @@ class NemuGraphExtension(Extension):  # type: ignore[misc]
 
     def createActions(self, window: object) -> None:
         self._window = window
-        if QAction is None:
+        if QAction is None or window is None:
             return
         action = QAction("NemuGraph", window)
         action.setObjectName("nemugraph_show_docker")

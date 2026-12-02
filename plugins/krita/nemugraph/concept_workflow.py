@@ -25,6 +25,12 @@ class ConceptWorkflow:
     def __init__(self, host: Any) -> None:
         self._host = host
 
+    def open_sheet(self, path: str, board: ConceptBoardAnnotation):
+        """Open a verified concept PNG as a new editable board and annotate it."""
+        document = self._host.open(path)
+        self._host.write_annotation(document, encode_board_annotation(board))
+        return document
+
     def reimport_reference(
         self,
         document: Any,

@@ -104,15 +104,20 @@ def plan_sync(
         )
 
     tags_by_node = {record.node_uuid: record.tag_id for record in working_map.layers}
+    included_tags = {
+        record.tag_id for record in working_map.layers if record.creative_panel_id is not None
+    }
     bindings: List[Dict[str, object]] = []
     for record in working_map.layers:
         if record.creative_panel_id is None:
             continue
         parent_tag = None
         if record.parent_uuid is not None:
-            parent_tag = tags_by_node.get(record.parent_uuid)
-            if parent_tag is None:
+            candidate_parent = tags_by_node.get(record.parent_uuid)
+            if candidate_parent is None:
                 issues.append(SyncIssue("parent_missing", "a bound parent tag is missing"))
+            elif candidate_parent in included_tags:
+                parent_tag = candidate_parent
         bindings.append(
             {
                 "panel_id": record.creative_panel_id,

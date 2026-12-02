@@ -473,8 +473,17 @@ class LocalApiReads:
         self, revision_id: UUID, page_id: UUID, panel_id: UUID
     ) -> tuple[dict[str, object], ...]:
         self._find_page(self._store.load_project_revision(revision_id), page_id)
+        target_panel_id = panel_id
+        bound = self._bound_page(revision_id, page_id)
+        if bound is not None:
+            mapping = next(
+                (item for item in bound.page.panels if item.creative_panel_id == panel_id),
+                None,
+            )
+            if mapping is not None:
+                target_panel_id = mapping.structural_panel_id
         store = SQLiteRenderJobStore(self._workspace)
-        rows = store.list_published_for_panel(self.project_id, panel_id)
+        rows = store.list_published_for_panel(self.project_id, target_panel_id)
         return tuple(
             {
                 "draft_id": str(job.draft_id),

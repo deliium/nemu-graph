@@ -11,6 +11,7 @@ from .page_actions import (
     DraftAppendPlan,
     NativeLayer,
     SyncPlan,
+    generated_drafts_group,
     plan_draft_append,
     plan_sync,
 )
@@ -46,6 +47,8 @@ class HostPort(Protocol):
         pixels_bgra: bytes,
     ) -> str: ...
 
+    def add_group(self, document: Any, *, name: str, above_uuid: Optional[str] = None) -> str: ...
+
 
 @dataclass(frozen=True)
 class PanelSelection:
@@ -72,6 +75,7 @@ class PageWorkflow:
         structural_manifest_id: str,
         structural_page_id: str,
         export_id: str,
+        panel_bindings: Optional[dict[str, str]] = None,
     ) -> Tuple[Any, WorkingMapV1]:
         document = self._host.open(marked_path)
         info = self._host.inspect(document)
@@ -89,12 +93,15 @@ class PageWorkflow:
         layers = []
         for binding in result.bindings:
             layer = by_export[binding.export_id]
+            creative_panel_id = None
+            if layer.panel_id is not None and panel_bindings is not None:
+                creative_panel_id = panel_bindings.get(str(layer.panel_id))
             layers.append(
                 LayerRecord(
                     tag_id=str(uuid4()),
                     node_uuid=binding.native_uuid,
                     export_layer_id=str(binding.export_id),
-                    creative_panel_id=(None if layer.panel_id is None else str(layer.panel_id)),
+                    creative_panel_id=creative_panel_id,
                     owner=layer.owner,
                     kind=layer.kind,
                     parent_uuid=binding.parent_native_uuid,
@@ -183,6 +190,56 @@ class PageWorkflow:
             self._controller.reserve(command)
             self._controller.execute(command)
         return plan
+
+    def ensure_generated_group(
+        self,
+        document: Any,
+        working_map: WorkingMapV1,
+        verified_layers: Any,
+    ) -> Tuple[WorkingMapV1, str]:
+        existing = generated_drafts_group(working_map, verified_layers)
+        if existing is not None:
+            return working_map, existing
+        paper_export = next(
+            (
+                str(layer.export_id)
+                for layer in verified_layers
+                if layer.kind == "group" and layer.role == "paper"
+            ),
+            None,
+        )
+        above = next(
+            (
+                record.node_uuid
+                for record in working_map.layers
+                if record.kind == "group" and record.export_layer_id == paper_export
+            ),
+            None,
+        )
+        node_uuid = self._host.add_group(document, name="Generated Drafts", above_uuid=above)
+        record = LayerRecord(
+            tag_id=str(uuid4()),
+            node_uuid=node_uuid,
+            owner="generated",
+            kind="group",
+            display_label="Generated Drafts",
+        )
+        updated = WorkingMapV1(
+            document_id=working_map.document_id,
+            project_id=working_map.project_id,
+            page_id=working_map.page_id,
+            creative_revision_id=working_map.creative_revision_id,
+            structural_manifest_id=working_map.structural_manifest_id,
+            structural_page_id=working_map.structural_page_id,
+            export_id=working_map.export_id,
+            canvas_width=working_map.canvas_width,
+            canvas_height=working_map.canvas_height,
+            artist_save_id=working_map.artist_save_id,
+            pending_command_id=working_map.pending_command_id,
+            layers=working_map.layers + (record,),
+        )
+        self._host.write_annotation(document, encode_working_map(updated))
+        return updated, node_uuid
 
     def append_generated_draft(
         self,

@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from uuid import UUID
 
 import pytest
+import support
 from local_api_support import auth_headers, publish_api_fixture
 
 from nemu_graph.transport.local_api import LocalApiApp
+from nemu_graph.transport.local_api_commands import LocalApiCommands
+from nemu_graph.transport.local_api_models import PanelRenderCommandV1
+from nemu_graph.transport.local_api_reads import LocalApiReads
 
 TOKEN = "job-token"
 COMMAND_ID = UUID("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa")
@@ -99,3 +104,42 @@ def test_command_routes_are_absent_in_read_only_mode(tmp_path: Path) -> None:
     base = f"/v1/projects/{fixture.project_id}/editor-commands"
     response = _post(api, f"{base}/jobs", _command(fixture))
     assert response.status in {404, 400}
+
+
+def test_panel_render_submits_once_and_exposes_the_variant(tmp_path: Path) -> None:
+    fixture = publish_api_fixture(tmp_path)
+    reads = LocalApiReads.open(fixture.workspace.root, bindings_path=fixture.bindings_path)
+    png = support.make_png(64, 64)
+    backend = support.FakeRenderJobBackend(png)
+    commands = LocalApiCommands(
+        fixture.workspace.root,
+        reads,
+        actor_id=UUID("cccccccc-1111-4111-8111-cccccccccccc"),
+        enabled=True,
+        render_backend=backend,
+    )
+    command = PanelRenderCommandV1(
+        kind="panel_render",
+        command_id=UUID("bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb"),
+        expected_head=fixture.revision_id,
+        chapter_id=fixture.chapter_id,
+        page_id=fixture.creative_page_id,
+        panel_id=fixture.creative_panel_id,
+    )
+    receipt = commands.execute(command)
+    assert receipt.phase == "succeeded", receipt.error_code
+    assert receipt.result is not None
+    assert receipt.result["published"] is True
+    assert backend.calls.get("submit") == 1
+
+    variants = reads.variants(
+        fixture.revision_id, fixture.creative_page_id, fixture.creative_panel_id
+    )
+    assert len(variants) == 1
+    assert variants[0]["compatible"] is True
+    draft_id = UUID(str(variants[0]["draft_id"]))
+    media_id = str(variants[0]["media_id"])
+    media, media_type = reads.render_draft_member(draft_id, media_id)
+    assert media_type == "image/png"
+    assert hashlib.sha256(media).hexdigest() == media_id
+    assert media.startswith(b"\x89PNG\r\n\x1a\n")

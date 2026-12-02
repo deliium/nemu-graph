@@ -50,6 +50,9 @@ class KritaHostAdapter:
     def add_layer(self, document: object, **kwargs: object) -> str:
         return self._host.add_paint_layer(document, **kwargs)
 
+    def add_group(self, document: object, *, name: str, above_uuid: object = None) -> str:
+        return self._host.add_group(document, name=name, above_uuid=above_uuid)
+
 
 class NemuGraphDocker(DockWidget):  # type: ignore[misc]
     """One docker owns one connection and invalidates callbacks on view changes."""

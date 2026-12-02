@@ -158,6 +158,22 @@ def decode_png_to_rgba(data: bytes) -> Tuple[int, int, bytes]:
     return width, height, bytes(pointer)
 
 
+def add_group(document: Any, *, name: str, above_uuid: Optional[str] = None) -> str:
+    _require_host()
+    if QUuid is None:
+        raise HostError("host_unavailable", "Qt UUID support is unavailable")
+    root = document.rootNode()
+    group = document.createNode(name, "grouplayer")
+    if group is None:
+        raise HostError("group_create_failed", "Krita could not create a group layer")
+    above = None
+    if above_uuid is not None:
+        above = document.nodeByUniqueID(QUuid(above_uuid))
+    root.addChildNode(group, above)
+    document.refreshProjection()
+    return group.uniqueId().toString()
+
+
 def add_paint_layer(
     document: Any,
     *,
@@ -219,6 +235,7 @@ __all__ = [
     "HostDocumentInfo",
     "HostError",
     "HostNodeInfo",
+    "add_group",
     "add_paint_layer",
     "decode_png_to_rgba",
     "inspect_document",
