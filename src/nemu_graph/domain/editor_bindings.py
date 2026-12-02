@@ -72,6 +72,23 @@ class ExportPresetV1(DomainModel):
     inputs_path: NonBlankText
 
 
+class ConceptPresetV1(DomainModel):
+    id: NonBlankText
+    concept_input_path: NonBlankText
+    story_plan_id: Sha256
+    planner: Literal["structured", "fixture"]
+    fixture_replies_path: NonBlankText | None = None
+    retry_budget: NonNegativeInt = 1
+
+    @model_validator(mode="after")
+    def _fixture_replies_match_planner(self) -> ConceptPresetV1:
+        if self.planner == "fixture" and self.fixture_replies_path is None:
+            raise ValueError("fixture_replies_path: fixture_required")
+        if self.planner == "structured" and self.fixture_replies_path is not None:
+            raise ValueError("fixture_replies_path: structured_forbidden")
+        return self
+
+
 class EditorBindingsV1(DomainModel):
     schema_version: Literal[1] = 1
     project_id: UUID
@@ -79,6 +96,7 @@ class EditorBindingsV1(DomainModel):
     chapters: tuple[ChapterBindingV1, ...] = ()
     render_preset: RenderPresetV1 | None = None
     export_preset: ExportPresetV1 | None = None
+    concept_preset: ConceptPresetV1 | None = None
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -117,6 +135,7 @@ def bindings_digest(bindings: EditorBindingsV1) -> str:
 
 __all__ = [
     "ChapterBindingV1",
+    "ConceptPresetV1",
     "EditorBindingsV1",
     "ExportPresetV1",
     "PageBindingV1",

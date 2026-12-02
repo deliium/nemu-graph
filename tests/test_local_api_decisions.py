@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from uuid import UUID
+from types import SimpleNamespace
+from uuid import UUID, uuid4
 
+import pytest
 import support
 from local_api_support import auth_headers, publish_api_fixture
+from test_concept_acceptance import sample_project
 
+from nemu_graph.transport import workflow_runtime as transport_runtime
 from nemu_graph.transport.local_api import LocalApiApp
 
 TOKEN = "decision-token"
@@ -39,6 +43,12 @@ def _put(api: LocalApiApp, path: str, data: bytes, digest: str) -> object:
         ("Content-Type", "image/png"),
     ]
     return api.dispatch("PUT", path, headers, data)
+
+
+def _post(api: LocalApiApp, path: str, payload: object) -> object:
+    body = json.dumps(payload).encode("utf-8")
+    headers = auth_headers(TOKEN) + [("Content-Length", str(len(body)))]
+    return api.dispatch("POST", path, headers, body)
 
 
 def test_snapshot_staging_is_immutable_and_digest_checked(tmp_path: Path) -> None:
@@ -90,3 +100,108 @@ def test_unknown_decisions_fail_without_native_writes(tmp_path: Path) -> None:
     payload = json.loads(response.body)
     assert payload["phase"] in {"failed", "conflict"}
     assert payload["error_code"] in {"not_found", "workflow_conflict", "invalid_data"}
+
+
+def test_concept_snapshot_registers_a_fresh_artist_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, projects, revision, story = sample_project.__wrapped__(tmp_path)
+    bindings = {
+        "schema_version": 1,
+        "project_id": str(workspace.descriptor().project_id),
+        "creative_revision_id": str(revision),
+        "chapters": [],
+        "concept_preset": {
+            "id": "concept",
+            "concept_input_path": "visual_bible/inputs/costume.json",
+            "story_plan_id": story.plan_id,
+            "planner": "fixture",
+            "fixture_replies_path": "visual_bible/inputs/artist-replies.json",
+            "retry_budget": 1,
+        },
+    }
+    (workspace.root / "editor-bindings.json").write_text(json.dumps(bindings))
+    app = LocalApiApp(
+        workspace.root,
+        token=TOKEN,
+        port=8765,
+        commands=True,
+        actor_id=ACTOR,
+        bindings_path="editor-bindings.json",
+    )
+    fixtures = Path(__file__).parent / "fixtures/visual_bible/v1/media"
+    snapshots = {}
+    for name, identifier in (
+        ("costume-a.png", UUID("f0000000-6666-4666-8666-f00000000001")),
+        ("costume-b.png", UUID("f0000000-6666-4666-8666-f00000000002")),
+    ):
+        data = (fixtures / name).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        response = _put(
+            app,
+            (
+                f"/v1/projects/{workspace.descriptor().project_id}/editor-commands/"
+                f"concept-snapshots/{identifier}"
+            ),
+            data,
+            digest,
+        )
+        assert response.status == 201, response.body
+        snapshots[name] = identifier
+
+    captured = {}
+
+    def fake_start(root, options, service):
+        captured["options"] = options
+        path = Path(root) / options.media_input
+        captured["manifest"] = path.read_bytes()
+        return SimpleNamespace(status="interrupted")
+
+    monkeypatch.setattr(transport_runtime, "start_concept_workflow", fake_start)
+    monkeypatch.setattr(transport_runtime, "open_workflow_service", lambda root: SimpleNamespace())
+    command = {
+        "kind": "concept_snapshot",
+        "command_id": str(uuid4()),
+        "expected_head": str(revision),
+        "chapter_id": str(story.plan.chapter_id),
+        "run_id": str(uuid4()),
+        "round": 0,
+        "snapshot_id": str(snapshots["costume-a.png"]),
+        "sheets": [
+            {
+                "alternative_key": "90000000-0000-4000-8000-000000000001",
+                "sheet_kind": "costume",
+                "asset_id": str(uuid4()),
+                "asset_version": 1,
+                "snapshot_id": str(snapshots["costume-a.png"]),
+            },
+            {
+                "alternative_key": "90000000-0000-4000-8000-000000000002",
+                "sheet_kind": "costume",
+                "asset_id": str(uuid4()),
+                "asset_version": 1,
+                "snapshot_id": str(snapshots["costume-b.png"]),
+            },
+        ],
+    }
+    response = _post(
+        app,
+        f"/v1/projects/{workspace.descriptor().project_id}/editor-commands/jobs/"
+        f"{command['command_id']}/execute",
+        command,
+    )
+    assert response.status == 200, response.body
+    payload = json.loads(response.body)
+    assert payload["phase"] == "succeeded", payload
+    assert payload["result"]["status"] == "interrupted"
+    assert captured["options"].media == "artist"
+    assert captured["options"].planner == "fixture"
+    assert captured["options"].media_input.startswith("visual_bible/inputs/")
+    manifest = json.loads(captured["manifest"])
+    assert manifest["rounds"][0]["round"] == 0
+    assert len(manifest["rounds"][0]["alternatives"]) == 2
+    assert all(
+        sheet["path"].startswith(".nemu/assets/")
+        for alternative in manifest["rounds"][0]["alternatives"]
+        for sheet in alternative["sheets"]
+    )

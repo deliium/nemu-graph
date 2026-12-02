@@ -97,9 +97,22 @@ or names.
     "height": 1024,
     "seed": 0
   },
-  "export_preset": {"id": "page", "inputs_path": "scripts/page-export.json"}
+  "export_preset": {"id": "page", "inputs_path": "scripts/page-export.json"},
+  "concept_preset": {
+    "id": "concept",
+    "concept_input_path": "visual_bible/inputs/costume.json",
+    "story_plan_id": "<64 lowercase hex>",
+    "planner": "fixture",
+    "fixture_replies_path": "visual_bible/inputs/artist-replies.json",
+    "retry_budget": 1
+  }
 }
 ```
+
+`concept_preset` is required only for snapshot registration. Uploaded PNG
+snapshots are staged first, then a fresh artist round is registered through
+`start_concept_workflow`; approval remains a separate exact decision. An edited
+board never approves itself.
 
 `export_preset.inputs_path` points at the bounded v1-11 page-export request. Page
 entries in that request use **structural page IDs** (the page IDs in the

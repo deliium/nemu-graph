@@ -24,6 +24,31 @@ except ImportError:  # host-free import
 
 from .client import ApiClient, ClientError, QtTransport
 from .controller import NemuController
+from .page_workflow import PageWorkflow
+
+
+class KritaHostAdapter:
+    """Public LibKis adapter used only from explicit artist actions."""
+
+    def __init__(self) -> None:
+        from . import krita_host
+
+        self._host = krita_host
+
+    def inspect(self, document: object) -> object:
+        return self._host.inspect_document(document)
+
+    def write_annotation(self, document: object, data: bytes) -> None:
+        self._host.write_annotation(document, data)
+
+    def open(self, path: str) -> object:
+        return self._host.open_document(path)
+
+    def select(self, document: object, node_uuid: str) -> str:
+        return self._host.select_node(document, node_uuid)
+
+    def add_layer(self, document: object, **kwargs: object) -> str:
+        return self._host.add_paint_layer(document, **kwargs)
 
 
 class NemuGraphDocker(DockWidget):  # type: ignore[misc]
@@ -35,6 +60,9 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self.setWindowTitle("NemuGraph")
         self._controller = None
         self._host = None
+        self._document = None
+        self._working_map = None
+        self._pending_draft = None
         self._build()
         self.canvasChanged()
 
@@ -120,6 +148,28 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
     def set_host(self, host: object) -> None:
         self._host = host
 
+    def bind_document(self, document: object, working_map: object) -> None:
+        self._document = document
+        self._working_map = working_map
+        self._update_actions()
+
+    def set_pending_draft(self, plan: object) -> None:
+        self._pending_draft = plan
+
+    def _adapter(self) -> object:
+        if self._host is not None:
+            return self._host
+        return KritaHostAdapter()
+
+    def _page_row(self) -> object:
+        if self._controller is None:
+            return None
+        state = self._controller.state
+        return next(
+            (page for page in state.pages if page.get("page_id") == state.selected_page_id),
+            None,
+        )
+
     def connect_to_core(self) -> None:
         if QLineEdit is object:
             return
@@ -201,16 +251,84 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
     # -- explicit artist actions ----------------------------------------
 
     def _regenerate_panel(self) -> None:
-        self._show_error("select a panel and use Regenerate after choosing a preset")
+        if self._controller is None:
+            return
+        state = self._controller.state
+        row = self._page_row()
+        if row is None or state.selected_panel_id is None or state.project_id is None:
+            self._show_error("select_page_and_panel")
+            return
+        from uuid import uuid4
+
+        command = {
+            "kind": "panel_render",
+            "command_id": str(uuid4()),
+            "expected_head": str(row.get("current_head_revision_id")),
+            "chapter_id": str(row.get("chapter_id")),
+            "page_id": str(row.get("page_id")),
+            "panel_id": str(state.selected_panel_id),
+            "preset_id": None,
+            "seed": None,
+            "parent_draft_id": None,
+        }
+        try:
+            self._controller.reserve(command)
+            self._controller.execute(command)
+        except Exception as error:
+            self._show_error(getattr(error, "code", "regenerate_failed"))
 
     def _sync_page(self) -> None:
-        if self._host is None:
+        if self._controller is None or self._document is None or self._working_map is None:
             self._show_error("working_map_unavailable")
             return
-        self._show_error("confirm_sync_not_available")
+        row = self._page_row()
+        if row is None:
+            self._show_error("select_page_and_panel")
+            return
+        from uuid import uuid4
+
+        try:
+            plan = PageWorkflow(self._adapter(), self._controller).sync_page(
+                self._document,
+                self._working_map,
+                expected_head=str(row.get("current_head_revision_id")),
+                current_head=str(row.get("current_head_revision_id")),
+                artist_save_id=str(uuid4()),
+                previous_artist_save_id=getattr(self._working_map, "artist_save_id", None),
+                document_path=str(getattr(self._document, "fileName", lambda: "")()),
+                modified=bool(getattr(self._document, "modified", lambda: False)()),
+            )
+        except Exception as error:
+            self._show_error(getattr(error, "code", "sync_failed"))
+            return
+        if not plan.can_sync:
+            first = plan.issues[0].code if plan.issues else "sync_blocked"
+            self._show_error(first)
+            return
+        self._status.setText("sync requested")
 
     def _refresh_draft(self) -> None:
-        self._show_error("select a published variant first")
+        if self._controller is None or self._document is None or self._working_map is None:
+            self._show_error("working_map_unavailable")
+            return
+        if self._pending_draft is None:
+            self._show_error("select_a_published_variant")
+            return
+        try:
+            updated, plan = PageWorkflow(self._adapter(), self._controller).append_generated_draft(
+                self._document,
+                self._working_map,
+                **self._pending_draft,
+            )
+        except Exception as error:
+            self._show_error(getattr(error, "code", "draft_append_failed"))
+            return
+        if not plan.can_append:
+            self._show_error(plan.issue.code if plan.issue is not None else "draft_blocked")
+            return
+        self._working_map = updated
+        self._pending_draft = None
+        self._status.setText("generated draft added as a new hidden layer")
 
     def _open_page(self) -> None:
         if self._host is None:
@@ -219,8 +337,17 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._show_error("choose_an_export")
 
     def _open_working(self) -> None:
-        if self._host is None:
-            self._show_error("host_unavailable")
+        if self._document is None or self._working_map is None:
+            self._show_error("working_map_unavailable")
+            return
+        path = str(getattr(self._document, "fileName", lambda: "")())
+        if not path:
+            self._show_error("save_working_file_first")
+            return
+        try:
+            self._document = self._adapter().open(path)
+        except Exception as error:
+            self._show_error(getattr(error, "code", "open_failed"))
 
     def _export_page(self) -> None:
         self._show_error("export_requires_confirmation")

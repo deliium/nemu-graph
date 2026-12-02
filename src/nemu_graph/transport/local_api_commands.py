@@ -38,7 +38,7 @@ from nemu_graph.repositories.local_api_requests import (
 from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
-from nemu_graph.repositories.workspace import Workspace
+from nemu_graph.repositories.workspace import Workspace, owned_path
 from nemu_graph.transport.local_api_models import (
     CommandV1,
     ConceptDecisionCommandV1,
@@ -457,16 +457,104 @@ class LocalApiCommands:
 
     def _concept_snapshot(self, command: ConceptSnapshotCommandV1) -> dict[str, object]:
         self._require_compatible(command.expected_head)
-        receipt = self._receipts.require_snapshot(command.snapshot_id)
-        if receipt.project_id != self._reads.project_id:
-            raise NotFoundError("concept snapshot was not found")
+        bindings = self._reads.bindings
+        preset = None if bindings is None else bindings.bindings.concept_preset
+        receipts = []
+        for sheet in command.sheets:
+            snapshot_id = sheet.snapshot_id or command.snapshot_id
+            receipt = self._receipts.require_snapshot(snapshot_id)
+            if receipt.project_id != self._reads.project_id:
+                raise NotFoundError("concept snapshot was not found")
+            receipts.append((sheet, receipt))
+        if preset is None:
+            if not receipts:
+                raise InvalidDataError("concept snapshot has no sheets")
+            return {
+                "snapshot_id": str(receipts[0][1].snapshot_id),
+                "blob_id": str(receipts[0][1].blob_id),
+                "sha256": receipts[0][1].sha256,
+                "size_bytes": receipts[0][1].size_bytes,
+                "status": "staged",
+                "sheets": len(command.sheets),
+            }
+        if command.round != 0:
+            raise InvalidDataError("fresh concept snapshots start at round 0")
+
+        alternatives: dict[str, dict[str, object]] = {}
+        for sheet, receipt in receipts:
+            key = str(sheet.alternative_key)
+            alternative = alternatives.setdefault(
+                key,
+                {
+                    "key": key,
+                    "label": f"Artist {key[:8]}",
+                    "description": "Artist supplied reference",
+                    "sheets": [],
+                },
+            )
+            sheets = alternative["sheets"]
+            assert isinstance(sheets, list)
+            sheets.append(
+                {
+                    "kind": sheet.sheet_kind,
+                    "path": receipt.blob_path,
+                    "sha256": receipt.sha256,
+                }
+            )
+        manifest = {
+            "schema_version": 1,
+            "rounds": [
+                {
+                    "round": 0,
+                    "alternatives": sorted(
+                        alternatives.values(), key=lambda item: str(item["key"])
+                    ),
+                }
+            ],
+        }
+        manifest_bytes = json.dumps(
+            manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        relative = f"visual_bible/inputs/{command.command_id}-media.json"
+        try:
+            path = owned_path(self._workspace.root, relative)
+        except InvalidDataError:
+            raise InvalidDataError("concept snapshot path is invalid") from None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.write_bytes(manifest_bytes)
+            from nemu_graph.transport.workflow_runtime import (
+                ConceptStartOptions,
+                open_workflow_service,
+                start_concept_workflow,
+            )
+
+            options = ConceptStartOptions(
+                command.run_id,
+                self._reads.project_id,
+                command.chapter_id,
+                command.expected_head,
+                preset.story_plan_id,
+                preset.planner,
+                "artist",
+                concept_input=preset.concept_input_path,
+                fixture_replies=preset.fixture_replies_path,
+                media_input=relative,
+                retry_budget=preset.retry_budget,
+                expected_media_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+            )
+            status = start_concept_workflow(self._root, options, open_workflow_service(self._root))
+        finally:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
         return {
-            "snapshot_id": str(receipt.snapshot_id),
-            "blob_id": str(receipt.blob_id),
-            "sha256": receipt.sha256,
-            "size_bytes": receipt.size_bytes,
-            "status": "staged",
-            "sheets": len(command.sheets),
+            "run_id": str(command.run_id),
+            "snapshot_id": str(receipts[0][1].snapshot_id),
+            "media_input": relative,
+            "status": getattr(status, "status", "started"),
+            "round": command.round,
         }
 
 

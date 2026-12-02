@@ -121,7 +121,7 @@ Predecessor indexes mark these tasks complete. The named service seams were insp
 
 - [x] Task 4: Reserve and execute scoped jobs with durable progress ([details](phase-02-commands-and-sync.md#task-4-reserve-and-execute-scoped-jobs-with-durable-progress)) (depends on 1, 2, 3)
 - [x] Task 5: Commit artist mapping receipts with creative-head CAS ([details](phase-02-commands-and-sync.md#task-5-commit-artist-mapping-receipts-with-creative-head-cas)) (depends on 2, 4)
-- [ ] Task 6: Connect concept snapshots and human decisions ([details](phase-02-commands-and-sync.md#task-6-connect-concept-snapshots-and-human-decisions)) (depends on 2, 3, 4)
+- [x] Task 6: Connect concept snapshots and human decisions ([details](phase-02-commands-and-sync.md#task-6-connect-concept-snapshots-and-human-decisions)) (depends on 2, 3, 4)
 
 ### Phase 3: Krita client, ORA import and working identity
 

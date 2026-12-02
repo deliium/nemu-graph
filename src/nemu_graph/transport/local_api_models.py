@@ -287,6 +287,7 @@ class ConceptSnapshotSheetV1(_Model):
     sheet_kind: NonBlankText
     asset_id: UUID
     asset_version: int
+    snapshot_id: UUID | None = None
 
 
 class ConceptSnapshotCommandV1(_Model):
