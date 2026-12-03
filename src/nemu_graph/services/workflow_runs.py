@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Literal, Protocol
 from uuid import UUID
 
@@ -450,6 +451,15 @@ class StageUsage:
     known_estimated_cost_usd: str | None = None
 
     def to_dict(self) -> dict[str, object]:
+        completed = sum(1 for attempt in self.attempts if attempt.outcome == "completed")
+        missing = sum(
+            1
+            for attempt in self.attempts
+            if attempt.input_tokens is None or attempt.output_tokens is None
+        )
+        hits = 1 if self.cache_hit else 0
+        misses = 1 if self.attempts_count and not self.cache_hit else 0
+        denominator = hits + misses
         return {
             "stage": self.stage,
             "disposition": self.disposition,
@@ -467,6 +477,25 @@ class StageUsage:
             "known_total_tokens": self.known_total_tokens,
             "known_estimated_cost_usd": self.known_estimated_cost_usd,
             "completeness": self.completeness,
+            "dispatch_attempts": self.attempts_count,
+            "provider_attempts_completed": completed,
+            "input_tokens_known": self.known_input_tokens,
+            "output_tokens_known": self.known_output_tokens,
+            "usage_missing_attempts": missing,
+            "tokens_complete": (
+                None not in (self.input_tokens, self.output_tokens)
+                and self.completeness == "complete"
+            ),
+            "cache_hits": hits,
+            "cache_misses": misses,
+            "cache_hit_rate": (hits / denominator) if denominator else None,
+            "replayed_units": 0,
+            "reused_units": 0,
+            "timing_ms": {
+                "stage": self.elapsed_ms,
+                "provider": self.elapsed_ms,
+                "cache_lookup": self.cache_lookup_ms,
+            },
         }
 
 
@@ -506,6 +535,30 @@ class WorkflowUsage:
             "generation_mode": self.generation_mode,
             "stages": [row.to_dict() for row in rows],
         }
+        stage_rows = [row.to_dict() for row in rows]
+        payload["aggregate"] = {
+            "dispatch_attempts": sum(_int_row(row, "dispatch_attempts") for row in stage_rows),
+            "provider_attempts_completed": sum(
+                _int_row(row, "provider_attempts_completed") for row in stage_rows
+            ),
+            "input_tokens_known": _sum_optional(stage_rows, "input_tokens_known"),
+            "output_tokens_known": _sum_optional(stage_rows, "output_tokens_known"),
+            "usage_missing_attempts": sum(
+                _int_row(row, "usage_missing_attempts") for row in stage_rows
+            ),
+            "tokens_complete": bool(stage_rows)
+            and all(bool(row["tokens_complete"]) for row in stage_rows),
+            "estimated_cost_usd": _sum_cost(stage_rows),
+            "cache_hits": sum(_int_row(row, "cache_hits") for row in stage_rows),
+            "cache_misses": sum(_int_row(row, "cache_misses") for row in stage_rows),
+            "cache_hit_rate": _rate(stage_rows),
+            "replayed_units": 0,
+            "reused_units": sum(_int_row(row, "reused_units") for row in stage_rows),
+            "timing_ms": {
+                "stage": _sum_optional(stage_rows, "elapsed_ms"),
+                "cache_lookup": _sum_optional(stage_rows, "cache_lookup_ms"),
+            },
+        }
         if self.units:
             payload["units"] = [
                 row.to_dict()
@@ -514,6 +567,38 @@ class WorkflowUsage:
                 )
             ]
         return payload
+
+
+def _int_row(row: dict[str, object], key: str) -> int:
+    value = row.get(key)
+    return value if isinstance(value, int) else 0
+
+
+def _sum_optional(rows: list[dict[str, object]], key: str) -> int | None:
+    values = [row.get(key) for row in rows]
+    if any(value is None for value in values):
+        return None
+    total = 0
+    for value in values:
+        if isinstance(value, int):
+            total += value
+    return total
+
+
+def _sum_cost(rows: list[dict[str, object]]) -> str | None:
+    values = [row.get("estimated_cost_usd") for row in rows]
+    if any(value is None for value in values):
+        return None
+    try:
+        return str(sum((Decimal(str(value)) for value in values), Decimal("0")))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _rate(rows: list[dict[str, object]]) -> float | None:
+    hits = sum(_int_row(row, "cache_hits") for row in rows)
+    misses = sum(_int_row(row, "cache_misses") for row in rows)
+    return hits / (hits + misses) if hits + misses else None
 
 
 @dataclass(frozen=True, slots=True)

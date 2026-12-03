@@ -188,6 +188,9 @@ class RevisionReviewService:
         baseline_snapshot = _decode_snapshot(baseline_bytes)
         _validate_baseline(request, baseline_snapshot)
         run = self._store.register_run(request)
+        if self._store.get_policy(run.run_id) is None:
+            initial_policy = "deferred" if request.render is not None else self._render_policy
+            self._store.set_policy(run.run_id, initial_policy)
         self._store.store_baseline(run.run_id, baseline_bytes)
         with self._open_checkpointer() as checkpointer:
             graph = self._graph(run, checkpointer, {})
@@ -443,12 +446,15 @@ class RevisionReviewService:
         if not isinstance(payload, dict):
             raise StorageError("review baseline is invalid")
         baseline: RevisionSnapshot = snapshot_from_payload(payload)
+        policy = self._store.get_policy(run.run_id)
+        if policy is None:
+            policy = "deferred" if run.render is not None else self._render_policy
         materializer = DeterministicReviewMaterializer(
             baseline=baseline,
             target=run.target,
             baseline_digest=_sha(baseline_data),
             overlay_bytes=overlay_bytes,
-            render_policy=self._render_policy,
+            render_policy=policy,
             stage_executor=self._stage_executor,
             preview_loader=self._preview_loader,
             published_media=self._published_media,

@@ -233,6 +233,26 @@ from nemu_graph.services.workflow_runs import (
     WorkflowUsage,
 )
 from nemu_graph.settings import Settings, load_settings
+from nemu_graph.transport.mvp_delivery import (
+    BuildOptions,
+    build_project,
+    export_accepted_pages,
+    revise_project,
+)
+from nemu_graph.transport.mvp_editor import (
+    EditorPrepareOptions,
+    EditorPrepareResult,
+    prepare_editor,
+)
+from nemu_graph.transport.mvp_planning import (
+    CatalogBootstrapResult,
+    InitResult,
+    PlanOptions,
+    PlanResult,
+    bootstrap_catalog,
+    initialize_project,
+    plan_chapter,
+)
 from nemu_graph.transport.page_export_runtime import (
     export_pages,
     load_page_composition_inputs,
@@ -2835,7 +2855,13 @@ def review_continue(project_root: Path, run_id: UUID) -> ReviewStatus:
         return open_review_service(project_root).continue_run(run_id)
 
 
-def review_render(project_root: Path, run_id: UUID, requirement_id: UUID) -> ReviewStatus:
+def review_render(
+    project_root: Path,
+    run_id: UUID,
+    requirement_id: UUID,
+    *,
+    env_file: Path | None = None,
+) -> ReviewStatus:
     from nemu_graph.transport.review_stage_context import (
         build_review_render_executor,
     )
@@ -2843,7 +2869,7 @@ def review_render(project_root: Path, run_id: UUID, requirement_id: UUID) -> Rev
     with review_invocation_gate(project_root):
         return open_review_service(
             project_root,
-            render_executor=build_review_render_executor(project_root),
+            render_executor=build_review_render_executor(project_root, env_file=env_file),
         ).complete_render(run_id, requirement_id)
 
 
@@ -2926,4 +2952,18 @@ __all__ = [
     "start_panel_direction",
     "start_review",
     "read_story_plan",
+    "bootstrap_catalog",
+    "initialize_project",
+    "CatalogBootstrapResult",
+    "InitResult",
+    "PlanOptions",
+    "PlanResult",
+    "plan_chapter",
+    "BuildOptions",
+    "build_project",
+    "export_accepted_pages",
+    "revise_project",
+    "EditorPrepareOptions",
+    "EditorPrepareResult",
+    "prepare_editor",
 ]

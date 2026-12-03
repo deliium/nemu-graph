@@ -236,6 +236,7 @@ class LocalApiApp:
         panel = page + r"/panels/(?P<panel_id>" + _UUID_PATTERN + r")"
         c = p + r"/editor-commands"
         routes: list[_Route] = [
+            _Route("GET", re.compile(r"/v1/health"), self._health),
             _Route("GET", re.compile(r"/v1/capabilities"), self._capabilities),
             _Route("GET", re.compile(r"/v1/openapi.json"), self._openapi),
             _Route("GET", re.compile(r"/v1/projects"), self._projects),
@@ -369,6 +370,10 @@ class LocalApiApp:
         return tuple(routes)
 
     # -- routes ----------------------------------------------------------
+
+    def _health(self, match: re.Match[str], query: dict[str, list[str]]) -> ApiResponse:
+        del match, query
+        return _json({"status": "ready", "api_major": API_VERSION})
 
     def _capabilities(self, match: re.Match[str], query: dict[str, list[str]]) -> ApiResponse:
         del match, query
@@ -810,6 +815,16 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
 
     error = ref("ErrorEnvelopeV1")
     paths: dict[str, object] = {
+        "/v1/health": {
+            "get": {
+                "operationId": "health",
+                "responses": {
+                    "200": response("Ready", ref("HealthV1")),
+                    "401": response("Unauthorized", error),
+                    "503": response("Draining", error),
+                },
+            }
+        },
         "/v1/capabilities": {
             "get": {
                 "operationId": "capabilities",
@@ -902,6 +917,14 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
     }
     components: dict[str, object] = {
         "schemas": {
+            "HealthV1": {
+                "type": "object",
+                "required": ["status", "api_major"],
+                "properties": {
+                    "status": {"type": "string", "const": "ready"},
+                    "api_major": {"type": "integer", "const": API_VERSION},
+                },
+            },
             "ErrorEnvelopeV1": {
                 "type": "object",
                 "required": ["error"],

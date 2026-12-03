@@ -40,6 +40,15 @@ python -m pip install -e '.[dev,page-export]'
 nemu --help
 nemu --version
 nemu config-check --env-file .env.example
+nemu init --project-root ./project --title "Title" --chapter-title "Chapter 1"
+nemu plan --project-root ./project --chapter-id <uuid> --revision-id <uuid> \
+  --run-id <uuid> --script scripts/chapter.md [--story-only]
+nemu build --project-root ./project --mode structural --direction-id <sha256>
+nemu export --project-root ./project --structural-manifest-id <sha256> \
+  --inputs scripts/page-export.json [--page N]
+nemu editor prepare --project-root ./project --expected-head <uuid> \
+  --structural-manifest-id <sha256> --export-id <sha256> \
+  --bindings-out scripts/bindings.json
 nemu workflow status --project-root ./project --run-id <uuid> --history 5
 nemu structural-nemu --project-root ./project --direction-id <sha256>
 nemu page-export --project-root ./project --structural-manifest-id <sha256> \
@@ -195,6 +204,7 @@ credentials, model downloads, services, or live AI requests are required.
 | Guide | Description |
 |-------|-------------|
 | [Architecture](docs/architecture.md) | Process model, package boundaries, ownership, publication |
+| [V1 MVP Journey](docs/v1-mvp.md) | Install, full CLI path, configuration, recovery, security, metrics, limitations |
 | [Workflow Runtime](docs/workflow-runtime.md) | Durable chapter runs, resume, effects, recovery |
 | [Review & Incremental Revision](docs/workflow-runtime.md#review-and-incremental-revision-v1-12) | Version-bound decisions, scoped invalidation, previews, retry accounting |
 | [Structural Nemu](docs/structural-nemu.md) | Offline SVG layout command, geometry, manifests, selective reuse |

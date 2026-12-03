@@ -250,6 +250,13 @@ def _subjects(
     page_beat_ids: tuple[str, ...],
     page_events: set[int],
 ) -> tuple[DirectionSubjectV1, ...]:
+    page_beat_set = set(page_beat_ids)
+
+    def page_beats_for_events(event_ids: tuple[int, ...]) -> tuple[str, ...]:
+        return tuple(
+            beat_id for beat_id in _beats_for_events(plan, event_ids) if beat_id in page_beat_set
+        )
+
     character_declarations = {record.id: record for record in document.characters}
     location_declarations = {record.id: record for record in document.locations}
     seen: dict[tuple[str, str], dict[str, object]] = {}
@@ -369,7 +376,7 @@ def _subjects(
                         "costume_id": None,
                         "costume_label": None,
                         "costume_catalog_ref": None,
-                        "beat_ids": _beats_for_events(plan, requirement.source_event_ids),
+                        "beat_ids": page_beats_for_events(requirement.source_event_ids),
                         "absent_beat_ids": (),
                         "origin": "catalog",
                     }
@@ -390,7 +397,7 @@ def _subjects(
                         "costume_id": None,
                         "costume_label": None,
                         "costume_catalog_ref": None,
-                        "beat_ids": _beats_for_events(plan, requirement.source_event_ids),
+                        "beat_ids": page_beats_for_events(requirement.source_event_ids),
                         "absent_beat_ids": (),
                         "origin": "catalog",
                     }
@@ -407,7 +414,7 @@ def _subjects(
                 "costume_id": None,
                 "costume_label": None,
                 "costume_catalog_ref": None,
-                "beat_ids": _beats_for_events(plan, requirement.source_event_ids),
+                "beat_ids": page_beats_for_events(requirement.source_event_ids),
                 "absent_beat_ids": (),
                 "origin": "literal",
             }

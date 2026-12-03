@@ -173,6 +173,13 @@ _SCHEMA = (
         updated_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS revision_review_policy (
+        run_id TEXT NOT NULL PRIMARY KEY,
+        policy TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
 
 _REVIEW_TABLES = (
@@ -184,6 +191,7 @@ _REVIEW_TABLES = (
     "revision_review_attempt",
     "revision_review_accepted",
     "revision_review_generation",
+    "revision_review_policy",
 )
 
 _RUN_STATUSES = frozenset({"running", "interrupted", "completed", "rejected", "failed"})
@@ -335,6 +343,13 @@ class RevisionReviewRepository:
                         "INSERT INTO revision_review_schema (singleton, version) VALUES (1, ?)",
                         (REVIEW_SCHEMA_VERSION,),
                     )
+                else:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS revision_review_policy ("
+                        "run_id TEXT NOT NULL PRIMARY KEY, "
+                        "policy TEXT NOT NULL, "
+                        "updated_at TEXT NOT NULL)"
+                    )
                 connection.commit()
             except BaseException:
                 connection.rollback()
@@ -436,6 +451,54 @@ class RevisionReviewRepository:
             },
         )
         return self._run_from_row(row)
+
+    def set_policy(self, run_id: UUID, policy: str) -> str:
+        """Persist one review's render policy additively; never rewrite a digest."""
+
+        self.initialize()
+        with closing(self._connect(write=True)) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT policy FROM revision_review_policy WHERE run_id = ?",
+                    (str(run_id),),
+                ).fetchone()
+                if row is not None and str(row[0]) != policy:
+                    raise WorkflowConflictError("review render policy conflicts")
+                if row is None:
+                    connection.execute(
+                        "INSERT INTO revision_review_policy (run_id, policy, updated_at) "
+                        "VALUES (?, ?, ?)",
+                        (str(run_id), policy, _now()),
+                    )
+                connection.commit()
+            except sqlite3.Error:
+                connection.rollback()
+                raise StorageError("review render policy could not be stored") from None
+            except BaseException:
+                connection.rollback()
+                raise
+        return policy
+
+    def get_policy(self, run_id: UUID) -> str | None:
+        try:
+            connection = self._connect(write=False)
+        except NotFoundError:
+            return None
+        with closing(connection) as open_connection:
+            if self._schema_version(open_connection) is None:
+                return None
+            table = open_connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'revision_review_policy'"
+            ).fetchone()
+            if table is None:
+                return None
+            row = open_connection.execute(
+                "SELECT policy FROM revision_review_policy WHERE run_id = ?",
+                (str(run_id),),
+            ).fetchone()
+        return None if row is None else str(row[0])
 
     def store_baseline(self, run_id: UUID, data: bytes) -> str:
         """Persist the verified round-zero snapshot for restart materialization."""

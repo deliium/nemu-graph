@@ -31,6 +31,7 @@ from nemu_graph.logging import configure_logging
 from nemu_graph.settings import load_settings
 from nemu_graph.transport.workflow_runtime import (
     ApprovalResume,
+    BuildOptions,
     CancellationToken,
     ConceptRenderSourceV1,
     ConceptRenderTargetV1,
@@ -38,7 +39,9 @@ from nemu_graph.transport.workflow_runtime import (
     ContinueRun,
     DirectionRedirectOptions,
     DirectionStartOptions,
+    EditorPrepareOptions,
     PanelRenderTargetV1,
+    PlanOptions,
     RenderJobV1,
     RenderStartOptions,
     ReviewStatus,
@@ -48,11 +51,17 @@ from nemu_graph.transport.workflow_runtime import (
     VisualSelector,
     WorkflowStatus,
     WorkflowUsage,
+    bootstrap_catalog,
     build_continuity_run_inputs,
+    build_project,
+    export_accepted_pages,
     export_pages,
     export_structural_nemu,
+    initialize_project,
     local_api_openapi,
     open_workflow_service,
+    plan_chapter,
+    prepare_editor,
     publish_visual_context,
     read_concept_command,
     read_concept_media,
@@ -74,6 +83,7 @@ from nemu_graph.transport.workflow_runtime import (
     review_render,
     review_status,
     review_usage,
+    revise_project,
     serve_local_api,
     start_concept_workflow,
     start_panel_direction,
@@ -492,6 +502,152 @@ def _build_render_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
     media.add_argument("--media-id", required=True, metavar="SHA256")
 
 
+def _build_mvp_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    init = subparsers.add_parser(
+        "init",
+        help="initialize one durable project and empty chapter",
+    )
+    init.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    init.add_argument("--title", required=True, metavar="TEXT")
+    init.add_argument("--chapter-title", required=True, metavar="TEXT")
+    init.add_argument("--project-id", type=UUID, default=None, metavar="UUID")
+    init.add_argument("--chapter-id", type=UUID, default=None, metavar="UUID")
+
+    catalog = subparsers.add_parser(
+        "catalog",
+        help="inspect or bootstrap the optional Visual Bible catalog",
+    )
+    catalog_commands = catalog.add_subparsers(dest="catalog_command")
+    bootstrap = catalog_commands.add_parser(
+        "bootstrap",
+        help="publish the first authoring catalog as one exact child",
+    )
+    bootstrap.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    bootstrap.add_argument("--expected-head", type=UUID, required=True, metavar="UUID")
+    bootstrap.add_argument("--assets", required=True, metavar="scripts/PATH.json")
+
+    plan = subparsers.add_parser(
+        "plan",
+        help="plan one Markdown chapter into verified scenes, pages, and panels",
+    )
+    plan.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    plan.add_argument("--chapter-id", type=UUID, required=True, metavar="UUID")
+    plan.add_argument("--revision-id", type=UUID, required=True, metavar="UUID")
+    plan.add_argument("--run-id", type=UUID, required=True, metavar="UUID")
+    plan.add_argument("--script", required=True, metavar="PATH")
+    plan.add_argument("--story-only", action="store_true")
+    plan.add_argument("--continuity-input", default=None, metavar="PATH")
+    plan.add_argument("--visual-revision-id", type=UUID, default=None, metavar="UUID")
+    plan.add_argument(
+        "--scene-boundaries",
+        choices=("hybrid", "explicit"),
+        default="hybrid",
+    )
+    plan.add_argument(
+        "--scene-boundary-line",
+        type=int,
+        action="append",
+        default=None,
+        metavar="N",
+    )
+    plan.add_argument("--max-pages", type=int, default=12, metavar="N")
+    plan.add_argument("--env-file", type=Path, default=None, metavar="PATH")
+
+    build = subparsers.add_parser(
+        "build",
+        help="publish structural RTL pages or one optional visual draft",
+    )
+    build.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    build.add_argument("--mode", choices=("structural", "visual"), required=True)
+    build.add_argument("--direction-id", metavar="SHA256")
+    build.add_argument("--preset", choices=("manga", "compact"), default="manga")
+    build.add_argument("--structural-manifest-id", metavar="SHA256")
+    build.add_argument("--page", type=int, metavar="N")
+    build.add_argument("--panel-id", type=UUID, metavar="UUID")
+    build.add_argument("--draft-id", type=UUID, metavar="UUID")
+    build.add_argument("--recipe", default="baseline-v1", metavar="ID")
+    build.add_argument("--model", metavar="CHECKPOINT")
+    build.add_argument("--model-version", metavar="LABEL")
+    build.add_argument("--seed", type=int, metavar="N")
+    build.add_argument("--width", type=int, metavar="N")
+    build.add_argument("--height", type=int, metavar="N")
+    build.add_argument("--regenerate-from", type=UUID, metavar="UUID")
+    build.add_argument("--env-file", type=Path, default=None, metavar="PATH")
+    build.add_argument("--log-level", choices=_LOG_LEVELS, default="WARNING")
+
+    revise = subparsers.add_parser(
+        "revise",
+        help="start one exact panel revision review",
+    )
+    revise.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    revise.add_argument("--request-file", required=True, metavar="RELATIVE_JSON")
+    revise.add_argument("--env-file", type=Path, default=None, metavar="PATH")
+
+    review = subparsers.add_parser(
+        "review",
+        help="inspect, preview, decide, or render one revision review",
+    )
+    review_commands = review.add_subparsers(dest="review_command")
+    review_status_cmd = review_commands.add_parser("status")
+    review_status_cmd.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_status_cmd.add_argument("--run-id", type=UUID, required=True, metavar="UUID")
+    review_preview_cmd = review_commands.add_parser("preview")
+    review_preview_cmd.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_preview_cmd.add_argument("--run-id", type=UUID, required=True, metavar="UUID")
+    review_preview_cmd.add_argument("--candidate", type=UUID, required=True, metavar="UUID")
+    review_preview_cmd.add_argument("--member", default=None, metavar="ID")
+    review_decide_cmd = review_commands.add_parser("decide")
+    review_decide_cmd.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_decide_cmd.add_argument("--run-id", type=UUID, required=True, metavar="UUID")
+    review_decide_cmd.add_argument("--interrupt-id", required=True, metavar="ID")
+    review_decide_cmd.add_argument("--decision-file", required=True, metavar="RELATIVE_JSON")
+    review_decide_cmd.add_argument("--env-file", type=Path, default=None, metavar="PATH")
+    review_render_cmd = review_commands.add_parser("render")
+    review_render_cmd.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_render_cmd.add_argument("--run-id", type=UUID, required=True, metavar="UUID")
+    review_render_cmd.add_argument("--requirement", type=UUID, required=True, metavar="UUID")
+    review_render_cmd.add_argument("--env-file", type=Path, default=None, metavar="PATH")
+    review_usage_cmd = review_commands.add_parser("usage")
+    review_usage_cmd.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    review_usage_cmd.add_argument("--run-id", type=UUID, required=True, metavar="UUID")
+
+    export = subparsers.add_parser(
+        "export",
+        help="publish layered OpenRaster, PNG, and PDF page deliveries",
+    )
+    export.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    export.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
+    export.add_argument("--inputs", required=True, metavar="scripts/PATH.json")
+    export.add_argument("--page", type=int, default=None, metavar="N")
+    export.add_argument("--accepted-review-id", type=UUID, default=None, metavar="UUID")
+    export.add_argument("--accepted-manifest-sha256", default=None, metavar="SHA256")
+    export.add_argument("--log-level", choices=_LOG_LEVELS, default="WARNING")
+
+    resume = subparsers.add_parser(
+        "resume",
+        help="resume one existing workflow, review, or render run",
+    )
+    resume.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    resume.add_argument("--kind", choices=("workflow", "review", "render"), required=True)
+    resume.add_argument("--id", type=UUID, required=True, metavar="UUID")
+    resume.add_argument("--env-file", type=Path, default=None, metavar="PATH")
+    resume.add_argument("--script", default=None, metavar="PATH")
+    resume.add_argument("--continuity-input", default=None, metavar="PATH")
+
+    editor = subparsers.add_parser(
+        "editor",
+        help="prepare exact structural-to-creative editor bindings",
+    )
+    editor_commands = editor.add_subparsers(dest="editor_command")
+    prepare = editor_commands.add_parser("prepare")
+    prepare.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    prepare.add_argument("--expected-head", type=UUID, required=True, metavar="UUID")
+    prepare.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
+    prepare.add_argument("--export-id", required=True, metavar="SHA256")
+    prepare.add_argument("--bindings-out", required=True, metavar="RELATIVE_JSON")
+    prepare.add_argument("--presets", default=None, metavar="RELATIVE_JSON")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nemu",
@@ -549,6 +705,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _build_workflow_parser(subparsers)
     _build_render_parser(subparsers)
     _build_serve_parser(subparsers)
+    _build_mvp_parser(subparsers)
     return parser
 
 
@@ -818,9 +975,48 @@ def _emit_review_usage(usage: ReviewUsage) -> None:
                     {"effect_key": effect, "ordinal": ordinal, "error_code": code}
                     for effect, ordinal, code in stage.failed_attempts
                 ],
+                "dispatch_attempts": stage.provider_attempts,
+                "provider_attempts_completed": stage.provider_attempts,
+                "input_tokens_known": stage.observed_input_tokens,
+                "output_tokens_known": stage.observed_output_tokens,
+                "usage_missing_attempts": stage.unknown_usage_attempts,
+                "tokens_complete": None
+                not in (stage.observed_input_tokens, stage.observed_output_tokens),
+                "estimated_cost_usd": None,
+                "cache_hits": 0,
+                "cache_misses": 0,
+                "cache_hit_rate": None,
+                "replayed_units": stage.reused_units,
+                "timing_ms": {"stage": None, "provider": None, "cache_lookup": None},
             }
             for stage in usage.stages
         ],
+    }
+    payload["aggregate"] = {
+        "dispatch_attempts": sum(stage.provider_attempts for stage in usage.stages),
+        "provider_attempts_completed": sum(stage.provider_attempts for stage in usage.stages),
+        "input_tokens_known": (
+            None
+            if any(stage.observed_input_tokens is None for stage in usage.stages)
+            else sum(stage.observed_input_tokens or 0 for stage in usage.stages)
+        ),
+        "output_tokens_known": (
+            None
+            if any(stage.observed_output_tokens is None for stage in usage.stages)
+            else sum(stage.observed_output_tokens or 0 for stage in usage.stages)
+        ),
+        "usage_missing_attempts": sum(stage.unknown_usage_attempts for stage in usage.stages),
+        "tokens_complete": all(
+            None not in (stage.observed_input_tokens, stage.observed_output_tokens)
+            for stage in usage.stages
+        ),
+        "estimated_cost_usd": None,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "cache_hit_rate": None,
+        "replayed_units": sum(stage.reused_units for stage in usage.stages),
+        "reused_units": sum(stage.reused_units for stage in usage.stages),
+        "timing_ms": {"stage": None, "provider": None, "cache_lookup": None},
     }
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 
@@ -1533,11 +1729,315 @@ def _serve(args: argparse.Namespace) -> int:
         return 1
     print(f"NEMUGRAPH_API_PORT={port}", flush=True)
     print(f"NEMUGRAPH_API_TOKEN={token}", flush=True)
+    exit_code = {"value": 0}
+
+    def _stop(signum: int, frame: object) -> None:
+        del frame
+        exit_code["value"] = 130 if signum == signal.SIGINT else 0
+        raise KeyboardInterrupt
+
+    previous_int = signal.getsignal(signal.SIGINT)
+    previous_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
     try:
         server.serve_forever()  # type: ignore[attr-defined]
     except KeyboardInterrupt:
         server.shutdown()  # type: ignore[attr-defined]
+        return exit_code["value"]
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
+    return 0
+
+
+def _mvp_failure(error: NemuError, command: str) -> int:
+    configure_logging("INFO")
+    _LOGGER.warning(
+        "mvp command failed",
+        extra={
+            "event": "mvp_command_failed",
+            "command": command,
+            "error_code": error.code,
+        },
+    )
+    print(
+        json.dumps(
+            {"error_code": error.code, "message": error.message},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        file=sys.stderr,
+    )
+    return (
+        2
+        if error.code in _VALIDATION_CODES
+        or error.code
+        in {
+            "workflow_conflict",
+            "not_found",
+        }
+        else 1
+    )
+
+
+def _init_command(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    try:
+        result = initialize_project(
+            args.project_root,
+            title=args.title,
+            chapter_title=args.chapter_title,
+            project_id=args.project_id,
+            chapter_id=args.chapter_id,
+        )
+    except NemuError as error:
+        return _mvp_failure(error, "init")
+    print(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _catalog_command(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    if args.catalog_command is None:
         return 0
+    try:
+        result = bootstrap_catalog(
+            args.project_root,
+            expected_head=args.expected_head,
+            assets_path=args.assets,
+        )
+    except NemuError as error:
+        return _mvp_failure(error, "catalog-bootstrap")
+    print(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _plan_command(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    try:
+        result = plan_chapter(
+            args.project_root,
+            PlanOptions(
+                run_id=args.run_id,
+                chapter_id=args.chapter_id,
+                revision_id=args.revision_id,
+                script=args.script,
+                story_only=args.story_only,
+                continuity_input=args.continuity_input,
+                visual_revision_id=args.visual_revision_id,
+                scene_boundaries=args.scene_boundaries,
+                scene_boundary_lines=tuple(args.scene_boundary_line or ()),
+                max_pages=args.max_pages,
+            ),
+            env_file=args.env_file,
+        )
+    except NemuError as error:
+        return _mvp_failure(error, "plan")
+    print(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True))
+    return 0 if result.status in {"completed", "waiting"} else 2
+
+
+def _build_command(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    try:
+        payload = build_project(
+            args.project_root,
+            BuildOptions(
+                mode=args.mode,
+                direction_id=args.direction_id,
+                preset=args.preset,
+                structural_manifest_id=args.structural_manifest_id,
+                page=args.page,
+                panel_id=args.panel_id,
+                draft_id=args.draft_id,
+                recipe_id=args.recipe,
+                model=args.model,
+                model_version=args.model_version,
+                seed=args.seed,
+                width=args.width,
+                height=args.height,
+                regenerate_from=args.regenerate_from,
+            ),
+            env_file=args.env_file,
+        )
+    except NemuError as error:
+        return _mvp_failure(error, "build")
+    except ValueError:
+        return _mvp_failure(InvalidDataError("build request is invalid"), "build")
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    state = payload.get("state")
+    return 0 if state is None or state in {"published", "stale", "failed", "cancelled"} else 2
+
+
+def _revise_command(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    try:
+        status = revise_project(
+            args.project_root,
+            args.request_file,
+            env_file=args.env_file,
+        )
+    except NemuError as error:
+        return _mvp_failure(error, "revise")
+    _emit_review_status(status)
+    return 0 if status.status != "failed" else 2
+
+
+def _review_command_mvp(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    if args.review_command is None:
+        return 0
+    try:
+        if args.review_command == "status":
+            _emit_review_status(review_status(args.project_root, args.run_id))
+            return 0
+        if args.review_command == "usage":
+            _emit_review_usage(review_usage(args.project_root, args.run_id))
+            return 0
+        if args.review_command == "preview":
+            manifest, data, media_type = review_preview(
+                args.project_root,
+                args.run_id,
+                args.candidate,
+                args.member,
+            )
+            if args.member is not None:
+                sys.stdout.buffer.write(data)
+                return 0
+            payload = manifest.model_dump(mode="json")
+            payload["digest"] = hashlib.sha256(data).hexdigest()
+            payload["media_type"] = media_type
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return 0
+        if args.review_command == "decide":
+            status = review_decide(
+                args.project_root,
+                args.run_id,
+                args.interrupt_id,
+                args.decision_file,
+            )
+            _emit_review_status(status)
+            return 0 if status.status != "failed" else 2
+        if args.review_command == "render":
+            status = review_render(
+                args.project_root,
+                args.run_id,
+                args.requirement,
+                env_file=args.env_file,
+            )
+            _emit_review_status(status)
+            return 0 if status.status != "failed" else 2
+        raise InvalidDataError("review command is invalid")
+    except NemuError as error:
+        return _mvp_failure(error, "review")
+
+
+def _resume_command(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    try:
+        if args.kind == "workflow":
+            workflow_status = open_workflow_service(
+                args.project_root,
+                env_file=args.env_file,
+            ).resume(
+                args.id,
+                ContinueRun(),
+                script_path=args.script,
+                continuity_input_path=args.continuity_input,
+            )
+            _emit_status(workflow_status)
+            return 0 if workflow_status.status != "failed" else 2
+        if args.kind == "review":
+            if args.script is not None or args.continuity_input is not None:
+                raise InvalidDataError("review resume does not accept source selectors")
+            review_result = review_continue(args.project_root, args.id)
+            _emit_review_status(review_result)
+            return 0 if review_result.status != "failed" else 2
+        if args.kind == "render":
+            if args.script is not None or args.continuity_input is not None:
+                raise InvalidDataError("render resume does not accept source selectors")
+            result = render_resume(args.project_root, args.id, env_file=args.env_file)
+            print(json.dumps(_render_payload(result.job), ensure_ascii=False, sort_keys=True))
+            return 0 if result.job.state in {"published", "stale", "failed", "cancelled"} else 2
+        raise InvalidDataError("resume kind is invalid")
+    except NemuError as error:
+        return _mvp_failure(error, "resume")
+
+
+def _export_command(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
+    if args.page is not None and (type(args.page) is not int or args.page < 1):
+        return _page_export_failure(
+            PageExportError("invalid_data", "page export selector is invalid"),
+            args.log_level,
+        )
+    if (args.accepted_review_id is None) != (args.accepted_manifest_sha256 is None):
+        return _page_export_failure(
+            PageExportError("invalid_data", "accepted export selectors are incomplete"),
+            args.log_level,
+        )
+    try:
+        if args.accepted_review_id is not None:
+            assert args.accepted_manifest_sha256 is not None
+            result = export_accepted_pages(
+                args.project_root,
+                structural_manifest_id=args.structural_manifest_id,
+                inputs_path=args.inputs,
+                accepted_review_id=args.accepted_review_id,
+                accepted_manifest_sha256=args.accepted_manifest_sha256,
+                page_number=args.page,
+            )
+        else:
+            result = export_pages(
+                args.project_root,
+                structural_manifest_id=args.structural_manifest_id,
+                inputs_path=args.inputs,
+                page_number=args.page,
+            )
+    except PageExportError as error:
+        return _page_export_failure(error, args.log_level)
+    except NemuError as error:
+        return _page_export_failure(PageExportError(error.code, error.message), args.log_level)
+    except ValueError:
+        return _page_export_failure(
+            PageExportError("invalid_data", "page export request is invalid"),
+            args.log_level,
+        )
+    payload: dict[str, object] = {
+        "export_id": result.export_id,
+        "manifest_path": result.manifest_path,
+        "page_count": result.page_count,
+    }
+    if args.accepted_review_id is not None:
+        payload["accepted_review_id"] = str(args.accepted_review_id)
+        payload["accepted_manifest_sha256"] = args.accepted_manifest_sha256
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _editor_command(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    if args.editor_command is None:
+        return 0
+    if args.editor_command != "prepare":
+        print("editor: unknown command", file=sys.stderr)
+        return 2
+    try:
+        result = prepare_editor(
+            args.project_root,
+            EditorPrepareOptions(
+                expected_head=args.expected_head,
+                structural_manifest_id=args.structural_manifest_id,
+                export_id=args.export_id,
+                bindings_out=args.bindings_out,
+                presets_path=args.presets,
+            ),
+        )
+    except NemuError as error:
+        return _mvp_failure(error, "editor-prepare")
+    print(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True))
     return 0
 
 
@@ -1562,6 +2062,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _page_export(args)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "init":
+        return _init_command(args)
+    if args.command == "catalog":
+        return _catalog_command(args)
+    if args.command == "plan":
+        return _plan_command(args)
+    if args.command == "build":
+        return _build_command(args)
+    if args.command == "revise":
+        return _revise_command(args)
+    if args.command == "review":
+        return _review_command_mvp(args)
+    if args.command == "resume":
+        return _resume_command(args)
+    if args.command == "export":
+        return _export_command(args)
+    if args.command == "editor":
+        return _editor_command(args)
 
     parser.error(f"unknown command: {args.command}")
     return 2

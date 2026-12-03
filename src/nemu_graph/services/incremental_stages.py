@@ -124,6 +124,88 @@ def _member(member_id: str, kind: str, data: bytes) -> CandidateMemberV1:
     )
 
 
+def _delivery_selection(
+    *,
+    previous: PreparedCandidate | None,
+    snapshot: RevisionSnapshot,
+    requirement: GenerationRequirementV1 | None,
+    rendered_digest: str | None,
+) -> bytes | None:
+    """Pin the verified baseline plus accepted panel draft choices for export."""
+
+    baseline_export_id = next(
+        (item.split(":", 1)[1] for item in snapshot.pins if item.startswith("export:")),
+        None,
+    )
+    if baseline_export_id is None:
+        return None
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "baseline_export_id": baseline_export_id,
+        "baseline_structural_manifest_id": next(
+            (item.split(":", 1)[1] for item in snapshot.pins if item.startswith("structural:")),
+            None,
+        ),
+        "changed": [],
+    }
+    changed_entries: list[object] = []
+    if previous is not None and "delivery-selection" in previous.members:
+        try:
+            inherited = json.loads(previous.members["delivery-selection"])
+        except (TypeError, ValueError):
+            raise InvalidDataError("inherited delivery selection is invalid") from None
+        if isinstance(inherited, dict) and isinstance(inherited.get("changed"), list):
+            payload["baseline_export_id"] = inherited.get("baseline_export_id", baseline_export_id)
+            payload["baseline_structural_manifest_id"] = inherited.get(
+                "baseline_structural_manifest_id", payload["baseline_structural_manifest_id"]
+            )
+            changed_entries = list(inherited["changed"])
+    if requirement is not None and rendered_digest is not None:
+        try:
+            binding = json.loads(requirement.binding)
+        except (TypeError, ValueError):
+            raise InvalidDataError("render requirement binding is invalid") from None
+        if not isinstance(binding, dict):
+            raise InvalidDataError("render requirement binding is invalid")
+        panel_id = binding.get("panel_id")
+        page_number = binding.get("page_number")
+        if not isinstance(panel_id, str) or not isinstance(page_number, int):
+            raise InvalidDataError("render requirement scope is invalid")
+        page_id = next(
+            (
+                page.page_id
+                for page in snapshot.pages
+                if page.page_number == page_number
+                and any(panel.panel_id == panel_id for panel in page.panels)
+            ),
+            None,
+        )
+        if page_id is None:
+            raise InvalidDataError("render requirement page is not in the snapshot")
+        changed_entries = [
+            item
+            for item in changed_entries
+            if not (
+                isinstance(item, dict)
+                and item.get("page_id") == page_id
+                and item.get("panel_id") == panel_id
+            )
+        ]
+        changed_entries.append(
+            {
+                "page_id": page_id,
+                "panel_id": panel_id,
+                "requirement_id": str(requirement.requirement_id),
+                "draft_id": str(requirement.draft_id),
+                "render_manifest_id": None,
+                "media_id": rendered_digest,
+                "media_sha256": rendered_digest,
+            }
+        )
+    payload["changed"] = changed_entries
+    return _json_member(payload)
+
+
 class DeterministicReviewMaterializer:
     """Fixture-backed materializer that never calls a provider.
 
@@ -321,6 +403,15 @@ class DeterministicReviewMaterializer:
             member_id = f"overlay:{overlay.slot}"
             members[member_id] = data
             member_records.append(_member(member_id, "png", data))
+        delivery = _delivery_selection(
+            previous=previous,
+            snapshot=snapshot,
+            requirement=requirement,
+            rendered_digest=rendered_digest,
+        )
+        if delivery is not None:
+            members["delivery-selection"] = delivery
+            member_records.append(_member("delivery-selection", "json", delivery))
         manifest = CandidateManifestV1(
             candidate_id=candidate_id,
             run_id=run.run_id,

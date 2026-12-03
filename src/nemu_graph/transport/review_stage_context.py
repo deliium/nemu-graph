@@ -654,7 +654,10 @@ def rebuild_snapshot_after_layout(
 
 
 def build_review_render_executor(
-    project_root: Path, *, backend: object | None = None
+    project_root: Path,
+    *,
+    backend: object | None = None,
+    env_file: Path | None = None,
 ) -> RenderExecutor:
     """Dispatch one review requirement through the explicit v1-10 renderer."""
 
@@ -724,12 +727,14 @@ def build_review_render_executor(
             project_root,
             options,
             backend=backend,  # type: ignore[arg-type]
+            env_file=env_file,
         )
         if result.job.state != "published":
             result = render_resume(
                 project_root,
                 requirement.draft_id,
                 backend=backend,  # type: ignore[arg-type]
+                env_file=env_file,
             )
         if result.job.state != "published" or result.job.media_sha256 is None:
             raise WorkflowConflictError("review render did not publish media")
