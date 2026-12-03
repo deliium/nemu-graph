@@ -779,6 +779,60 @@ def plan_revision(
     )
 
 
+def scope_plan_to_panel(
+    plan: InvalidationPlan,
+    *,
+    page_id: str,
+    panel_id: str,
+) -> InvalidationPlan:
+    """Restrict one review plan to the target panel and its owning page.
+
+    A panel review must not claim unrelated generations or pages as required.
+    Nodes outside the target scope stay available as reused inventory.
+    """
+
+    page_scope = str(page_id)
+    panel_scope = str(panel_id)
+
+    def affected(node: NodeKey) -> bool:
+        if node.stage == "generation":
+            return node.scope_id == panel_scope
+        if node.stage in {"direction", "geometry", "lettering", "composition", "export"}:
+            return node.scope_id == page_scope
+        return False
+
+    always_required = tuple(
+        node
+        for node in plan.graph.nodes
+        if (node.stage == "generation" and node.scope_id == panel_scope)
+        or (node.stage in {"composition", "export"} and node.scope_id == page_scope)
+    )
+    required = tuple(
+        sorted(
+            {*(node for node in plan.required if affected(node)), *always_required},
+            key=_node_sort_key,
+        )
+    )
+    removed = tuple(node for node in plan.removed if affected(node))
+    added = tuple(node for node in plan.added if affected(node))
+    reused = tuple(
+        sorted(
+            set(plan.reused) | (set(plan.graph.nodes) - set(required) - set(removed) - set(added)),
+            key=_node_sort_key,
+        )
+    )
+    retained = set(required) | set(reused) | set(removed) | set(added)
+    reasons = {node: reason for node, reason in plan.reasons.items() if node in retained}
+    return InvalidationPlan(
+        graph=plan.graph,
+        required=required,
+        reused=reused,
+        added=added,
+        removed=removed,
+        reasons=reasons,
+    )
+
+
 def _replace_page(snapshot: RevisionSnapshot, page: PageState) -> RevisionSnapshot:
     pages = tuple(page if item.page_id == page.page_id else item for item in snapshot.pages)
     return replace(
@@ -1035,6 +1089,7 @@ __all__ = [
     "content_key",
     "node_label",
     "plan_revision",
+    "scope_plan_to_panel",
     "snapshot_from_payload",
     "snapshot_payload",
 ]

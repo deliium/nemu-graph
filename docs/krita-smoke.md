@@ -70,6 +70,8 @@ Run `plugins/krita/tests/host_probe.py` in the target build's Scripter.
 - [ ] Connect with a bad token: `unauthorized`, no project data.
 - [ ] Connect with the printed token: status `connected`.
 - [ ] Read-only Core omits `editor_commands` and disables write buttons.
+- [ ] Select the local workspace root; a root with another `project_id` is
+      rejected and leaves sync/save disabled.
 
 ## 3. Loopback and artifacts
 
@@ -95,6 +97,8 @@ Run `plugins/krita/tests/host_probe.py` in the target build's Scripter.
 
 ## 5. Sync and conflicts
 
+- [ ] Save As outside `krita/`, through a symlink, or onto an existing file is
+      rejected; Core receives only `krita/<name>.kra`.
 - [ ] Paint a sentinel pixel on an artist layer; **Sync page** publishes a new
       artist revision and the sentinel stays byte-for-byte.
 - [ ] Reopen the new head and confirm the page mapping.

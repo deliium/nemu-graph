@@ -143,6 +143,7 @@ _SCHEMA = (
         credit_consumed INTEGER NOT NULL,
         input_tokens INTEGER,
         output_tokens INTEGER,
+        latency_ms INTEGER,
         error_code TEXT,
         created_at TEXT NOT NULL,
         PRIMARY KEY (run_id, round_index, effect_key, ordinal)
@@ -350,6 +351,16 @@ class RevisionReviewRepository:
                         "policy TEXT NOT NULL, "
                         "updated_at TEXT NOT NULL)"
                     )
+                    columns = {
+                        str(row[1])
+                        for row in connection.execute(
+                            "PRAGMA table_info(revision_review_attempt)"
+                        ).fetchall()
+                    }
+                    if "latency_ms" not in columns:
+                        connection.execute(
+                            "ALTER TABLE revision_review_attempt ADD COLUMN latency_ms INTEGER"
+                        )
                 connection.commit()
             except BaseException:
                 connection.rollback()
@@ -1272,21 +1283,25 @@ class RevisionReviewRepository:
         state: str,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        latency_ms: int | None = None,
         error_code: str | None = None,
     ) -> AttemptRecordV1:
         if state not in {"completed", "failed", "ambiguous"}:
             raise InvalidDataError("review attempt state is unsupported")
+        if latency_ms is not None and (type(latency_ms) is not int or latency_ms < 0):
+            raise InvalidDataError("review attempt latency is invalid")
         with closing(self._connect(write=True)) as connection:
             try:
                 connection.execute("BEGIN IMMEDIATE")
                 updated = connection.execute(
                     "UPDATE revision_review_attempt SET state = ?, input_tokens = ?, "
-                    "output_tokens = ?, error_code = ? WHERE run_id = ? AND round_index = ? "
-                    "AND effect_key = ? AND ordinal = ?",
+                    "output_tokens = ?, latency_ms = ?, error_code = ? WHERE run_id = ? "
+                    "AND round_index = ? AND effect_key = ? AND ordinal = ?",
                     (
                         state,
                         input_tokens,
                         output_tokens,
+                        latency_ms,
                         error_code,
                         str(run_id),
                         round,
@@ -1476,6 +1491,11 @@ class RevisionReviewRepository:
             credit_consumed=bool(row["credit_consumed"]),
             input_tokens=None if row["input_tokens"] is None else int(row["input_tokens"]),
             output_tokens=None if row["output_tokens"] is None else int(row["output_tokens"]),
+            latency_ms=(
+                None
+                if "latency_ms" not in row.keys() or row["latency_ms"] is None
+                else int(row["latency_ms"])
+            ),
             error_code=None if row["error_code"] is None else str(row["error_code"]),
         )
 

@@ -142,9 +142,11 @@ def test_continue_recovers_a_journaled_decision_without_duplicate_effect(
 def test_missing_checkpoint_after_progress_fails_closed(tmp_path) -> None:
     fixture = make_review_fixture(tmp_path)
     service, _, request, _ = _setup(fixture)
-    (fixture.workspace.root / ".nemu" / "review-checkpoints.sqlite3").unlink()
+    checkpoint = fixture.workspace.root / ".nemu" / "review-checkpoints.sqlite3"
+    checkpoint.unlink()
     with pytest.raises(StorageError):
         service.status(request.run_id)
+    assert not checkpoint.exists()
 
 
 def test_generic_decision_cannot_replace_native_concept_authority(tmp_path) -> None:

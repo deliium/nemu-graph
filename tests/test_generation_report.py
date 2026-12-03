@@ -202,3 +202,22 @@ def test_fresh_offline_binding_is_distinct_from_historical_absence() -> None:
     report = build_usage_report(RUN_ID, offline, (), (), input_ceiling=4096, output_ceiling=1024)
     assert report.generation_mode == "offline"
     assert [row.disposition for row in report.stages] == ["offline", "offline", "offline"]
+
+
+def test_aggregate_timing_includes_provider_and_cache_lookup() -> None:
+    from nemu_graph.services.workflow_runs import StageUsage, WorkflowUsage
+
+    stage = StageUsage(
+        stage="script_parse",
+        disposition="generated",
+        cache_hit=False,
+        cache_lookup_ms=3,
+        attempts_count=1,
+        elapsed_ms=11,
+    )
+    payload = WorkflowUsage(run_id=RUN_ID, generation_mode="structured", stages=(stage,)).to_dict()
+    assert payload["aggregate"]["timing_ms"] == {
+        "stage": 11,
+        "provider": 11,
+        "cache_lookup": 3,
+    }

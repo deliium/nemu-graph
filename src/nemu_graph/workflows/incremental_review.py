@@ -88,13 +88,18 @@ class _ReviewNodes:
 
     def _previous(self, round: int) -> PreparedCandidate | None:
         if round == 0:
-            return None
-        prior = self.store.get_round(self.run.run_id, round - 1)
-        if prior is None:
-            raise StorageError("review predecessor round is missing")
-        candidate = self.store.get_candidate(prior.candidate_id)
-        if candidate is None:
-            raise StorageError("review predecessor candidate is missing")
+            if self.run.accepted_parent is None:
+                return None
+            candidate = self.store.get_candidate(self.run.accepted_parent)
+            if candidate is None:
+                raise StorageError("accepted review predecessor candidate is missing")
+        else:
+            prior = self.store.get_round(self.run.run_id, round - 1)
+            if prior is None:
+                raise StorageError("review predecessor round is missing")
+            candidate = self.store.get_candidate(prior.candidate_id)
+            if candidate is None:
+                raise StorageError("review predecessor candidate is missing")
         manifest, _ = candidate
         members = {
             member.member_id: self.store.read_member(manifest.candidate_id, member.member_id)

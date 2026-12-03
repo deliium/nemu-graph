@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
@@ -21,7 +20,7 @@ import httpx
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from nemu_graph.composition.structural_svg import render_structural_svg
-from nemu_graph.domain.concept_png import concept_png_dimensions
+from nemu_graph.domain.concept_png import MAX_CONCEPT_PNG_BYTES, concept_png_dimensions
 from nemu_graph.domain.concepts import (
     CandidatePackageV1,
     ConceptFixtureRepliesV1,
@@ -106,6 +105,11 @@ from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.layout.structural_input import project_structural_inputs
 from nemu_graph.layout.structural_layout import layout_page, validate_layout
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+from nemu_graph.repositories.mvp_inputs import read_owned_bytes
+from nemu_graph.repositories.review_checkpoints import (
+    open_review_checkpoint_connection,
+    review_checkpoint_exists,
+)
 from nemu_graph.repositories.review_invocation import review_invocation_gate
 from nemu_graph.repositories.revision_review_inputs import (
     read_review_decision,
@@ -121,7 +125,7 @@ from nemu_graph.repositories.script_inputs import (
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
-from nemu_graph.repositories.workspace import Workspace, owned_path
+from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.services.concept_media import (
     FixtureConceptMedia,
     concept_reference_package,
@@ -2720,30 +2724,22 @@ def open_review_service(
 
     workspace = Workspace(project_root)
     store = RevisionReviewRepository(workspace)
-    checkpoints = owned_path(workspace.root, ".nemu/review-checkpoints.sqlite3")
 
     @contextmanager
-    def open_checkpointer() -> Iterator[object]:
-        try:
-            connection = sqlite3.connect(checkpoints, check_same_thread=False)
-            connection.row_factory = sqlite3.Row
-        except sqlite3.Error:
-            raise StorageError("review checkpoint storage could not be opened") from None
-        try:
+    def open_checkpointer(create: bool) -> Iterator[object]:
+        with open_review_checkpoint_connection(workspace.root, create=create) as connection:
             yield make_checkpointer(connection)
-        finally:
-            connection.close()
 
     def overlay_loader(edit: object) -> bytes:
         if not isinstance(edit, ArtistPaintEditV1):
             raise InvalidDataError("review overlay edit is invalid")
-        path = owned_path(workspace.root, edit.png_path)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            raise NotFoundError("review overlay file not found") from None
-        except OSError:
-            raise StorageError("review overlay file could not be read") from None
+        data = read_owned_bytes(
+            workspace,
+            edit.png_path,
+            max_bytes=MAX_CONCEPT_PNG_BYTES,
+            missing_message="review overlay file not found",
+            invalid_message="review overlay file could not be read",
+        )
         if hashlib.sha256(data).hexdigest() != edit.png_sha256:
             raise InvalidDataError("review overlay digest does not match")
         return data
@@ -2775,6 +2771,7 @@ def open_review_service(
         preview_loader=preview_loader,
         allow_fixture_render=allow_fixture_render,
         render_executor=render_executor,
+        checkpoint_exists=lambda: review_checkpoint_exists(workspace.root),
     )
 
 

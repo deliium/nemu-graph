@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -843,6 +844,11 @@ def build_scoped_stage_executor(
                         node_scope=str(page.page_number),
                     )
 
+                started = time.perf_counter()
+
+                def _latency_ms(_started: float = started) -> int:
+                    return max(0, int((time.perf_counter() - _started) * 1000))
+
                 def record_result(
                     result: object,
                     *,
@@ -860,6 +866,7 @@ def build_scoped_stage_executor(
                         state="completed",
                         input_tokens=getattr(usage, "input_tokens", None),
                         output_tokens=getattr(usage, "output_tokens", None),
+                        latency_ms=_latency_ms(),
                     )
 
                 try:
@@ -879,6 +886,7 @@ def build_scoped_stage_executor(
                             effect_key=effect_key,
                             ordinal=attempt.ordinal,
                             state="failed",
+                            latency_ms=_latency_ms(),
                             error_code="provider_error",
                         )
                     raise

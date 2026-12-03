@@ -27,6 +27,7 @@ from nemu_graph.errors import (
     RevisionConflictError,
     WorkflowConflictError,
 )
+from nemu_graph.repositories.concept_media_inputs import publish_concept_media_input
 from nemu_graph.repositories.editor_bindings import EditorBindingsRepository
 from nemu_graph.repositories.editor_sync import (
     artist_sync_revision_id,
@@ -41,7 +42,7 @@ from nemu_graph.repositories.local_api_requests import (
 from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
-from nemu_graph.repositories.workspace import Workspace, owned_path
+from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.transport.local_api_models import (
     CommandV1,
     ConceptDecisionCommandV1,
@@ -571,44 +572,38 @@ class LocalApiCommands:
         manifest_bytes = json.dumps(
             manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
-        relative = f"visual_bible/inputs/{command.command_id}-media.json"
-        try:
-            path = owned_path(self._workspace.root, relative)
-        except InvalidDataError:
-            raise InvalidDataError("concept snapshot path is invalid") from None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            path.write_bytes(manifest_bytes)
-            from nemu_graph.transport.workflow_runtime import (
-                ConceptStartOptions,
-                open_workflow_service,
-                start_concept_workflow,
-            )
+        published = publish_concept_media_input(
+            self._workspace,
+            command.command_id,
+            manifest_bytes,
+        )
+        from nemu_graph.transport.workflow_runtime import (
+            ConceptStartOptions,
+            open_workflow_service,
+            start_concept_workflow,
+        )
 
-            options = ConceptStartOptions(
-                command.run_id,
-                self._reads.project_id,
-                command.chapter_id,
-                command.expected_head,
-                preset.story_plan_id,
-                preset.planner,
-                "artist",
-                concept_input=preset.concept_input_path,
-                fixture_replies=preset.fixture_replies_path,
-                media_input=relative,
-                retry_budget=preset.retry_budget,
-                expected_media_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
-            )
-            status = start_concept_workflow(self._root, options, open_workflow_service(self._root))
-        finally:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        options = ConceptStartOptions(
+            command.run_id,
+            self._reads.project_id,
+            command.chapter_id,
+            command.expected_head,
+            preset.story_plan_id,
+            preset.planner,
+            "artist",
+            concept_input=preset.concept_input_path,
+            fixture_replies=preset.fixture_replies_path,
+            media_input=published.relative,
+            retry_budget=preset.retry_budget,
+            expected_media_sha256=published.sha256,
+        )
+        status = start_concept_workflow(self._root, options, open_workflow_service(self._root))
         return {
             "run_id": str(command.run_id),
             "snapshot_id": str(receipts[0][1].snapshot_id),
-            "media_input": relative,
+            "media_input": published.relative,
+            "media_sha256": published.sha256,
+            "media_input_reused": published.reused,
             "status": getattr(status, "status", "started"),
             "round": command.round,
         }

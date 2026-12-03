@@ -20,6 +20,7 @@ from nemu_graph.domain.render_drafts import RenderJobV1
 from nemu_graph.errors import InvalidDataError, PageExportError
 from nemu_graph.repositories.page_export_inputs import PageExportInputRepository
 from nemu_graph.repositories.page_exports import PageExportRepository
+from nemu_graph.repositories.project_state_gate import project_state_write_gate
 from nemu_graph.repositories.render_artifacts import FilesystemRenderArtifactStore
 from nemu_graph.repositories.render_jobs import SQLiteRenderJobStore
 from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
@@ -322,6 +323,21 @@ def _request_from_baseline(
     return PageExportRequestV1(font=caller.font, pages=tuple(rows))
 
 
+def _require_accepted_pointer(
+    reviews: RevisionReviewRepository,
+    chapter_id: UUID,
+    accepted_review_id: UUID,
+    accepted_manifest_sha256: str,
+) -> None:
+    current = reviews.accepted(chapter_id)
+    if (
+        current is None
+        or current.revision_id != accepted_review_id
+        or current.manifest_digest != accepted_manifest_sha256
+    ):
+        raise _accepted_fail("workflow_conflict", "accepted review pointer changed")
+
+
 def export_accepted_pages(
     project_root: Path,
     *,
@@ -393,6 +409,13 @@ def export_accepted_pages(
         structural_manifest_id=structural_manifest_id,
         request=request,
         page_number=page_number,
+        before_publish=lambda: _require_accepted_pointer(
+            reviews,
+            structural.chapter_id,
+            accepted_review_id,
+            accepted_manifest_sha256,
+        ),
+        publish_gate=lambda: project_state_write_gate(workspace),
     )
 
 

@@ -218,3 +218,124 @@ def test_plan_story_only_then_full_and_repeat(tmp_path: Path) -> None:
     document = json.loads(evidence.read_text(encoding="utf-8"))
     assert document["story_plan_id"] == story.story_plan_id
     assert document["facts"] == []
+
+
+def test_approved_concept_reuses_story_and_continuity_for_direction(tmp_path: Path) -> None:
+    import shutil
+
+    from nemu_graph.domain.concepts import ConceptReviewCommandV1
+    from nemu_graph.domain.values import VersionRef
+    from nemu_graph.domain.visual_bible import VisualBible
+    from nemu_graph.transport.workflow_runtime import (
+        ConceptStartOptions,
+        open_workflow_service,
+        read_concept_package,
+        start_concept_workflow,
+    )
+
+    root = tmp_path / "project"
+    init = mvp_support.init_project(root)
+    catalog = support.visual_bible_catalog()
+    visual = VisualBible(
+        characters=catalog.characters,
+        appearances=catalog.appearances,
+        locations=catalog.locations,
+    )
+    manifest = AssetManifest(
+        schema_version=1,
+        project_id=init["project_id"],  # type: ignore[arg-type]
+        revision_id=init["head_revision_id"],  # type: ignore[arg-type]
+        visual_bible=visual,
+    )
+    relative = _write_assets(root, manifest)
+    code, bootstrap, stderr = mvp_support.run_cli(
+        "catalog",
+        "bootstrap",
+        "--project-root",
+        str(root),
+        "--expected-head",
+        init["head_revision_id"],
+        "--assets",
+        relative,
+    )
+    assert code == 0, stderr
+    assert isinstance(bootstrap, dict)
+    catalog_revision = UUID(str(bootstrap["head_revision_id"]))
+
+    run_id = uuid4()
+    first = mvp_support.plan_fixture(root, init, run_id=run_id, revision_id=catalog_revision)
+    assert first.status == "completed"
+    assert first.direction_id is not None
+    from nemu_graph.transport.workflow_runtime import read_story_plan
+
+    plan = read_story_plan(root, run_id=run_id).plan
+    requirement_index, requirement = next(
+        (index, item)
+        for index, item in enumerate(plan.visual_requirements)
+        if item.catalog_ref is None
+    )
+
+    fixtures = Path(__file__).parent / "fixtures" / "visual_bible" / "v1"
+    target = root / "visual_bible"
+    shutil.copytree(fixtures / "inputs", target / "inputs")
+    shutil.copytree(fixtures / "media", target / "media")
+    for name in ("costume", "location", "prop", "style"):
+        path = target / "inputs" / f"{name}.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw["story_plan_id"] = first.story_plan_id
+        if name == "costume":
+            raw["requirement_bindings"] = [
+                {
+                    "requirement_index": requirement_index,
+                    "event_ids": list(requirement.source_event_ids),
+                }
+            ]
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+    concept_run = uuid4()
+    options = ConceptStartOptions(
+        concept_run,
+        UUID(init["project_id"]),
+        UUID(init["chapter_id"]),
+        catalog_revision,
+        first.story_plan_id,
+        "fixture",
+        "fixture",
+        concept_input="visual_bible/inputs/costume.json",
+        fixture_replies="visual_bible/inputs/costume-replies.json",
+    )
+    service = open_workflow_service(root)
+    status = start_concept_workflow(root, options, service)
+    assert status.status == "interrupted"
+    prompt = status.concept_review
+    assert prompt is not None
+    contents = read_concept_package(root, concept_run)
+    candidate = VersionRef.model_validate(contents["candidates"][0]["ref"])
+    decision = service.concept_decide(
+        concept_run,
+        prompt.interrupt_id,
+        ConceptReviewCommandV1(
+            decision_id=uuid4(),
+            review_id=prompt.review_id,
+            expected_head=prompt.expected_head,
+            expected_entry=prompt.expected_entry,
+            candidate=candidate,
+            action="approve",
+            reviewer_id=uuid4(),
+        ),
+    )
+    assert decision.outcome == "applied"
+    assert decision.revision_id is not None
+
+    rebounded = mvp_support.plan_fixture(
+        root,
+        init,
+        run_id=run_id,
+        revision_id=catalog_revision,
+        visual_revision_id=decision.revision_id,
+    )
+    assert rebounded.status == "completed"
+    assert rebounded.story_plan_id == first.story_plan_id
+    assert rebounded.continuity_id == first.continuity_id
+    assert rebounded.continuity_run_id == first.continuity_run_id
+    assert rebounded.direction_id != first.direction_id

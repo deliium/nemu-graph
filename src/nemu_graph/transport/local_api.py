@@ -68,6 +68,7 @@ class ApiResponse:
 @dataclass(slots=True)
 class _Route:
     method: str
+    template: str
     pattern: re.Pattern[str]
     handler: Callable[[re.Match[str], dict[str, list[str]]], ApiResponse]
     query_keys: frozenset[str] = frozenset()
@@ -114,11 +115,22 @@ class LocalApiApp:
     def commands(self) -> LocalApiCommands:
         return self._commands
 
+    @property
+    def route_templates(self) -> frozenset[tuple[str, str]]:
+        """Return the exact method/template inventory used by the OpenAPI gate."""
+
+        return frozenset((route.method, route.template) for route in self._routes)
+
     def acquire_execution_lock(self) -> object:
         return acquire_execution_lock(Workspace(self._root))
 
     def release_execution_lock(self, handle: object) -> None:
         release_execution_lock(handle)
+
+    def begin_drain(self) -> None:
+        """Stop admitting work while keeping a reachable draining health state."""
+
+        self._shutdown.set()
 
     def close(self) -> None:
         self._shutdown.set()
@@ -235,44 +247,64 @@ class LocalApiApp:
         page = rev + r"/pages/(?P<page_id>" + _UUID_PATTERN + r")"
         panel = page + r"/panels/(?P<panel_id>" + _UUID_PATTERN + r")"
         c = p + r"/editor-commands"
+        project = "/v1/projects/{project_id}"
+        revision = project + "/revisions/{revision_id}"
+        page_template = revision + "/pages/{page_id}"
+        panel_template = page_template + "/panels/{panel_id}"
         routes: list[_Route] = [
-            _Route("GET", re.compile(r"/v1/health"), self._health),
-            _Route("GET", re.compile(r"/v1/capabilities"), self._capabilities),
-            _Route("GET", re.compile(r"/v1/openapi.json"), self._openapi),
-            _Route("GET", re.compile(r"/v1/projects"), self._projects),
-            _Route("GET", re.compile(p), self._project),
+            _Route("GET", "/v1/health", re.compile(r"/v1/health"), self._health),
+            _Route("GET", "/v1/capabilities", re.compile(r"/v1/capabilities"), self._capabilities),
+            _Route("GET", "/v1/openapi.json", re.compile(r"/v1/openapi.json"), self._openapi),
+            _Route("GET", "/v1/projects", re.compile(r"/v1/projects"), self._projects),
+            _Route("GET", project, re.compile(p), self._project),
             _Route(
                 "GET",
+                revision + "/pages",
                 re.compile(rev + r"/pages"),
                 self._pages,
                 frozenset({"offset", "limit"}),
             ),
-            _Route("GET", re.compile(page), self._page),
-            _Route("GET", re.compile(page + r"/panels"), self._panels),
-            _Route("GET", re.compile(panel), self._panel),
-            _Route("GET", re.compile(rev + r"/visual-bible"), self._visual_bible),
+            _Route("GET", page_template, re.compile(page), self._page),
             _Route(
                 "GET",
+                page_template + "/panels",
+                re.compile(page + r"/panels"),
+                self._panels,
+            ),
+            _Route("GET", panel_template, re.compile(panel), self._panel),
+            _Route(
+                "GET",
+                revision + "/visual-bible",
+                re.compile(rev + r"/visual-bible"),
+                self._visual_bible,
+            ),
+            _Route(
+                "GET",
+                revision + "/visual-bible/media/{blob_id}",
                 re.compile(rev + r"/visual-bible/media/(?P<blob_id>" + _UUID_PATTERN + r")"),
                 self._visual_bible_media,
             ),
             _Route(
                 "GET",
+                revision + "/layered-artifacts",
                 re.compile(rev + r"/layered-artifacts"),
                 self._layered_artifacts,
             ),
             _Route(
                 "GET",
+                revision + "/layered-artifacts/{artifact_id}",
                 re.compile(rev + r"/layered-artifacts/(?P<artifact_id>" + _UUID_PATTERN + r")"),
                 self._layered_artifact,
             ),
             _Route(
                 "GET",
+                project + "/exports/{export_id}",
                 re.compile(p + r"/exports/(?P<export_id>" + _SHA_PATTERN + r")"),
                 self._export,
             ),
             _Route(
                 "GET",
+                project + "/exports/{export_id}/pages/{page_id}/members/{kind}",
                 re.compile(
                     p
                     + r"/exports/(?P<export_id>"
@@ -285,12 +317,14 @@ class LocalApiApp:
             ),
             _Route(
                 "GET",
+                project + "/concept-runs",
                 re.compile(p + r"/concept-runs"),
                 self._concept_runs,
                 frozenset({"chapter_id"}),
             ),
             _Route(
                 "GET",
+                project + "/concept-runs/{run_id}/rounds/{round}",
                 re.compile(
                     p + r"/concept-runs/(?P<run_id>" + _UUID_PATTERN + r")/rounds/(?P<round>[0-2])"
                 ),
@@ -298,6 +332,7 @@ class LocalApiApp:
             ),
             _Route(
                 "GET",
+                project + "/concept-runs/{run_id}/rounds/{round}/media/{asset_id}/{version}",
                 re.compile(
                     p
                     + r"/concept-runs/(?P<run_id>"
@@ -310,22 +345,26 @@ class LocalApiApp:
             ),
             _Route(
                 "GET",
+                project + "/review-runs",
                 re.compile(p + r"/review-runs"),
                 self._review_runs,
                 frozenset({"chapter_id"}),
             ),
             _Route(
                 "GET",
+                project + "/review-runs/{run_id}",
                 re.compile(p + r"/review-runs/(?P<run_id>" + _UUID_PATTERN + r")"),
                 self._review_run,
             ),
             _Route(
                 "GET",
+                panel_template + "/variants",
                 re.compile(panel + r"/variants"),
                 self._variants,
             ),
             _Route(
                 "GET",
+                project + "/render-drafts/{draft_id}/members/{media_id}",
                 re.compile(
                     p
                     + r"/render-drafts/(?P<draft_id>"
@@ -340,25 +379,34 @@ class LocalApiApp:
         if self._commands_enabled:
             routes.extend(
                 [
-                    _Route("POST", re.compile(c + r"/jobs"), self._reserve_job),
                     _Route(
                         "POST",
+                        project + "/editor-commands/jobs",
+                        re.compile(c + r"/jobs"),
+                        self._reserve_job,
+                    ),
+                    _Route(
+                        "POST",
+                        project + "/editor-commands/jobs/{command_id}/execute",
                         re.compile(c + r"/jobs/(?P<command_id>" + _UUID_PATTERN + r")/execute"),
                         self._execute_job,
                     ),
                     _Route(
                         "GET",
+                        project + "/editor-commands/jobs/{command_id}",
                         re.compile(c + r"/jobs/(?P<command_id>" + _UUID_PATTERN + r")"),
                         self._job_status,
                     ),
                     _Route(
                         "GET",
+                        project + "/editor-commands/jobs",
                         re.compile(c + r"/jobs"),
                         self._jobs,
                         frozenset({"limit", "cursor"}),
                     ),
                     _Route(
                         "PUT",
+                        project + "/editor-commands/concept-snapshots/{snapshot_id}",
                         re.compile(
                             c + r"/concept-snapshots/(?P<snapshot_id>" + _UUID_PATTERN + r")"
                         ),
@@ -373,6 +421,8 @@ class LocalApiApp:
 
     def _health(self, match: re.Match[str], query: dict[str, list[str]]) -> ApiResponse:
         del match, query
+        if self._shutdown.is_set():
+            return _json({"error": {"code": "service_unavailable"}}, status=503)
         return _json({"status": "ready", "api_major": API_VERSION})
 
     def _capabilities(self, match: re.Match[str], query: dict[str, list[str]]) -> ApiResponse:
@@ -709,6 +759,7 @@ class LocalApiServer:
             )
 
     def shutdown(self) -> None:
+        self._app.begin_drain()
         self._server.shutdown()
         self._release_lock()
 
@@ -813,6 +864,35 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
             payload["content"] = {"application/json": {"schema": schema}}
         return payload
 
+    def path_parameter(name: str, format: str = "uuid") -> dict[str, object]:
+        return {
+            "name": name,
+            "in": "path",
+            "required": True,
+            "schema": {"type": "string", "format": format},
+        }
+
+    def query_parameter(
+        name: str, type_: str = "uuid", *, minimum: int | None = None
+    ) -> dict[str, object]:
+        schema: dict[str, object] = {"type": type_}
+        if type_ == "uuid":
+            schema["format"] = "uuid"
+        if minimum is not None:
+            schema["minimum"] = minimum
+        return {"name": name, "in": "query", "required": False, "schema": schema}
+
+    def binary_response(description: str, media_type: str) -> dict[str, object]:
+        return {
+            "description": description,
+            "headers": {
+                "X-Content-SHA256": {
+                    "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                }
+            },
+            "content": {media_type: {"schema": {"type": "string", "format": "binary"}}},
+        }
+
     error = ref("ErrorEnvelopeV1")
     paths: dict[str, object] = {
         "/v1/health": {
@@ -843,46 +923,232 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
         "/v1/projects": {
             "get": {
                 "operationId": "listProjects",
-                "responses": {
-                    "200": response("Projects", ref("ProjectListV1")),
-                },
+                "responses": {"200": response("Projects", ref("ProjectListV1"))},
             }
         },
         "/v1/projects/{project_id}": {
             "get": {
                 "operationId": "project",
-                "parameters": [
-                    {
-                        "name": "project_id",
-                        "in": "path",
-                        "required": True,
-                        "schema": {"type": "string", "format": "uuid"},
-                    }
-                ],
+                "parameters": [path_parameter("project_id")],
                 "responses": {"200": response("Project", ref("ProjectSummaryV1"))},
             }
         },
         "/v1/projects/{project_id}/revisions/{revision_id}/pages": {
             "get": {
                 "operationId": "listPages",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    query_parameter("offset", "integer", minimum=0),
+                    query_parameter("limit", "integer", minimum=1),
+                ],
                 "responses": {"200": response("Pages", ref("PageListV1"))},
             }
         },
         "/v1/projects/{project_id}/revisions/{revision_id}/pages/{page_id}": {
             "get": {
                 "operationId": "page",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    path_parameter("page_id"),
+                ],
                 "responses": {"200": response("Page", ref("PageViewV1"))},
             }
         },
         "/v1/projects/{project_id}/revisions/{revision_id}/pages/{page_id}/panels": {
             "get": {
                 "operationId": "listPanels",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    path_parameter("page_id"),
+                ],
                 "responses": {"200": response("Panels", ref("PanelListV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/revisions/{revision_id}/pages/{page_id}/panels/{panel_id}": {
+            "get": {
+                "operationId": "panel",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    path_parameter("page_id"),
+                    path_parameter("panel_id"),
+                ],
+                "responses": {"200": response("Panel", ref("PanelViewV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/revisions/{revision_id}/pages/{page_id}/panels/{panel_id}/variants": {
+            "get": {
+                "operationId": "listVariants",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    path_parameter("page_id"),
+                    path_parameter("panel_id"),
+                ],
+                "responses": {"200": response("Variants", ref("VariantListV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/revisions/{revision_id}/visual-bible": {
+            "get": {
+                "operationId": "visualBible",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                ],
+                "responses": {"200": response("Visual Bible", ref("VisualBibleViewV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/revisions/{revision_id}/visual-bible/media/{blob_id}": {
+            "get": {
+                "operationId": "visualBibleMedia",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    path_parameter("blob_id"),
+                ],
+                "responses": {"200": binary_response("Verified media", "image/png")},
+            }
+        },
+        "/v1/projects/{project_id}/revisions/{revision_id}/layered-artifacts": {
+            "get": {
+                "operationId": "listLayeredArtifacts",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                ],
+                "responses": {"200": response("Layered artifacts", ref("LayeredArtifactListV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/revisions/{revision_id}/layered-artifacts/{artifact_id}": {
+            "get": {
+                "operationId": "layeredArtifact",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("revision_id"),
+                    path_parameter("artifact_id"),
+                ],
+                "responses": {"200": response("Layered artifact", ref("LayeredArtifactV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/exports/{export_id}": {
+            "get": {
+                "operationId": "exportManifest",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("export_id", "sha256"),
+                ],
+                "responses": {"200": response("Export manifest", ref("ExportManifestV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/exports/{export_id}/pages/{page_id}/members/{kind}": {
+            "get": {
+                "operationId": "exportMember",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("export_id", "sha256"),
+                    path_parameter("page_id"),
+                    {
+                        "name": "kind",
+                        "in": "path",
+                        "required": True,
+                        "schema": {
+                            "type": "string",
+                            "enum": ["ora", "layers", "text", "png", "pdf"],
+                        },
+                    },
+                ],
+                "responses": {
+                    "200": binary_response("Verified export member", "application/octet-stream")
+                },
+            }
+        },
+        "/v1/projects/{project_id}/concept-runs": {
+            "get": {
+                "operationId": "listConceptRuns",
+                "parameters": [
+                    path_parameter("project_id"),
+                    query_parameter("chapter_id"),
+                ],
+                "responses": {"200": response("Concept runs", ref("ConceptRunListV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/concept-runs/{run_id}/rounds/{round}": {
+            "get": {
+                "operationId": "conceptRound",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("run_id"),
+                    {
+                        "name": "round",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "integer", "enum": [0, 1, 2]},
+                    },
+                ],
+                "responses": {"200": response("Concept round", ref("ConceptRoundV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/concept-runs/{run_id}/rounds/{round}/media/{asset_id}/{version}": {
+            "get": {
+                "operationId": "conceptMedia",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("run_id"),
+                    {
+                        "name": "round",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "integer", "enum": [0, 1, 2]},
+                    },
+                    path_parameter("asset_id"),
+                    {
+                        "name": "version",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "integer", "minimum": 1},
+                    },
+                ],
+                "responses": {"200": binary_response("Verified concept media", "image/png")},
+            }
+        },
+        "/v1/projects/{project_id}/review-runs": {
+            "get": {
+                "operationId": "listReviewRuns",
+                "parameters": [
+                    path_parameter("project_id"),
+                    query_parameter("chapter_id"),
+                ],
+                "responses": {"200": response("Review runs", ref("ReviewRunListV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/review-runs/{run_id}": {
+            "get": {
+                "operationId": "reviewRun",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("run_id"),
+                ],
+                "responses": {"200": response("Review status", ref("ReviewStatusV1"))},
+            }
+        },
+        "/v1/projects/{project_id}/render-drafts/{draft_id}/members/{media_id}": {
+            "get": {
+                "operationId": "renderDraftMember",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("draft_id"),
+                    path_parameter("media_id", "sha256"),
+                ],
+                "responses": {"200": binary_response("Verified draft media", "image/png")},
             }
         },
         "/v1/projects/{project_id}/editor-commands/jobs": {
             "post": {
                 "operationId": "reserveCommand",
+                "parameters": [path_parameter("project_id")],
                 "requestBody": {
                     "required": True,
                     "content": {"application/json": {"schema": ref("CommandV1")}},
@@ -891,12 +1157,31 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
             },
             "get": {
                 "operationId": "listCommands",
+                "parameters": [
+                    path_parameter("project_id"),
+                    query_parameter("limit", "integer", minimum=1),
+                    query_parameter("cursor", "string"),
+                ],
                 "responses": {"200": response("Commands", ref("JobListV1"))},
             },
+        },
+        "/v1/projects/{project_id}/editor-commands/jobs/{command_id}": {
+            "get": {
+                "operationId": "commandStatus",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("command_id"),
+                ],
+                "responses": {"200": response("Command status", ref("JobPhaseV1"))},
+            }
         },
         "/v1/projects/{project_id}/editor-commands/jobs/{command_id}/execute": {
             "post": {
                 "operationId": "executeCommand",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("command_id"),
+                ],
                 "requestBody": {
                     "required": True,
                     "content": {"application/json": {"schema": ref("CommandV1")}},
@@ -907,6 +1192,10 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
         "/v1/projects/{project_id}/editor-commands/concept-snapshots/{snapshot_id}": {
             "put": {
                 "operationId": "stageConceptSnapshot",
+                "parameters": [
+                    path_parameter("project_id"),
+                    path_parameter("snapshot_id"),
+                ],
                 "requestBody": {
                     "required": True,
                     "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}},
@@ -982,6 +1271,42 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
                         "items": ref("ProjectSummaryV1"),
                     }
                 },
+            },
+            "VisualBibleViewV1": {
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "LayeredArtifactV1": {
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "LayeredArtifactListV1": {
+                "type": "object",
+                "properties": {"artifacts": {"type": "array", "items": ref("LayeredArtifactV1")}},
+            },
+            "ExportManifestV1": {
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "ConceptRunListV1": {
+                "type": "object",
+                "properties": {"runs": {"type": "array", "items": {"type": "object"}}},
+            },
+            "ConceptRoundV1": {
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "ReviewRunListV1": {
+                "type": "object",
+                "properties": {"runs": {"type": "array", "items": {"type": "object"}}},
+            },
+            "ReviewStatusV1": {
+                "type": "object",
+                "additionalProperties": True,
+            },
+            "VariantListV1": {
+                "type": "object",
+                "properties": {"variants": {"type": "array", "items": {"type": "object"}}},
             },
             "PageViewV1": {
                 "type": "object",

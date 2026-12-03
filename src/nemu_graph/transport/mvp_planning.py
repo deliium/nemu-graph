@@ -10,7 +10,6 @@ from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
 from nemu_graph.domain.assets import AssetManifest
-from nemu_graph.domain.continuity import ContinuityInputV1, encode_continuity_input
 from nemu_graph.domain.editor_map import EditorMap
 from nemu_graph.domain.project import Chapter, Project
 from nemu_graph.domain.revisions import ProjectDescriptor
@@ -28,15 +27,18 @@ from nemu_graph.repositories.mvp_inputs import (
     InitSeedIntentV1,
     acquire_init_lock,
     assets_digest,
+    descriptor_exists,
+    ensure_empty_continuity,
     has_imported_approvals,
     is_empty_catalog,
+    prepare_destination,
     publish_init_intent,
     read_asset_manifest,
     read_init_intent,
     release_init_lock,
 )
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
-from nemu_graph.repositories.workspace import Workspace, owned_path, publish_exclusive
+from nemu_graph.repositories.workspace import Workspace
 
 _LOGGER = logging.getLogger("nemu_graph.transport.mvp_planning")
 
@@ -85,24 +87,6 @@ def _trim_title(value: str, label: str) -> str:
     if len(trimmed) > 200:
         raise InvalidDataError(f"{label} is too long")
     return trimmed
-
-
-def _prepare_destination(root: Path) -> Workspace:
-    root = Path(root).expanduser()
-    try:
-        exists = root.exists()
-    except OSError:
-        raise StorageError("project destination could not be inspected") from None
-    if exists:
-        if root.is_symlink() or not root.is_dir():
-            raise InvalidDataError("project destination is not a directory")
-        try:
-            entries = list(root.iterdir())
-        except OSError:
-            raise StorageError("project destination could not be read") from None
-        if entries and not (root / "project.json").is_file():
-            raise InvalidDataError("project destination is not a project")
-    return Workspace(root)
 
 
 def _seed_revision_id(project_id: UUID, chapter_id: UUID) -> UUID:
@@ -183,11 +167,10 @@ def initialize_project(
 
     clean_title = _trim_title(title, "project title")
     clean_chapter_title = _trim_title(chapter_title, "chapter title")
-    workspace = _prepare_destination(project_root)
+    workspace = prepare_destination(project_root)
     lock = acquire_init_lock(workspace)
     try:
         existing_intent = read_init_intent(workspace)
-        descriptor_path = workspace.root / "project.json"
         if existing_intent is not None:
             if (
                 existing_intent.title != clean_title
@@ -198,7 +181,7 @@ def initialize_project(
                 raise WorkflowConflictError("project seed intent conflicts with supplied identity")
             intent = existing_intent
         else:
-            if descriptor_path.exists():
+            if descriptor_exists(workspace):
                 try:
                     descriptor = workspace.descriptor()
                 except NemuError as error:
@@ -420,27 +403,6 @@ def _verify_plan_base(
         raise InvalidDataError("planning chapter is not part of the base revision")
 
 
-def _ensure_empty_continuity(root: Path, story_plan_id: str) -> str:
-    document = ContinuityInputV1(story_plan_id=story_plan_id)
-    data = encode_continuity_input(document)
-    relative = f"scripts/nemu-generated/continuity/{story_plan_id}.json"
-    directory = owned_path(root, "scripts/nemu-generated/continuity")
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        raise StorageError("generated continuity directory could not be created") from None
-    path = owned_path(root, relative)
-    try:
-        publish_exclusive(path, data)
-    except FileExistsError:
-        existing = path.read_bytes()
-        if existing != data:
-            raise WorkflowConflictError("generated continuity evidence has other bytes") from None
-    except OSError:
-        raise StorageError("generated continuity evidence could not be published") from None
-    return relative
-
-
 def _story_status_code(status: object) -> str | None:
     return getattr(status, "error_code", None)
 
@@ -554,7 +516,9 @@ def plan_chapter(
     continuity_run_id = uuid5(options.run_id, "nemu:plan:v1:continuity")
     direction_run_id = uuid5(options.run_id, "nemu:plan:v1:direction:" + str(visual_revision_id))
 
-    continuity_path = options.continuity_input or _ensure_empty_continuity(root, story.plan_id)
+    continuity_path = options.continuity_input or ensure_empty_continuity(
+        Workspace(root), story.plan_id
+    )
     try:
         continuity = read_continuity(root, run_id=continuity_run_id)
     except (NotFoundError, NemuError) as error:

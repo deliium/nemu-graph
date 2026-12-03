@@ -903,6 +903,12 @@ pointer.
 | `layout` | page | geometry, lettering, composition, export; generation only for an incompatible crop |
 | `panel_regeneration` | panel | one panel generation, composition, export |
 | `story_beat` | scene | affected scene narrative/continuity, local direction, changed panels, page outputs |
+
+A panel target is scoped before materialization: only that panel's generation
+plus the owning page's composition and export are required. A round-zero review
+that starts from an accepted parent also inherits that parent's sealed delivery
+selection, so a later approval keeps earlier panel drafts instead of dropping
+them.
 | `artist_paint` | page/panel | composition and page outputs only; generation and direction are reused |
 
 Revision requests carry exact published IDs, not a hand-authored snapshot.

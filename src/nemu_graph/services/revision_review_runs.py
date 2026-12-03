@@ -83,6 +83,8 @@ class StageUsage:
     estimated_input_tokens_avoided: int | None
     avoided_units_without_estimate: int
     failed_attempts: tuple[tuple[str, int, str], ...] = ()
+    completed_attempts: int = 0
+    latency_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +164,7 @@ class RevisionReviewService:
     def __init__(
         self,
         store: RevisionReviewStore,
-        open_checkpointer: Callable[[], AbstractContextManager[Any]],
+        open_checkpointer: Callable[[bool], AbstractContextManager[Any]],
         build_graph: _GraphBuilder,
         *,
         render_policy: str = "fixture",
@@ -171,6 +173,7 @@ class RevisionReviewService:
         preview_loader: Callable[[ReviewTargetV1], bytes | None] | None = None,
         allow_fixture_render: bool = False,
         render_executor: RenderExecutor | None = None,
+        checkpoint_exists: Callable[[], bool] | None = None,
     ) -> None:
         self._store = store
         self._open_checkpointer = open_checkpointer
@@ -181,6 +184,7 @@ class RevisionReviewService:
         self._preview_loader = preview_loader
         self._allow_fixture_render = allow_fixture_render
         self._render_executor = render_executor
+        self._checkpoint_exists = checkpoint_exists or (lambda: True)
 
     # -- public operations ---------------------------------------------------
 
@@ -192,7 +196,10 @@ class RevisionReviewService:
             initial_policy = "deferred" if request.render is not None else self._render_policy
             self._store.set_policy(run.run_id, initial_policy)
         self._store.store_baseline(run.run_id, baseline_bytes)
-        with self._open_checkpointer() as checkpointer:
+        create = not self._checkpoint_exists()
+        if create and self._has_run_progress(run.run_id):
+            raise StorageError("review progress exists without a checkpoint")
+        with self._open_checkpointer(create) as checkpointer:
             graph = self._graph(run, checkpointer, {})
             snapshot = _get_state(graph, _config(run.run_id))
             if getattr(snapshot, "values", None):
@@ -204,7 +211,7 @@ class RevisionReviewService:
 
     def status(self, run_id: UUID) -> ReviewStatus:
         run = self._store.require_run(run_id)
-        with self._open_checkpointer() as checkpointer:
+        with self._open_checkpointer(False) as checkpointer:
             graph = self._graph(run, checkpointer, {})
             snapshot = _get_state(graph, _config(run.run_id))
             if not getattr(snapshot, "values", None) and self._has_run_progress(run_id):
@@ -215,7 +222,7 @@ class RevisionReviewService:
         run = self._store.require_run(run_id)
         if run.target.kind == "concept":
             raise WorkflowConflictError("concept decisions use the native concept command")
-        with self._open_checkpointer() as checkpointer:
+        with self._open_checkpointer(False) as checkpointer:
             graph = self._graph(run, checkpointer, self._overlay_bytes(decision.edit))
             snapshot = _get_state(graph, _config(run.run_id))
             values = dict(getattr(snapshot, "values", {}) or {})
@@ -248,7 +255,7 @@ class RevisionReviewService:
 
     def continue_run(self, run_id: UUID) -> ReviewStatus:
         run = self._store.require_run(run_id)
-        with self._open_checkpointer() as checkpointer:
+        with self._open_checkpointer(False) as checkpointer:
             graph = self._graph(run, checkpointer, {})
             snapshot = _get_state(graph, _config(run.run_id))
             values = dict(getattr(snapshot, "values", {}) or {})
@@ -374,6 +381,12 @@ class RevisionReviewService:
                 for item in stage_attempts
                 if item.state == "failed"
             )
+            completed_attempts = sum(1 for item in stage_attempts if item.state == "completed")
+            known_latency = [
+                item.latency_ms
+                for item in stage_attempts
+                if item.state == "completed" and item.latency_ms is not None
+            ]
             reused_receipts = [item for item in stage_receipts if item.disposition == "reused"]
             reused = len(reused_receipts)
             paid = stage in {"direction", "concept", "narrative"}
@@ -407,6 +420,8 @@ class RevisionReviewService:
                     estimated_input_tokens_avoided=(sum(estimates) if estimates else None),
                     avoided_units_without_estimate=unknown_reused,
                     failed_attempts=failed,
+                    completed_attempts=completed_attempts,
+                    latency_ms=sum(known_latency) if known_latency else None,
                 )
             )
         remaining = run.retry_budget - sum(1 for item in attempts if item.credit_consumed)

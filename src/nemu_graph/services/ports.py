@@ -385,6 +385,7 @@ class RevisionReviewStore(Protocol):
         state: str,
         input_tokens: int | None = None,
         output_tokens: int | None = None,
+        latency_ms: int | None = None,
         error_code: str | None = None,
     ) -> AttemptRecordV1: ...
 

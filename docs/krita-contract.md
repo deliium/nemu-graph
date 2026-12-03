@@ -206,7 +206,11 @@ The v1-07 preview is `nemu workflow concept-media RUN_ID --project-root PATH
 exchange digest before explicit import and display the revision and candidate
 versions. A future export may name only explicit workspace-relative snapshots.
 Bad version, size, hash or ownership means aborting the import; the exchange
-does not accept absolute paths or arbitrary write parameters.
+does not accept absolute paths or arbitrary write parameters. Snapshot
+registration publishes `visual_bible/inputs/<command_id>-media.json` once,
+returns its relative `media_input` and `media_sha256`, reuses identical retry
+bytes, and rejects changed or pre-existing different bytes without deleting
+them.
 
 The working board stays in Krita under an artist-issued save revision UUID.
 Opaque layer and group tags use the same `generated` and `artist` owners as

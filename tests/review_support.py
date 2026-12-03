@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
-import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import support
-from langgraph.checkpoint.sqlite import SqliteSaver
 
 from nemu_graph.domain.incremental_review import (
     PublishedBaselineV1,
@@ -19,9 +17,13 @@ from nemu_graph.domain.incremental_review import (
     RevisionReviewStartV1,
 )
 from nemu_graph.domain.structural_nemu import NormalizedEdgesV1
+from nemu_graph.repositories.review_checkpoints import (
+    open_review_checkpoint_connection,
+    review_checkpoint_exists,
+)
 from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
-from nemu_graph.repositories.workspace import Workspace, owned_path
+from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.services.revision_dependencies import (
     PageState,
     PanelState,
@@ -35,6 +37,7 @@ from nemu_graph.transport.workflow_runtime import (
     export_structural_nemu,
     read_direction,
 )
+from nemu_graph.workflows.checkpoints import make_checkpointer
 from nemu_graph.workflows.incremental_review import (
     IncrementalReviewDeps,
     build_incremental_review_graph,
@@ -232,16 +235,11 @@ def open_service(
     repository = RevisionReviewRepository(workspace)
     if executor_factory is not None:
         stage_executor = executor_factory(repository)
-    checkpoints = owned_path(workspace.root, ".nemu/review-checkpoints.sqlite3")
 
     @contextlib.contextmanager
-    def open_checkpointer() -> Iterator[SqliteSaver]:
-        connection = sqlite3.connect(checkpoints, check_same_thread=False)
-        connection.row_factory = sqlite3.Row
-        try:
-            yield SqliteSaver(connection)
-        finally:
-            connection.close()
+    def open_checkpointer(create: bool) -> Iterator[object]:
+        with open_review_checkpoint_connection(workspace.root, create=create) as connection:
+            yield make_checkpointer(connection)
 
     def build_graph(run, checkpointer, materializer, store):
         return build_incremental_review_graph(
@@ -260,6 +258,7 @@ def open_service(
             preview_loader=preview_loader,
             allow_fixture_render=allow_fixture_render,
             render_executor=render_executor,
+            checkpoint_exists=lambda: review_checkpoint_exists(workspace.root),
         ),
         repository,
     )
@@ -304,6 +303,7 @@ def published_start_request(
     *,
     retry_budget: int = 1,
     run_id: UUID | None = None,
+    requester_id: UUID | None = None,
     render=None,
 ) -> RevisionReviewStartV1:
     return RevisionReviewStartV1(
@@ -318,7 +318,7 @@ def published_start_request(
             export_id=fixture.export_id,
             preset="compact",  # type: ignore[arg-type]
         ),
-        requester_id=uuid4(),
+        requester_id=requester_id or uuid4(),
         retry_budget=retry_budget,
         render=render,
     )
@@ -354,16 +354,18 @@ def decision_for(
     action: str,
     edit=None,
     parent: UUID | None = None,
+    decision_id: UUID | None = None,
+    actor_id: UUID | None = None,
 ) -> RevisionDecisionV1:
     return RevisionDecisionV1(
-        decision_id=uuid4(),
+        decision_id=decision_id or uuid4(),
         review_id=status.review_id,
         round=status.round,
         expected_creative_head=head,
         expected_incremental_revision_id=parent,
         candidate_id=status.candidate_id,
         candidate_digest=status.candidate_digest,
-        actor_id=uuid4(),
+        actor_id=actor_id or uuid4(),
         action=action,  # type: ignore[arg-type]
         edit=edit,
     )

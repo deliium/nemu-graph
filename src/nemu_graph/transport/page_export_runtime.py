@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -780,6 +782,8 @@ def export_pages(
     inputs_path: str | None = None,
     page_number: int | None = None,
     request: PageExportRequestV1 | None = None,
+    before_publish: Callable[[], None] | None = None,
+    publish_gate: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> PageExportResultV1:
     """Compose, encode and publish one page or every page in the chapter."""
 
@@ -864,7 +868,15 @@ def export_pages(
         page_count=len(records),
         pages=tuple(sorted(records, key=lambda page: page.page_number)),
     )
-    export_id, relative = repository.publish_manifest(manifest)
+    if publish_gate is None:
+        if before_publish is not None:
+            before_publish()
+        export_id, relative = repository.publish_manifest(manifest)
+    else:
+        with publish_gate():
+            if before_publish is not None:
+                before_publish()
+            export_id, relative = repository.publish_manifest(manifest)
     _LOGGER.info(
         "page export published",
         extra={

@@ -121,20 +121,23 @@ structural manifest), not creative storyboard IDs.
 ## Artist workflow
 
 1. Select the exact project, revision, page, and panel.
-2. **Open Page** verifies the published ORA and opens it in Krita.
-3. Set the working folder and choose **Save As .kra** to create the artist-owned
-   working file under `krita/`.
-4. Select the exact panel layer by stable UUID. When several layers belong to one
+2. **Select workspace** binds the local project root to the negotiated project
+   UUID by reading its `project.json`. Sync stays disabled until the root matches.
+3. **Open Page** verifies the published ORA and opens it in Krita.
+4. Choose **Save As .kra** to create the artist-owned working file under
+   `krita/`. The docker rejects outside, symlinked, or existing destinations and
+   sends Core only the canonical relative `krita/<name>.kra` locator.
+5. Select the exact panel layer by stable UUID. When several layers belong to one
    panel, choose the layer explicitly; if Krita refuses native selection, select
    the layer in the Layers docker and use **Confirm active layer**.
-5. **Sync page** requires a saved, clean document and publishes metadata.
-6. **Regenerate** reserves one scoped panel render.
-7. **Refresh generated draft** appends the selected published variant as a new
+6. **Sync page** requires a saved, clean document and publishes metadata.
+7. **Regenerate** reserves one scoped panel render.
+8. **Refresh generated draft** appends the selected published variant as a new
    hidden layer; it never replaces existing art.
-8. **Export** reserves one page export and downloads the immutable ORA to an
-   explicit destination.
-9. Concept actions compare exact candidates, open an editable board, re-import an
-   approved reference as a new layer, and submit an explicit PNG snapshot.
+9. **Export** reserves one page export and downloads the immutable ORA to a new
+   explicit destination; an existing file is never overwritten.
+10. Concept actions compare exact candidates, open an editable board, re-import
+    an approved reference as a new layer, and submit an explicit PNG snapshot.
 
 There is no custom canvas, brush-event monitoring, collaborative sync, or
 automatic save. A changed creative head, dirty document, removed/renamed layer,

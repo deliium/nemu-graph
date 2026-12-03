@@ -556,6 +556,7 @@ class WorkflowUsage:
             "reused_units": sum(_int_row(row, "reused_units") for row in stage_rows),
             "timing_ms": {
                 "stage": _sum_optional(stage_rows, "elapsed_ms"),
+                "provider": _sum_optional(stage_rows, "elapsed_ms"),
                 "cache_lookup": _sum_optional(stage_rows, "cache_lookup_ms"),
             },
         }

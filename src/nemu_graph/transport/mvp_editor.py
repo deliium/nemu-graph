@@ -24,11 +24,11 @@ from nemu_graph.errors import (
 )
 from nemu_graph.repositories.editor_bindings import EditorBindingsRepository
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
-from nemu_graph.repositories.mvp_inputs import read_owned_json
+from nemu_graph.repositories.mvp_inputs import publish_owned_exclusive, read_owned_json
 from nemu_graph.repositories.page_exports import PageExportRepository
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
-from nemu_graph.repositories.workspace import Workspace, owned_path, publish_exclusive
+from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.services.editor_projection import project_chapter
 
 _LOGGER = logging.getLogger("nemu_graph.transport.mvp_editor")
@@ -116,18 +116,7 @@ def _read_presets(
 
 
 def _publish_bindings(workspace: Workspace, relative: str, data: bytes) -> None:
-    path = owned_path(workspace.root, relative)
-    try:
-        publish_exclusive(path, data)
-    except FileExistsError:
-        try:
-            existing = path.read_bytes()
-        except OSError:
-            raise StorageError("editor bindings could not be read") from None
-        if existing != data:
-            raise WorkflowConflictError("editor bindings already exist with other bytes") from None
-    except OSError:
-        raise StorageError("editor bindings could not be published") from None
+    publish_owned_exclusive(workspace, relative, data)
 
 
 def prepare_editor(
@@ -168,7 +157,20 @@ def prepare_editor(
     from nemu_graph.transport.workflow_runtime import read_direction, read_story_plan
 
     story = read_story_plan(workspace.root, plan_id=manifest.story_plan_id)
-    read_direction(workspace.root, direction_id=manifest.direction_id)
+    direction_manifest = read_direction(workspace.root, direction_id=manifest.direction_id).manifest
+    visual_revision_id = direction_manifest.visual_revision_id
+    if visual_revision_id != options.expected_head:
+        if not _ancestor_or_same(store, visual_revision_id, options.expected_head):
+            raise InvalidDataError("editor projection visual revision is not an approved ancestor")
+        visual_revision = store.load_project_revision(visual_revision_id)
+        visual_chapter = next(
+            (item for item in visual_revision.project.chapters if item.id == chapter.id),
+            None,
+        )
+        if visual_chapter is None or visual_chapter != chapter:
+            raise WorkflowConflictError(
+                "editor projection visual revision describes another creative chapter"
+            )
     layouts = tuple(
         structural_store.read_page_layout(options.structural_manifest_id, page.page_number)
         for page in manifest.pages

@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from nemu_graph.errors import StorageError, WorkflowBusyError
 from nemu_graph.repositories.workspace import owned_path
 
 _SCHEMA = (
@@ -25,12 +26,23 @@ def review_invocation_gate(project_root: Path) -> Iterator[None]:
     """Hold one exclusive review-invocation slot for the workspace."""
 
     path = owned_path(project_root, ".nemu/review-invocation.sqlite3")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, isolation_level=None, timeout=5)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(path, isolation_level=None, timeout=5)
+    except OSError:
+        raise StorageError("review invocation gate could not be opened") from None
+    except sqlite3.Error:
+        raise StorageError("review invocation gate could not be opened") from None
     try:
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute(_SCHEMA)
-        connection.execute("BEGIN IMMEDIATE")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            message = str(error).lower()
+            if "locked" in message or "busy" in message:
+                raise WorkflowBusyError("review invocation is busy") from None
+            raise StorageError("review invocation gate could not be opened") from None
         try:
             yield
             connection.execute("COMMIT")

@@ -11,6 +11,7 @@ import signal
 import sys
 import threading
 from collections.abc import Sequence
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import FrameType
 from uuid import UUID
@@ -954,12 +955,40 @@ def _emit_review_status(status: ReviewStatus) -> None:
     print(json.dumps(_review_status_payload(status), ensure_ascii=False, sort_keys=True))
 
 
+def _review_cost(input_tokens: int | None, output_tokens: int | None) -> str | None:
+    if input_tokens is None or output_tokens is None:
+        return None
+    try:
+        settings = load_settings(None)
+    except ConfigError:
+        return None
+    input_price = settings.generation_input_price_usd_per_million
+    output_price = settings.generation_output_price_usd_per_million
+    if input_price is None or output_price is None:
+        return None
+    try:
+        cost = (
+            Decimal(input_tokens) * input_price + Decimal(output_tokens) * output_price
+        ) / Decimal(1_000_000)
+    except InvalidOperation:
+        return None
+    exponent = cost.as_tuple().exponent
+    if not isinstance(exponent, int):
+        return None
+    if exponent >= -6:
+        cost = cost.quantize(Decimal("0.000001"))
+    return str(cost)
+
+
 def _emit_review_usage(usage: ReviewUsage) -> None:
-    payload = {
-        "run_id": str(usage.run_id),
-        "initial_credits": usage.initial_credits,
-        "remaining_credits": usage.remaining_credits,
-        "stages": [
+    stage_rows: list[dict[str, object]] = []
+    for stage in usage.stages:
+        known = (
+            stage.observed_input_tokens is not None
+            and stage.observed_output_tokens is not None
+            and stage.unknown_usage_attempts == 0
+        )
+        stage_rows.append(
             {
                 "stage": stage.stage,
                 "planned_units": stage.planned_units,
@@ -976,25 +1005,47 @@ def _emit_review_usage(usage: ReviewUsage) -> None:
                     for effect, ordinal, code in stage.failed_attempts
                 ],
                 "dispatch_attempts": stage.provider_attempts,
-                "provider_attempts_completed": stage.provider_attempts,
+                "provider_attempts_completed": stage.completed_attempts,
                 "input_tokens_known": stage.observed_input_tokens,
                 "output_tokens_known": stage.observed_output_tokens,
                 "usage_missing_attempts": stage.unknown_usage_attempts,
-                "tokens_complete": None
-                not in (stage.observed_input_tokens, stage.observed_output_tokens),
-                "estimated_cost_usd": None,
+                "tokens_complete": known,
+                "estimated_cost_usd": _review_cost(
+                    stage.observed_input_tokens if known else None,
+                    stage.observed_output_tokens if known else None,
+                ),
+                # Review reuse is scoped-stage reuse, not a provider cache lookup.
                 "cache_hits": 0,
                 "cache_misses": 0,
                 "cache_hit_rate": None,
                 "replayed_units": stage.reused_units,
-                "timing_ms": {"stage": None, "provider": None, "cache_lookup": None},
+                "timing_ms": {
+                    "stage": stage.latency_ms,
+                    "provider": stage.latency_ms,
+                    "cache_lookup": None,
+                },
             }
-            for stage in usage.stages
-        ],
+        )
+    stage_costs = [row["estimated_cost_usd"] for row in stage_rows]
+    costs_known = all(
+        cost is not None or int(str(row["dispatch_attempts"])) == 0
+        for cost, row in zip(stage_costs, stage_rows, strict=True)
+    )
+    aggregate_cost = (
+        str(sum((Decimal(str(cost)) for cost in stage_costs if cost is not None), Decimal(0)))
+        if costs_known
+        else None
+    )
+    latencies = [stage.latency_ms for stage in usage.stages if stage.latency_ms is not None]
+    payload = {
+        "run_id": str(usage.run_id),
+        "initial_credits": usage.initial_credits,
+        "remaining_credits": usage.remaining_credits,
+        "stages": stage_rows,
     }
     payload["aggregate"] = {
         "dispatch_attempts": sum(stage.provider_attempts for stage in usage.stages),
-        "provider_attempts_completed": sum(stage.provider_attempts for stage in usage.stages),
+        "provider_attempts_completed": sum(stage.completed_attempts for stage in usage.stages),
         "input_tokens_known": (
             None
             if any(stage.observed_input_tokens is None for stage in usage.stages)
@@ -1006,17 +1057,24 @@ def _emit_review_usage(usage: ReviewUsage) -> None:
             else sum(stage.observed_output_tokens or 0 for stage in usage.stages)
         ),
         "usage_missing_attempts": sum(stage.unknown_usage_attempts for stage in usage.stages),
-        "tokens_complete": all(
-            None not in (stage.observed_input_tokens, stage.observed_output_tokens)
+        "tokens_complete": bool(usage.stages)
+        and all(
+            stage.observed_input_tokens is not None
+            and stage.observed_output_tokens is not None
+            and stage.unknown_usage_attempts == 0
             for stage in usage.stages
         ),
-        "estimated_cost_usd": None,
+        "estimated_cost_usd": aggregate_cost,
         "cache_hits": 0,
         "cache_misses": 0,
         "cache_hit_rate": None,
         "replayed_units": sum(stage.reused_units for stage in usage.stages),
         "reused_units": sum(stage.reused_units for stage in usage.stages),
-        "timing_ms": {"stage": None, "provider": None, "cache_lookup": None},
+        "timing_ms": {
+            "stage": sum(latencies) if latencies else None,
+            "provider": sum(latencies) if latencies else None,
+            "cache_lookup": None,
+        },
     }
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
 

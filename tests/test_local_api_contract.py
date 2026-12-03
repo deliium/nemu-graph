@@ -131,6 +131,13 @@ def test_unknown_query_and_oversized_body_are_rejected(app: LocalApiApp) -> None
     assert response.status == 400
 
 
+def test_health_reports_draining_after_begin_drain(app: LocalApiApp) -> None:
+    app.begin_drain()
+    response = _request(app, "GET", "/v1/health")
+    assert response.status == 503
+    assert json.loads(response.body) == {"error": {"code": "service_unavailable"}}
+
+
 def test_projects_and_error_envelope(app: LocalApiApp) -> None:
     response = _request(app, "GET", "/v1/projects")
     assert response.status == 200
@@ -152,6 +159,38 @@ def test_openapi_is_reproducible_and_checked_in(app: LocalApiApp) -> None:
     checked_in = Path("docs/openapi/krita-local-v1.json")
     assert checked_in.is_file()
     assert json.loads(checked_in.read_text(encoding="utf-8")) == first
+
+
+def test_openapi_route_inventory_matches_runtime(app: LocalApiApp) -> None:
+    document = openapi_document(8765)
+    documented = {
+        (method.upper(), path)
+        for path, operations in document["paths"].items()
+        for method in operations
+    }
+    assert app.route_templates == documented
+
+
+def test_openapi_read_only_route_inventory_matches_runtime(tmp_path: Path) -> None:
+    fixture = publish_api_fixture(tmp_path)
+    read_only = LocalApiApp(
+        fixture.workspace.root,
+        token=TOKEN,
+        port=8765,
+        commands=False,
+        bindings_path=fixture.bindings_path,
+    )
+    document = openapi_document(8765)
+    documented = {
+        (method.upper(), path)
+        for path, operations in document["paths"].items()
+        for method in operations
+    }
+    assert read_only.route_templates < documented
+    assert all(
+        not path.endswith("/editor-commands/jobs") and "/editor-commands/" not in path
+        for _method, path in read_only.route_templates
+    )
 
 
 def test_cli_serve_announces_token_outside_json_logs(

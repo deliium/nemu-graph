@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional
+
 try:  # pragma: no cover - only inside Krita
     from krita import DockWidget
     from PyQt5.QtCore import QTimer
@@ -26,6 +28,14 @@ except ImportError:  # host-free import
 from .client import ApiClient, ClientError, QtTransport
 from .controller import NemuController
 from .page_workflow import PageWorkflow
+from .workspace_binding import (
+    WorkspaceBinding,
+    WorkspaceBindingError,
+    bind_workspace,
+    krita_relative_path,
+    krita_save_directory,
+    new_krita_save_path,
+)
 
 
 class KritaHostAdapter:
@@ -90,6 +100,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._working_map = None
         self._board = None
         self._working_path = None
+        self._workspace_binding: Optional[WorkspaceBinding] = None
         self._pending_draft = None
         self._concept_round = None
         self._export_command_id = None
@@ -144,9 +155,11 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
 
         working_row = QHBoxLayout()
         self._working_dir = QLineEdit()
-        self._working_dir.setPlaceholderText("Working folder for .kra files")
+        self._working_dir.setPlaceholderText("Local NemuGraph project workspace root")
+        self._select_workspace = QPushButton("Select workspace")
         self._save_working = QPushButton("Save As .kra")
         working_row.addWidget(self._working_dir)
+        working_row.addWidget(self._select_workspace)
         working_row.addWidget(self._save_working)
         layout.addLayout(working_row)
 
@@ -196,6 +209,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._reject.clicked.connect(lambda: self._decide("reject"))
         self._select_layer.clicked.connect(self._select_layer_clicked)
         self._confirm_layer.clicked.connect(self._confirm_active_layer)
+        self._select_workspace.clicked.connect(self._select_workspace_clicked)
         self._save_working.clicked.connect(self._save_working)
         self._compare.clicked.connect(self._compare_candidates)
         self._open_concept.clicked.connect(self._open_concept_sheet)
@@ -218,6 +232,29 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
 
     def set_host(self, host: object) -> None:
         self._host = host
+
+    def _select_workspace_clicked(self) -> None:
+        if QFileDialog is object:
+            return
+        path = QFileDialog.getExistingDirectory(None, "Select NemuGraph project root")
+        if isinstance(path, str) and path:
+            self._bind_workspace(path)
+
+    def _bind_workspace(self, path: str) -> None:
+        if self._controller is None or self._controller.state.project_id is None:
+            self._show_error("connect_before_workspace")
+            return
+        try:
+            binding = bind_workspace(path, self._controller.state.project_id)
+        except WorkspaceBindingError as error:
+            self._workspace_binding = None
+            self._show_error(error.code)
+            self._update_actions()
+            return
+        self._workspace_binding = binding
+        self._working_dir.setText(str(binding.root))
+        self._status.setText("workspace bound to the selected project")
+        self._update_actions()
 
     def bind_document(self, document: object, working_map: object) -> None:
         self._document = document
@@ -262,6 +299,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         try:
             port = int(self._port.text())
             token = self._token.text()
+            self._workspace_binding = None
             transport = QtTransport()
             client = ApiClient(transport, port=port, token=token)
             self._client = client
@@ -351,7 +389,10 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             return
         result = job.get("result")
         committed = None if not isinstance(result, dict) else result.get("committed_revision_id")
-        if not isinstance(committed, str):
+        artist_revision_id = (
+            None if not isinstance(result, dict) else result.get("artist_revision_id")
+        )
+        if not isinstance(committed, str) or not isinstance(artist_revision_id, str):
             return
         from dataclasses import replace
 
@@ -359,8 +400,23 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._working_map = replace(
             self._working_map,
             creative_revision_id=committed,
+            artist_save_id=artist_revision_id,
+            pending_command_id=None,
         )
         self._status.setText("sync committed; reload the new head before rerendering")
+
+    def _pending_sync_unresolved(self) -> bool:
+        if self._controller is None or self._working_map is None:
+            return False
+        pending = self._working_map.pending_command_id
+        if not isinstance(pending, str):
+            return False
+        job = self._controller.state.jobs.get(pending)
+        return not isinstance(job, dict) or job.get("phase") not in {
+            "succeeded",
+            "failed",
+            "conflict",
+        }
 
     @staticmethod
     def _fill_combo(combo, rows, key, label, selected) -> None:
@@ -381,19 +437,21 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         enabled = self._controller is not None and self._controller.can_mutate()
         for button in (
             self._regenerate,
-            self._sync,
             self._draft,
             self._approve,
             self._reject,
         ):
             button.setEnabled(enabled)
+        binding_ready = self._workspace_binding is not None
+        self._sync.setEnabled(enabled and binding_ready)
         has_selection = (
             self._controller is not None and self._controller.state.selected_page_id is not None
         )
         for button in (self._open, self._export):
             button.setEnabled(has_selection)
         self._working.setEnabled(has_selection)
-        self._save_working.setEnabled(self._document is not None)
+        self._save_working.setEnabled(self._document is not None and binding_ready)
+        self._select_workspace.setEnabled(self._controller is not None)
         self._compare.setEnabled(self._concept_round is not None)
         self._open_concept.setEnabled(self._concept_round is not None)
         self._reimport.setEnabled(self._board is not None)
@@ -420,10 +478,13 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             return
         project_id = self._current_data(self._projects)
         if isinstance(project_id, str):
+            self._workspace_binding = None
+            self._working_dir.clear()
             try:
                 self._controller.select_project(project_id)
             except Exception as error:
                 self._show_error(getattr(error, "code", "project_failed"))
+            self._update_actions()
 
     def _page_changed(self) -> None:
         if self._controller is None:
@@ -506,20 +567,48 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._status.setText("active layer confirmed by stable UUID")
 
     def _pick_path(self, title: str, suffix: str) -> object:
-        if QFileDialog is object:
-            base = self._working_dir.text().strip()
-            if not base:
+        if self._workspace_binding is None:
+            self._show_error("workspace_required")
+            return None
+        if suffix == ".kra":
+            try:
+                default_directory = krita_save_directory(self._workspace_binding)
+            except WorkspaceBindingError as error:
+                self._show_error(error.code)
                 return None
-            return f"{base.rstrip('/')}/{title.lower().replace(' ', '-')}{suffix}"
-        path, _selected = QFileDialog.getSaveFileName(None, title, "", f"*{suffix}")
+            default_name = "working.kra"
+        else:
+            default_directory = self._workspace_binding.root / "exports"
+            default_name = f"{title.lower().replace(' ', '-')}{suffix}"
+            try:
+                default_directory.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self._show_error("export_directory_failed")
+                return None
+        if QFileDialog is object:
+            return str(default_directory / default_name)
+        path, _selected = QFileDialog.getSaveFileName(
+            None, title, str(default_directory / default_name), f"*{suffix}"
+        )
         return path or None
 
     def _save_working(self) -> None:
         if self._document is None or self._working_map is None:
             self._show_error("working_map_unavailable")
             return
+        if self._pending_sync_unresolved():
+            self._show_error("pending_sync")
+            return
+        if self._workspace_binding is None:
+            self._show_error("workspace_required")
+            return
         path = self._pick_path("Save working .kra", ".kra")
         if not isinstance(path, str) or not path:
+            return
+        try:
+            new_krita_save_path(self._workspace_binding, path)
+        except WorkspaceBindingError as error:
+            self._show_error(error.code)
             return
         try:
             saved = self._adapter().save_new(self._document, path)
@@ -559,7 +648,13 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             try:
                 from pathlib import Path
 
-                Path(target).write_bytes(data)
+                destination = Path(target)
+                if destination.exists():
+                    self._show_error("export_exists")
+                    self._export_command_id = None
+                    self._export_target = None
+                    return
+                destination.write_bytes(data)
             except OSError:
                 self._show_error("export_write_failed")
                 return
@@ -628,9 +723,23 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         if self._controller is None or self._document is None or self._working_map is None:
             self._show_error("working_map_unavailable")
             return
+        if self._pending_sync_unresolved():
+            self._show_error("pending_sync")
+            return
+        if self._workspace_binding is None:
+            self._show_error("workspace_required")
+            return
         row = self._page_row()
         if row is None:
             self._show_error("select_page_and_panel")
+            return
+        try:
+            document_path = krita_relative_path(
+                self._workspace_binding,
+                str(getattr(self._document, "fileName", lambda: "")()),
+            )
+        except WorkspaceBindingError as error:
+            self._show_error(error.code)
             return
         from uuid import uuid4
 
@@ -643,7 +752,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                 current_head=str(row.get("current_head_revision_id")),
                 artist_save_id=artist_save_id,
                 previous_artist_save_id=getattr(self._working_map, "artist_save_id", None),
-                document_path=str(getattr(self._document, "fileName", lambda: "")()),
+                document_path=document_path,
                 modified=bool(getattr(self._document, "modified", lambda: False)()),
             )
         except Exception as error:

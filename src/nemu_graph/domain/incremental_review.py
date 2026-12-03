@@ -428,6 +428,7 @@ class AttemptRecordV1(FrozenDomainModel):
     credit_consumed: bool
     input_tokens: NonNegativeInt | None = None
     output_tokens: NonNegativeInt | None = None
+    latency_ms: NonNegativeInt | None = None
     error_code: NonBlankText | None = None
 
 

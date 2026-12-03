@@ -20,6 +20,7 @@ from nemu_graph.domain.incremental_review import (
     CandidateMemberV1,
     GenerationRequirementV1,
     OverlaySnapshotV1,
+    PanelReviewTargetV1,
     ReviewRunRecordV1,
     ReviewTargetV1,
     RevisionEditV1,
@@ -33,6 +34,7 @@ from nemu_graph.services.revision_dependencies import (
     build_graph,
     node_label,
     plan_revision,
+    scope_plan_to_panel,
     snapshot_from_payload,
     snapshot_payload,
 )
@@ -274,6 +276,12 @@ class DeterministicReviewMaterializer:
             staged_preview = None
         previous_graph = None if previous is None else previous.plan.graph
         plan = plan_revision(previous_graph, snapshot)
+        if isinstance(self._target, PanelReviewTargetV1):
+            plan = scope_plan_to_panel(
+                plan,
+                page_id=str(self._target.page_id),
+                panel_id=str(self._target.panel_id),
+            )
         requirement = None
         rendered_png: bytes | None = None
         rendered_digest: str | None = None

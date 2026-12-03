@@ -894,6 +894,65 @@ def restart_kill_after_approval_decision(
             session_cm_exit(None, None, None)
 
 
+def mvp_review_kill_after_requirement(root: str, run_id: str, requirement_id: str) -> None:
+    """Commit a review render requirement, then die before the outer receipt."""
+
+    import os
+
+    from review_support import open_service
+
+    from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
+
+    real = RevisionReviewRepository.record_requirement
+
+    def killing(self, *args: object, **kwargs: object):
+        result = real(self, *args, **kwargs)  # type: ignore[arg-type]
+        os._exit(90)
+        return result
+
+    RevisionReviewRepository.record_requirement = killing  # type: ignore[method-assign]
+    service, _repository = open_service(
+        Workspace(Path(root)),
+        render_policy="deferred",
+        allow_fixture_render=True,
+    )
+    service.complete_render(UUID(run_id), UUID(requirement_id))
+
+
+def mvp_review_kill_after_accept(
+    root: str,
+    run_id: str,
+    interrupt_id: str,
+    decision_path: str,
+) -> None:
+    """Commit the accepted review pointer, then die before the graph receipt."""
+
+    import os
+
+    from review_support import open_service
+
+    from nemu_graph.domain.incremental_review import RevisionDecisionV1
+    from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
+
+    real = RevisionReviewRepository.accept
+
+    def killing(self, *args: object, **kwargs: object):
+        result = real(self, *args, **kwargs)  # type: ignore[arg-type]
+        os._exit(91)
+        return result
+
+    RevisionReviewRepository.accept = killing  # type: ignore[method-assign]
+    decision = RevisionDecisionV1.model_validate_json(
+        Path(decision_path).read_text(encoding="utf-8")
+    )
+    service, _repository = open_service(
+        Workspace(Path(root)),
+        render_policy="deferred",
+        allow_fixture_render=True,
+    )
+    service.decide(UUID(run_id), interrupt_id, decision)
+
+
 def restart_continue_with_counter(
     root: str,
     run_id: str,

@@ -77,6 +77,48 @@ committed story digest. Without it the Core publishes an empty, canonical
 `scripts/nemu-generated/continuity/<story_plan_id>.json`; this is the only
 generated input the planning façade writes.
 
+## Optional Visual Bible review before direction
+
+A no-concept chapter skips this section. The catalog is optional and versioned;
+a draft or pending candidate is never an approval.
+
+```sh
+# Stage the first authoring catalog before planning (Aoi and the uniform).
+nemu catalog bootstrap --project-root ./project \
+  --expected-head <head-uuid> --assets scripts/assets.json
+
+# Stop after the story plan so the concept review can bind it.
+nemu plan --project-root ./project \
+  --chapter-id <uuid> --revision-id <head-uuid> --run-id <uuid> \
+  --script scripts/chapter.md --story-only
+
+# Generate candidates with the fixture or structured planner and artist or
+# fixture media. Fixture planning requires --fixture-replies; artist media
+# requires --media-input and uses the verified v1-07 staging path.
+nemu workflow start --generation visual-development --project-root ./project \
+  --run-id <uuid> --project-id <uuid> --chapter-id <uuid> \
+  --revision-id <head-uuid> --story-plan-id <sha256> \
+  --concept-input visual_bible/inputs/costume.json \
+  --planner fixture --media fixture \
+  --fixture-replies visual_bible/inputs/costume-replies.json
+
+nemu workflow concepts --project-root ./project <run-id>
+nemu workflow concept-media --project-root ./project <run-id> \
+  --round 0 --asset <uuid> --asset-version 1
+nemu workflow concept-decide --project-root ./project <run-id> \
+  --interrupt-id <id> --decision-file visual_bible/inputs/decision.json
+```
+
+An explicit approval publishes a visual revision. Re-run `plan` with the same
+run ID and the exact approved revision; story and continuity are reused and
+only direction is repinned:
+
+```sh
+nemu plan --project-root ./project \
+  --chapter-id <uuid> --revision-id <head-uuid> --run-id <uuid> \
+  --script scripts/chapter.md --visual-revision-id <approved-revision-uuid>
+```
+
 ## Review one panel
 
 ```sh
@@ -105,6 +147,23 @@ records/media hashes, the original overlays, and untouched selections. A
 historical candidate without a delivery selection stays readable but is not
 guessed into an accepted export.
 
+### Edited concept sheets after projection
+
+When an edited concept sheet is submitted after `editor prepare` or another
+non-approval creative commit, the operator explicitly replans and rebinds; the
+server is never silently rebased:
+
+1. Run `nemu plan --story-only` with a new run ID and the current head.
+2. Regenerate the concept input with the new StoryPlan digest while retaining
+   the exact catalog subject/version.
+3. Copy the validated binding document to a new workspace-relative file and
+   replace only `concept_preset.story_plan_id` and
+   `concept_preset.concept_input_path` with the freshly pinned inputs. Keep
+   `creative_revision_id`, every page/panel mapping and every `.kra` locator.
+4. Restart `nemu serve` with `--bindings-file <new-file>` and confirm the
+   preset matches the submitted current head. If it does not, replan/rebind;
+   do not stretch ancestry or reproject existing pages.
+
 ## Serve, health, and recovery
 
 `GET /v1/health` returns `200 {"status":"ready","api_major":1}` after the
@@ -118,6 +177,14 @@ no server-side stop endpoint. A retried command is reconciled by durable command
 ID, canonical body, and actor before any live-head admission check. If a native
 effect may have happened but cannot be proved, the job becomes
 `needs_recovery`; it is not redispatched.
+
+The Krita docker binds the local workspace root to the negotiated project UUID
+by reading `project.json`. Core receives only a canonical relative
+`krita/<name>.kra`; absolute paths, traversal, and symlinks are rejected. A
+concept snapshot registration publishes
+`visual_bible/inputs/<command_id>-media.json` exclusively and keeps it for
+retries: identical bytes are reused, while pre-existing or changed bytes
+conflict and are never overwritten or removed.
 
 ## Configuration precedence
 
@@ -216,15 +283,20 @@ NEMU_MVP_BASELINE=1 python -m pytest -o addopts= -q -s tests/test_mvp_baseline.p
 ```
 
 The output is one versioned JSON document with raw and median milliseconds,
-fixture, preset, backend, counts, and output digests. Treat timings as
-environment-specific observations.
+platform/dependency versions, fixture digest, fixed IDs, page/panel counts,
+render dispatch counts, and output digests. Treat timings as environment-specific
+observations.
 
-### Recorded baseline (2026-12-03)
+### Recorded baseline
 
-Environment: Python 3.12.14, Linux, fixture backend, `manga` preset, four pages.
+Environment: Python 3.12.14, Linux, fixture backend, `manga` preset, fixed
+fixture UUIDs, four pages and twelve panels. Scenarios now cover init, cold
+plan, replay, structural build, base export, fake one-panel render and accepted
+panel export. Each scenario records five samples. The manifest IDs below are
+reproducible because the fixture uses fixed IDs.
 
 ```json
-{"backend":"fixture","fixture":"tests/fixtures/mvp-v1/chapter.md","output_manifest_id":"df92331e554e33c316539ea6fe52eb8c5ad4624365a21c39c6e0dc3710f26523","page_count":4,"preset":"manga","python":"3.12.14","scenarios":[{"median_ms":8.16805200156523,"samples_ms":[8.16805200156523],"scenario":"init"},{"median_ms":92.03030000207946,"samples_ms":[92.03030000207946],"scenario":"cold_plan"},{"median_ms":92.55612199922325,"samples_ms":[90.10038399719633,106.65391600196017,94.19525999692269,83.46679299938842,92.55612199922325],"scenario":"plan_replay"},{"median_ms":10.88486099979491,"samples_ms":[10.88486099979491],"scenario":"structural_build"},{"median_ms":487.3465839991695,"samples_ms":[487.3465839991695],"scenario":"base_export"}],"schema_version":1}
+{"backend": "fixture", "chapter_id": "14141414-1414-4141-8141-141414141415", "dependencies": {"langgraph": "1.2.24", "langgraph-checkpoint-sqlite": "3.1.3", "pydantic": "2.14.4"}, "direction_id": "aa44bd6e626ef820c53b450df4db65e75610a9ff54b7d7b03fb3cd3de817dedd", "fixture": "tests/fixtures/mvp-v1/chapter.md", "fixture_sha256": "a3b563988454e3d3335eac2eb119901632a4149846d21a7ead94663fddc88623", "output_manifest_id": "7a5d7904f647f7a6c35d726ddea565f24f12ce07fe665aa8967cfc6a3e50a54e", "page_count": 4, "panel_count": 12, "platform": "Linux-6.18.65-1-lts-x86_64-with-glibc2.44", "preset": "manga", "project_id": "14141414-1414-4141-8141-141414141414", "python": "3.12.14", "render_dispatches": [{"calls": {"fetch_output": 1, "observe": 3, "preflight": 1, "submit": 1}, "state": "published"}, {"calls": {"fetch_output": 1, "observe": 3, "preflight": 1, "submit": 1}, "state": "published"}, {"calls": {"fetch_output": 1, "observe": 3, "preflight": 1, "submit": 1}, "state": "published"}, {"calls": {"fetch_output": 1, "observe": 3, "preflight": 1, "submit": 1}, "state": "published"}, {"calls": {"fetch_output": 1, "observe": 3, "preflight": 1, "submit": 1}, "state": "published"}], "run_id": "14141414-1414-4141-8141-141414141416", "scenarios": [{"dispatch_attempts": 0, "median_ms": 7.7048059974913485, "samples_ms": [9.127763001743006, 7.506351998017635, 7.492746000934858, 7.7048059974913485, 7.8493189976143185], "scenario": "init"}, {"dispatch_attempts": 7, "median_ms": 94.99176499957684, "samples_ms": [94.99176499957684, 166.22907299824874, 91.14338899962604, 87.31757699933951, 97.27536600257736], "scenario": "cold_plan"}, {"dispatch_attempts": 0, "median_ms": 5.617716000415385, "samples_ms": [5.556359999900451, 6.0831429982499685, 5.627393999020569, 5.617716000415385, 4.917954000120517], "scenario": "plan_replay"}, {"dispatch_attempts": 0, "median_ms": 10.70354699913878, "samples_ms": [12.928357999044238, 10.70354699913878, 10.397919999377336, 10.34077099757269, 11.446851000073366], "scenario": "structural_build"}, {"dispatch_attempts": 0, "median_ms": 370.81833699994604, "samples_ms": [395.80367600137834, 378.38095299957786, 361.2868119998893, 363.944648001052, 370.81833699994604], "scenario": "base_export"}, {"dispatch_attempts": 5, "median_ms": 2029.4140609985334, "samples_ms": [2023.9421000005677, 2023.3643089995894, 2033.3498809995945, 2032.0332559967937, 2029.4140609985334], "scenario": "fake_panel_render"}, {"dispatch_attempts": 0, "median_ms": 220.70408600120572, "samples_ms": [259.2417720006779, 216.71512499960954, 216.6543509993062, 220.70408600120572, 221.9391690014163], "scenario": "accepted_panel_export"}], "schema_version": 1}
 ```
 
 These are observations, not thresholds. Publication hashes above are

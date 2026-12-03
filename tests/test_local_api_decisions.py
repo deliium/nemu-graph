@@ -210,6 +210,10 @@ def test_concept_snapshot_registers_a_fresh_artist_round(
         for alternative in manifest["rounds"][0]["alternatives"]
         for sheet in alternative["sheets"]
     )
+    media_path = workspace.root / captured["options"].media_input
+    assert media_path.read_bytes() == captured["manifest"]
+    assert payload["result"]["media_sha256"] == hashlib.sha256(captured["manifest"]).hexdigest()
+    assert payload["result"]["media_input_reused"] is False
 
 
 def test_review_replay_with_a_different_identity_is_rejected(

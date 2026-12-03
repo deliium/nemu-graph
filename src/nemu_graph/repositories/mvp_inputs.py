@@ -9,16 +9,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from nemu_graph.domain.assets import AssetManifest
+from nemu_graph.domain.continuity import ContinuityInputV1, encode_continuity_input
 from nemu_graph.domain.project_codec import decode_json_object, encode_json
 from nemu_graph.domain.values import WorkspacePath
-from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
+from nemu_graph.errors import (
+    InvalidDataError,
+    NotFoundError,
+    StorageError,
+    WorkflowConflictError,
+)
 from nemu_graph.repositories.workspace import Workspace, owned_path, publish_exclusive
 
 try:  # pragma: no cover - platform import guard
@@ -116,6 +122,99 @@ def publish_init_intent(workspace: Workspace, intent: InitSeedIntentV1) -> bytes
     return data
 
 
+def prepare_destination(root: Path) -> Workspace:
+    """Inspect a requested project root before any workspace state is created."""
+
+    root = Path(root).expanduser()
+    try:
+        exists = root.exists()
+    except OSError:
+        raise StorageError("project destination could not be inspected") from None
+    if exists:
+        if root.is_symlink() or not root.is_dir():
+            raise InvalidDataError("project destination is not a directory")
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            raise StorageError("project destination could not be read") from None
+        if entries and not (root / "project.json").is_file():
+            raise InvalidDataError("project destination is not a project")
+    return Workspace(root)
+
+
+def descriptor_exists(workspace: Workspace) -> bool:
+    path = workspace.descriptor_path
+    try:
+        return path.exists()
+    except OSError:
+        raise StorageError("project descriptor could not be inspected") from None
+
+
+def publish_owned_exclusive(workspace: Workspace, relative_path: str, data: bytes) -> None:
+    """Publish exact bytes beneath the workspace without replacing other bytes."""
+
+    path = owned_path(workspace.root, relative_path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise StorageError("owned input directory could not be created") from None
+    try:
+        publish_exclusive(path, data)
+    except FileExistsError:
+        try:
+            existing = path.read_bytes()
+        except OSError:
+            raise StorageError("owned input could not be read") from None
+        if existing != data:
+            raise WorkflowConflictError("owned input already exists with other bytes") from None
+    except OSError:
+        raise StorageError("owned input could not be published") from None
+
+
+def ensure_empty_continuity(workspace: Workspace, story_plan_id: str) -> str:
+    """Publish the canonical empty continuity input for one story plan."""
+
+    document = ContinuityInputV1(story_plan_id=story_plan_id)
+    data = encode_continuity_input(document)
+    relative = f"scripts/nemu-generated/continuity/{story_plan_id}.json"
+    publish_owned_exclusive(workspace, relative, data)
+    return relative
+
+
+def read_owned_bytes(
+    workspace: Workspace,
+    relative_path: str,
+    *,
+    max_bytes: int,
+    missing_message: str = "owned input not found",
+    invalid_message: str = "owned input is invalid",
+) -> bytes:
+    """Read one bounded, regular, non-symlinked workspace file."""
+
+    try:
+        owned_path(workspace.root, relative_path)
+    except InvalidDataError:
+        raise InvalidDataError(invalid_message) from None
+    path = owned_path(workspace.root, relative_path)
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        raise NotFoundError(missing_message) from None
+    except OSError:
+        raise StorageError("owned input could not be read") from None
+    if not path.is_file():
+        raise InvalidDataError(invalid_message)
+    if status.st_size > max_bytes:
+        raise InvalidDataError(invalid_message)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise StorageError("owned input could not be read") from None
+    if len(data) > max_bytes:
+        raise InvalidDataError(invalid_message)
+    return data
+
+
 def read_owned_json(workspace: Workspace, relative_path: str) -> tuple[str, bytes]:
     """Read one bounded canonical JSON document beneath ``scripts/``."""
 
@@ -198,12 +297,17 @@ __all__ = [
     "acquire_init_lock",
     "assets_digest",
     "decode_intent",
+    "descriptor_exists",
     "encode_intent",
+    "ensure_empty_continuity",
     "has_imported_approvals",
     "is_empty_catalog",
+    "prepare_destination",
     "publish_init_intent",
+    "publish_owned_exclusive",
     "read_asset_manifest",
     "read_init_intent",
+    "read_owned_bytes",
     "read_owned_json",
     "release_init_lock",
 ]

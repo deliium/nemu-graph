@@ -10,6 +10,7 @@ import json
 import logging
 from datetime import UTC, datetime
 from typing import TextIO
+from uuid import UUID
 
 LOGGER_NAME = "nemu_graph"
 _ALLOWED_CONTEXT = (
@@ -58,7 +59,8 @@ class JsonLinesFormatter(logging.Formatter):
         }
         for field in _ALLOWED_CONTEXT:
             if hasattr(record, field):
-                payload[field] = getattr(record, field)
+                value = getattr(record, field)
+                payload[field] = str(value) if isinstance(value, UUID) else value
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 

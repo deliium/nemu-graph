@@ -78,6 +78,12 @@ from a published parent, and reads only receipt-backed immutable manifests or
 pages without a provider. See [Panel direction
 (v1-08)](docs/workflow-runtime.md#panel-direction-v1-08).
 
+`nemu catalog bootstrap` publishes an optional, versioned Visual Bible authoring
+catalog before planning. Story-only planning can stop for an explicit concept
+review; an approved visual revision is then passed to `nemu plan
+--visual-revision-id`, which reuses the story and continuity artifacts and only
+repins direction. See [V1 MVP Journey](docs/v1-mvp.md#optional-visual-bible-review-before-direction).
+
 `nemu structural-nemu` derives a deterministic multi-page SVG storyboard from a
 completed direction. It runs fully offline, reuses unchanged page objects by
 content fingerprint, and writes an immutable chapter manifest under

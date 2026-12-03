@@ -212,3 +212,31 @@ def test_duplicate_cached_nodes_are_not_double_counted(tmp_path) -> None:
     assert first == second
     planned = sum(stage.planned_units for stage in first.stages)
     assert planned == len(repository.stages(request.run_id))
+
+
+def test_review_usage_exposes_completed_attempt_latency(tmp_path) -> None:
+    fixture = make_review_fixture(tmp_path)
+    service, repository = open_service(fixture.workspace)
+    request = start_request(fixture, PageReviewTargetV1(page_id=fixture.page_ids[0]))
+    service.start(request, baseline_bytes(fixture))
+    attempt = repository.reserve_attempt(
+        run_id=request.run_id,
+        round=0,
+        effect_key="d" * 64,
+        stage="direction",
+        node_scope="page-1",
+    )
+    repository.complete_attempt(
+        run_id=request.run_id,
+        round=0,
+        effect_key="d" * 64,
+        ordinal=attempt.ordinal,
+        state="completed",
+        input_tokens=10,
+        output_tokens=4,
+        latency_ms=12,
+    )
+    usage = service.usage(request.run_id)
+    direction = next(stage for stage in usage.stages if stage.stage == "direction")
+    assert direction.completed_attempts == 1
+    assert direction.latency_ms == 12

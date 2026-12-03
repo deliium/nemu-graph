@@ -111,6 +111,7 @@ def plan_fixture(
     run_id: UUID | None = None,
     story_only: bool = False,
     visual_revision_id: UUID | None = None,
+    revision_id: UUID | None = None,
 ):
     run = uuid4() if run_id is None else run_id
     return plan_chapter(
@@ -118,7 +119,7 @@ def plan_fixture(
         PlanOptions(
             run_id=run,
             chapter_id=UUID(init["chapter_id"]),
-            revision_id=UUID(init["head_revision_id"]),
+            revision_id=revision_id or UUID(init["head_revision_id"]),
             script=copy_chapter(root),
             story_only=story_only,
             visual_revision_id=visual_revision_id,
