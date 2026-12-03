@@ -137,3 +137,41 @@ def test_reconnect_preserves_only_explicit_selection() -> None:
     )
     controller.reconnect()
     assert controller.state.status == "connected"
+
+
+def test_project_and_panel_selection_loads_exact_ids() -> None:
+    transport = FakeTransport()
+    controller = NemuController(_client(transport))
+    transport.queue(
+        200,
+        {"api_version": 1, "extensions": {"editor_reads": 1, "editor_commands": 1}},
+    )
+    transport.queue(
+        200,
+        {
+            "projects": [
+                {
+                    "project_id": "project",
+                    "title": "Project",
+                    "head_revision_id": "revision",
+                }
+            ]
+        },
+    )
+    transport.queue(
+        200,
+        {"pages": [{"page_id": "page", "chapter_id": "chapter"}], "next_cursor": None},
+    )
+    transport.queue(
+        200,
+        {"panels": [{"panel_id": "panel", "intent": "wide"}]},
+    )
+    controller.connect()
+    assert controller.state.projects[0]["project_id"] == "project"
+    assert controller.state.project_id == "project"
+    assert controller.state.revision_id == "revision"
+    assert controller.state.pages[0]["page_id"] == "page"
+    controller.select_page("page")
+    assert controller.state.selected_page_id == "page"
+    assert controller.state.panels[0]["panel_id"] == "panel"
+    assert controller.state.selected_panel_id == "panel"

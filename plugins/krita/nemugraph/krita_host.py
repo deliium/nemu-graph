@@ -231,13 +231,40 @@ def remove_node(document: Any, node_uuid: str) -> None:
         document.removeNode(node)
 
 
+def canvas_size(document: Any) -> Tuple[int, int]:
+    _require_host()
+    return int(document.width()), int(document.height())
+
+
+def export_png(document: Any, path: str) -> None:
+    """Export the document to a private PNG using explicit RGBA/sRGB settings."""
+
+    _require_host()
+    try:
+        from krita import InfoObject  # type: ignore
+    except ImportError:
+        raise HostError("host_unavailable", "Krita image info is unavailable") from None
+    info = InfoObject()
+    for key, value in (("alpha", True), ("compression", 6), ("sRGB", True)):
+        try:
+            info.setProperty(key, value)
+        except Exception:
+            pass
+    try:
+        document.exportImage(path, info)
+    except Exception:
+        raise HostError("export_failed", "Krita could not export the document") from None
+
+
 __all__ = [
     "HostDocumentInfo",
     "HostError",
     "HostNodeInfo",
     "add_group",
     "add_paint_layer",
+    "canvas_size",
     "decode_png_to_rgba",
+    "export_png",
     "inspect_document",
     "open_document",
     "read_annotation",

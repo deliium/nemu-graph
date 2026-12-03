@@ -28,7 +28,10 @@ from nemu_graph.errors import (
     WorkflowConflictError,
 )
 from nemu_graph.repositories.editor_bindings import EditorBindingsRepository
-from nemu_graph.repositories.editor_sync import prepare_artist_sync
+from nemu_graph.repositories.editor_sync import (
+    artist_sync_revision_id,
+    prepare_artist_sync,
+)
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
 from nemu_graph.repositories.local_api_requests import (
     CommandReceipt,
@@ -362,10 +365,50 @@ class LocalApiCommands:
             "page_count": result.page_count,
         }
 
+    def _sync_replay(self, command: PageSyncCommandV1) -> dict[str, object] | None:
+        """Return an already-committed artist revision for the same command ID."""
+
+        revision_id = artist_sync_revision_id(command.command_id)
+        store = SQLiteProjectStore.open_existing(
+            self._workspace, FilesystemArtifactStore(self._workspace)
+        )
+        try:
+            revision = store.load_project_revision(revision_id)
+        except NotFoundError:
+            return None
+        manifest = revision.manifest
+        if (
+            manifest.parent_revision_id != command.expected_head
+            or getattr(manifest, "origin", None) != "artist"
+        ):
+            raise WorkflowConflictError("artist sync replay identity does not match")
+        if revision.project.id != self._reads.project_id:
+            raise WorkflowConflictError("artist sync replay project does not match")
+        page = next(
+            (item for item in revision.editor_map.pages if item.page_id == command.page_id),
+            None,
+        )
+        working = None if page is None else page.working
+        if (
+            working is None
+            or working.path != command.path
+            or working.artist_revision_id != command.artist_save_id
+            or working.layers != command.layers
+        ):
+            raise WorkflowConflictError("artist sync replay mapping does not match")
+        return {
+            "committed_revision_id": str(revision_id),
+            "artist_revision_id": str(command.artist_save_id),
+            "current_head_revision_id": str(store.head_revision_id()),
+        }
+
     def _page_sync(self, command: PageSyncCommandV1) -> dict[str, object]:
-        self._require_compatible(command.expected_head)
         bindings = self._bindings()
         bindings.require_page(command.page_id)
+        replay = self._sync_replay(command)
+        if replay is not None:
+            return replay
+        self._require_compatible(command.expected_head)
         revision = self._reads.resolve(command.expected_head).revision
         prepared = prepare_artist_sync(
             self._workspace,
@@ -424,6 +467,19 @@ class LocalApiCommands:
         round_record = repository.get_round(command.run_id, command.round)
         if round_record is None:
             raise NotFoundError("review round not found")
+        prior = repository.get_decision(command.command_id)
+        if prior is not None and (
+            prior.run_id != command.run_id
+            or prior.round != command.round
+            or prior.interrupt_id != command.interrupt_id
+            or prior.actor_id != self._actor_id
+            or prior.candidate_id != command.candidate_id
+            or prior.candidate_digest != command.candidate_digest
+            or prior.action != command.action
+            or prior.expected_head != command.expected_creative_head
+            or prior.expected_parent != command.expected_incremental_revision_id
+        ):
+            raise WorkflowConflictError("review decision conflicts with prior use")
         edit: Any = None
         if command.edit is not None:
             try:

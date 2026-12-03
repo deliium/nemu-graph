@@ -11,6 +11,11 @@ import pytest
 import support
 from local_api_support import auth_headers, publish_api_fixture
 
+from nemu_graph.repositories.local_api_requests import (
+    acquire_execution_lock,
+    release_execution_lock,
+)
+from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.transport.local_api import LocalApiApp
 from nemu_graph.transport.local_api_commands import LocalApiCommands
 from nemu_graph.transport.local_api_models import PanelRenderCommandV1
@@ -143,3 +148,12 @@ def test_panel_render_submits_once_and_exposes_the_variant(tmp_path: Path) -> No
     assert media_type == "image/png"
     assert hashlib.sha256(media).hexdigest() == media_id
     assert media.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_execution_lock_is_project_scoped(tmp_path: Path) -> None:
+    workspace = Workspace(tmp_path / "workspace")
+    workspace.root.mkdir(parents=True)
+    handle = acquire_execution_lock(workspace)
+    release_execution_lock(handle)
+    again = acquire_execution_lock(workspace)
+    release_execution_lock(again)

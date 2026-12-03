@@ -31,6 +31,11 @@ from nemu_graph.errors import (
     WorkflowBusyError,
     WorkflowConflictError,
 )
+from nemu_graph.repositories.local_api_requests import (
+    acquire_execution_lock,
+    release_execution_lock,
+)
+from nemu_graph.repositories.workspace import Workspace
 from nemu_graph.transport.local_api_commands import (
     LocalApiCommands,
     receipt_to_job,
@@ -108,6 +113,12 @@ class LocalApiApp:
     @property
     def commands(self) -> LocalApiCommands:
         return self._commands
+
+    def acquire_execution_lock(self) -> object:
+        return acquire_execution_lock(Workspace(self._root))
+
+    def release_execution_lock(self, handle: object) -> None:
+        release_execution_lock(handle)
 
     def close(self) -> None:
         self._shutdown.set()
@@ -584,6 +595,7 @@ class _Handler(BaseHTTPRequestHandler):
     server_version = "NemuGraphLocalAPI/1"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = 10
 
     def do_GET(self) -> None:
         self._serve()
@@ -656,12 +668,24 @@ class LocalApiServer:
         self._app = app
         self._server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
         self._server.daemon_threads = True
+        self._server.request_queue_size = 16
         self._server.app = app  # type: ignore[attr-defined]
         self._port = int(self._server.server_address[1])
+        try:
+            self._lock = app.acquire_execution_lock()
+        except BaseException:
+            self._server.server_close()
+            raise
+        self._lock_released = False
 
     @property
     def port(self) -> int:
         return self._port
+
+    def _release_lock(self) -> None:
+        if not self._lock_released:
+            self._lock_released = True
+            self._app.release_execution_lock(self._lock)
 
     def serve_forever(self) -> None:
         _LOGGER.info(
@@ -672,6 +696,7 @@ class LocalApiServer:
             self._server.serve_forever(poll_interval=0.2)
         finally:
             self._server.server_close()
+            self._release_lock()
             self._app.close()
             _LOGGER.info(
                 "local API stopped",
@@ -680,6 +705,7 @@ class LocalApiServer:
 
     def shutdown(self) -> None:
         self._server.shutdown()
+        self._release_lock()
 
 
 def generate_token() -> str:

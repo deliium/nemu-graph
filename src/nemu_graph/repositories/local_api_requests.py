@@ -9,10 +9,16 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
-from nemu_graph.errors import StorageError, WorkflowConflictError
+from nemu_graph.errors import StorageError, WorkflowBusyError, WorkflowConflictError
 from nemu_graph.repositories.workspace import Workspace, owned_path
+
+try:  # pragma: no cover - the supported host is Linux
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
 
 _LOGGER = logging.getLogger("nemu_graph.repositories.local_api_requests")
 
@@ -367,4 +373,42 @@ class LocalApiRequestRepository:
         )
 
 
-__all__ = ["CommandReceipt", "LocalApiRequestRepository", "SnapshotReceipt"]
+def acquire_execution_lock(workspace: Workspace) -> Any:
+    """Hold one project-scoped OS execution lock for this server process."""
+
+    path = owned_path(workspace.root, ".nemu/local-api-execution.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        handle = path.open("a+b")
+    except OSError:
+        raise StorageError("editor execution lock could not be opened") from None
+    if _fcntl is not None:
+        try:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise WorkflowBusyError("another server is executing editor commands") from None
+        except OSError:
+            handle.close()
+            raise StorageError("editor execution lock could not be acquired") from None
+    return handle
+
+
+def release_execution_lock(handle: Any) -> None:
+    """Release the project-scoped OS execution lock."""
+
+    if _fcntl is not None:
+        try:
+            _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+        except OSError:
+            pass
+    handle.close()
+
+
+__all__ = [
+    "CommandReceipt",
+    "LocalApiRequestRepository",
+    "SnapshotReceipt",
+    "acquire_execution_lock",
+    "release_execution_lock",
+]

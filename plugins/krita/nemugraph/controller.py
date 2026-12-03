@@ -23,14 +23,17 @@ class ControllerState:
     status: str = "disconnected"
     epoch: int = 0
     capabilities: Dict[str, Any] = field(default_factory=dict)
+    projects: List[JSON] = field(default_factory=list)
     project_id: Optional[str] = None
     revision_id: Optional[str] = None
     pages: List[JSON] = field(default_factory=list)
+    panels: List[JSON] = field(default_factory=list)
     next_cursor: Optional[int] = None
     selected_page_id: Optional[str] = None
     selected_panel_id: Optional[str] = None
     concept_runs: List[JSON] = field(default_factory=list)
     selected_concept_run_id: Optional[str] = None
+    concept_round: Optional[JSON] = None
     jobs: Dict[str, JSON] = field(default_factory=dict)
     last_error: Optional[str] = None
 
@@ -91,6 +94,72 @@ class NemuController:
         self.state.capabilities = payload
         self.state.status = "connected"
         self._changed()
+        self._load_projects(self.state.epoch)
+
+    def _load_projects(self, epoch: int) -> None:
+        def loaded(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if error is not None or payload is None:
+                self._fail(error)
+                return
+            rows = payload.get("projects")
+            self.state.projects = (
+                [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+            )
+            visible = {
+                str(project.get("project_id"))
+                for project in self.state.projects
+                if project.get("project_id")
+            }
+            if self.state.project_id not in visible:
+                self.state.project_id = None
+                self.state.revision_id = None
+                self.state.pages = []
+                self.state.panels = []
+                self.state.selected_page_id = None
+                self.state.selected_panel_id = None
+            self._changed()
+            if self.state.project_id is None and self.state.projects:
+                first = self.state.projects[0].get("project_id")
+                if isinstance(first, str):
+                    self.select_project(first)
+            elif self.state.project_id is not None:
+                project = next(
+                    (
+                        item
+                        for item in self.state.projects
+                        if str(item.get("project_id")) == self.state.project_id
+                    ),
+                    None,
+                )
+                head = None if project is None else project.get("head_revision_id")
+                if isinstance(head, str):
+                    self.load_pages(self.state.project_id, head)
+
+        self._client.projects(self._guard(epoch, loaded))
+
+    def load_projects(self) -> None:
+        if self.state.status != "connected":
+            raise ControllerError("not_connected", "connection is not ready")
+        self._load_projects(self.state.epoch)
+
+    def select_project(self, project_id: str) -> None:
+        project = next(
+            (item for item in self.state.projects if str(item.get("project_id")) == project_id),
+            None,
+        )
+        if project is None:
+            raise ControllerError("project_not_found", "the selected project is unavailable")
+        head = project.get("head_revision_id")
+        if not isinstance(head, str):
+            raise ControllerError("revision_not_found", "the project has no published head")
+        self.state.project_id = project_id
+        self.state.revision_id = head
+        self.state.pages = []
+        self.state.panels = []
+        self.state.selected_page_id = None
+        self.state.selected_panel_id = None
+        self._changed()
+        self.load_pages(project_id, head)
 
     def _fail(self, error: Optional[ClientError]) -> None:
         self.state.status = "disconnected"
@@ -151,7 +220,36 @@ class NemuController:
     def select_page(self, page_id: str) -> None:
         self.state.selected_page_id = page_id
         self.state.selected_panel_id = None
+        self.state.panels = []
         self._changed()
+        if self.state.project_id is not None and self.state.revision_id is not None:
+            self.load_panels(self.state.project_id, self.state.revision_id, page_id)
+
+    def load_panels(self, project_id: str, revision_id: str, page_id: str) -> None:
+        if self.state.status != "connected":
+            raise ControllerError("not_connected", "connection is not ready")
+        epoch = self.state.epoch
+
+        def loaded(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if error is not None or payload is None:
+                self._fail(error)
+                return
+            rows = payload.get("panels")
+            self.state.panels = (
+                [item for item in rows if isinstance(item, dict)] if isinstance(rows, list) else []
+            )
+            visible = {
+                str(panel.get("panel_id")) for panel in self.state.panels if panel.get("panel_id")
+            }
+            if self.state.selected_panel_id not in visible:
+                self.state.selected_panel_id = None
+                if self.state.panels:
+                    first = self.state.panels[0].get("panel_id")
+                    if isinstance(first, str):
+                        self.state.selected_panel_id = first
+            self._changed()
+
+        self._client.panels(project_id, revision_id, page_id, self._guard(epoch, loaded))
 
     def load_concepts(self, project_id: str, chapter_id: str) -> None:
         if self.state.status != "connected":
@@ -171,7 +269,46 @@ class NemuController:
 
     def select_concept_run(self, run_id: str) -> None:
         self.state.selected_concept_run_id = run_id
+        self.state.concept_round = None
         self._changed()
+        run = next(
+            (item for item in self.state.concept_runs if str(item.get("run_id")) == run_id),
+            None,
+        )
+        if run is None or self.state.project_id is None:
+            return
+        round_number = run.get("round")
+        if not isinstance(round_number, int):
+            round_number = 0
+        self.load_concept_round(self.state.project_id, run_id, round_number)
+
+    def load_concept_round(self, project_id: str, run_id: str, round_number: int) -> None:
+        if self.state.status != "connected":
+            raise ControllerError("not_connected", "connection is not ready")
+        epoch = self.state.epoch
+
+        def loaded(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if error is not None or payload is None:
+                self._fail(error)
+                return
+            self.state.concept_round = payload
+            self._changed()
+
+        self._client.concept_round(project_id, run_id, round_number, self._guard(epoch, loaded))
+
+    def load_job(self, command_id: str) -> None:
+        if self.state.project_id is None:
+            raise ControllerError("not_connected", "connection is not ready")
+        epoch = self.state.epoch
+
+        def loaded(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if error is not None or payload is None:
+                return
+            self.state.jobs[command_id] = payload
+            self._changed()
+
+        self.state.jobs[command_id] = {"phase": "reserved"}
+        self._client.job_status(self.state.project_id, command_id, self._guard(epoch, loaded))
 
     def select_panel(self, panel_id: str) -> None:
         self.state.selected_panel_id = panel_id

@@ -13,8 +13,13 @@ import support
 from local_api_support import auth_headers, publish_api_fixture
 from test_concept_acceptance import sample_project
 
+from nemu_graph.errors import WorkflowConflictError
+from nemu_graph.repositories.revision_reviews import RevisionReviewRepository
 from nemu_graph.transport import workflow_runtime as transport_runtime
 from nemu_graph.transport.local_api import LocalApiApp
+from nemu_graph.transport.local_api_commands import LocalApiCommands
+from nemu_graph.transport.local_api_models import ReviewDecisionCommandV1
+from nemu_graph.transport.local_api_reads import LocalApiReads
 
 TOKEN = "decision-token"
 ACTOR = UUID("cccccccc-1111-4111-8111-cccccccccccc")
@@ -205,3 +210,46 @@ def test_concept_snapshot_registers_a_fresh_artist_round(
         for alternative in manifest["rounds"][0]["alternatives"]
         for sheet in alternative["sheets"]
     )
+
+
+def test_review_replay_with_a_different_identity_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = publish_api_fixture(tmp_path)
+    reads = LocalApiReads.open(fixture.workspace.root, bindings_path=fixture.bindings_path)
+    commands = LocalApiCommands(
+        fixture.workspace.root,
+        reads,
+        actor_id=ACTOR,
+        enabled=True,
+    )
+    run_id = UUID("f0000000-7777-4777-8777-f00000000000")
+    prior = SimpleNamespace(
+        run_id=run_id,
+        round=0,
+        interrupt_id="a-different-interrupt",
+    )
+    monkeypatch.setattr(
+        RevisionReviewRepository,
+        "get_round",
+        lambda self, run, round_number: SimpleNamespace(review_id=uuid4()),
+    )
+    monkeypatch.setattr(
+        RevisionReviewRepository,
+        "get_decision",
+        lambda self, decision_id: prior,
+    )
+    command = ReviewDecisionCommandV1(
+        kind="review_decision",
+        command_id=UUID("f0000000-8888-4888-8888-f00000000000"),
+        run_id=run_id,
+        interrupt_id="the-requested-interrupt",
+        round=0,
+        expected_creative_head=fixture.revision_id,
+        expected_incremental_revision_id=None,
+        candidate_id=UUID("f0000000-9999-4999-8999-f00000000000"),
+        candidate_digest="a" * 64,
+        action="approve",
+    )
+    with pytest.raises(WorkflowConflictError):
+        commands._review_decision(command)

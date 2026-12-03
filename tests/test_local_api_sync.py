@@ -11,6 +11,7 @@ from local_api_support import publish_api_fixture
 
 from nemu_graph.domain.editor_map import LayerBinding
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+from nemu_graph.repositories.local_api_requests import LocalApiRequestRepository
 from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.transport.local_api_commands import LocalApiCommands
 from nemu_graph.transport.local_api_models import PageSyncCommandV1
@@ -151,3 +152,30 @@ def test_stale_head_and_invalid_path_never_overwrite(tmp_path: Path) -> None:
     )
     assert linked.phase == "failed"
     assert linked.error_code == "invalid_data"
+
+
+def test_lost_acknowledgement_replays_the_committed_revision(tmp_path: Path) -> None:
+    fixture = publish_api_fixture(tmp_path)
+    commands = _commands(fixture)
+    kra = fixture.workspace.root / "krita" / "page-002.kra"
+    kra.write_bytes(b"artist-owned-kra-bytes")
+    save_id = UUID("dddddddd-6666-4666-8666-dddddddddddd")
+    layer_tag = UUID("eeeeeeee-6666-4666-8666-eeeeeeeeeeee")
+    command = _sync(
+        fixture,
+        save_id=save_id,
+        expected_head=fixture.revision_id,
+        path="krita/page-002.kra",
+        layer_tag=layer_tag,
+    )
+    committed = commands.execute(command)
+    assert committed.phase == "succeeded", committed.error_code
+    revision_id = UUID(str(committed.result["committed_revision_id"]))
+
+    # Simulate process loss after the native commit but before the receipt was
+    # marked succeeded, then replay the exact same saved intent.
+    LocalApiRequestRepository(fixture.workspace).set_phase(save_id, "running", stage="recovering")
+    replayed = commands.execute(command)
+    assert replayed.phase == "succeeded", replayed.error_code
+    assert replayed.result is not None
+    assert replayed.result["committed_revision_id"] == str(revision_id)

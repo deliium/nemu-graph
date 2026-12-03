@@ -170,6 +170,15 @@ class ApiClient:
         path = f"/v1/projects/{quote(project_id)}/concept-runs?{query}"
         self._request("GET", path, callback)
 
+    def visual_bible(
+        self,
+        project_id: str,
+        revision_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = f"/v1/projects/{quote(project_id)}/revisions/{quote(revision_id)}/visual-bible"
+        self._request("GET", path, callback)
+
     def reserve_job(
         self,
         project_id: str,
@@ -207,6 +216,20 @@ class ApiClient:
         callback: Callable[[Optional[JSON], Optional[ClientError]], None],
     ) -> None:
         path = f"/v1/projects/{quote(project_id)}/exports/{quote(export_id)}"
+        self._request("GET", path, callback)
+
+    def variants(
+        self,
+        project_id: str,
+        revision_id: str,
+        page_id: str,
+        panel_id: str,
+        callback: Callable[[Optional[JSON], Optional[ClientError]], None],
+    ) -> None:
+        path = (
+            f"/v1/projects/{quote(project_id)}/revisions/{quote(revision_id)}"
+            f"/pages/{quote(page_id)}/panels/{quote(panel_id)}/variants"
+        )
         self._request("GET", path, callback)
 
     def download(
@@ -334,31 +357,86 @@ class QtTransport(Transport):
             return
         timer = self._QTimer()
         timer.setSingleShot(True)
+        delivered = False
+        chunks: List[bytes] = []
+        if hasattr(reply, "setReadBufferSize"):
+            reply.setReadBufferSize(64 * 1024)
 
-        def on_timeout() -> None:
-            reply.abort()
-            callback(False, 0, {}, b"", "timeout")
+        def status_code() -> int:
+            return int(reply.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0)
 
-        timer.timeout.connect(on_timeout)
-        timer.start(timeout_ms)
-
-        def on_finished() -> None:
-            timer.stop()
-            status = int(reply.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0)
-            payload = bytes(reply.readAll())
-            response_headers = {
+        def headers() -> Dict[str, str]:
+            return {
                 bytes(key).decode("latin-1"): bytes(value).decode("latin-1")
                 for key, value in reply.rawHeaderPairs()
             }
+
+        def deliver(ok: bool, payload: bytes, error: str) -> None:
+            nonlocal delivered
+            if delivered:
+                return
+            delivered = True
+            timer.stop()
+            reply.deleteLater()
+            callback(ok, status_code(), headers(), payload, error)
+
+        def exceed_limit() -> bool:
+            declared = reply.rawHeader(b"Content-Length")
+            try:
+                declared_size = int(bytes(declared) or b"0")
+            except ValueError:
+                declared_size = 0
+            return (
+                declared_size > MAX_ARTIFACT or sum(len(chunk) for chunk in chunks) > MAX_ARTIFACT
+            )
+
+        def on_ready_read() -> None:
+            if delivered:
+                return
+            while reply.bytesAvailable() > 0:
+                chunk = bytes(reply.read(min(64 * 1024, reply.bytesAvailable())))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if exceed_limit():
+                    reply.abort()
+                    deliver(False, b"", "response_too_large")
+                    return
+
+        def on_timeout() -> None:
+            if delivered:
+                return
+            reply.abort()
+            deliver(False, b"", "timeout")
+
+        timer.timeout.connect(on_timeout)
+
+        def on_finished() -> None:
+            if delivered:
+                return
+            on_ready_read()
+            if delivered:
+                return
+            payload = b"".join(chunks)
+            if len(payload) > MAX_ARTIFACT:
+                deliver(False, b"", "response_too_large")
+                return
+            declared = reply.rawHeader(b"Content-Length")
+            if declared:
+                try:
+                    declared_size = int(bytes(declared))
+                except ValueError:
+                    declared_size = -1
+                if declared_size >= 0 and declared_size != len(payload):
+                    deliver(False, b"", "length_mismatch")
+                    return
             error = reply.error()
             ok = error == QNetworkReply.NoError
-            reply.deleteLater()
-            if len(payload) > MAX_ARTIFACT:
-                callback(False, status, response_headers, b"", "response_too_large")
-                return
-            callback(ok, status, response_headers, payload, "" if ok else "network_error")
+            deliver(ok, payload, "" if ok else "network_error")
 
+        reply.readyRead.connect(on_ready_read)
         reply.finished.connect(on_finished)
+        timer.start(timeout_ms)
 
 
 __all__ = [

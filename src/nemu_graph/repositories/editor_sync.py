@@ -24,6 +24,12 @@ from nemu_graph.repositories.workspace import Workspace, owned_path
 _SYNC_NAMESPACE = UUID("d8e1b0f4-2c2e-4e0c-9b1a-0e6b0b8b6f10")
 
 
+def artist_sync_revision_id(command_id: UUID) -> UUID:
+    """Return the deterministic artist revision for one command UUID."""
+
+    return uuid5(_SYNC_NAMESPACE, f"artist-sync:{command_id}")
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedSync:
     revision_id: UUID
@@ -70,7 +76,7 @@ def prepare_artist_sync(
     except (AttributeError, ValueError):
         raise InvalidDataError("working document bindings are invalid") from None
     _require_regular_artist_file(workspace, path)
-    revision_id = uuid5(_SYNC_NAMESPACE, f"artist-sync:{command_id}")
+    revision_id = artist_sync_revision_id(command_id)
     current_page = next(
         (item for item in revision.editor_map.pages if item.page_id == page_id), None
     )
@@ -124,4 +130,9 @@ def artist_working_path(workspace: Workspace, path: str) -> Path:
     return owned_path(workspace.root, path)
 
 
-__all__ = ["PreparedSync", "artist_working_path", "prepare_artist_sync"]
+__all__ = [
+    "PreparedSync",
+    "artist_sync_revision_id",
+    "artist_working_path",
+    "prepare_artist_sync",
+]

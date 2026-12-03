@@ -106,6 +106,7 @@ from nemu_graph.integrations.providers import build_llm_provider
 from nemu_graph.layout.structural_input import project_structural_inputs
 from nemu_graph.layout.structural_layout import layout_page, validate_layout
 from nemu_graph.repositories.filesystem import FilesystemArtifactStore
+from nemu_graph.repositories.review_invocation import review_invocation_gate
 from nemu_graph.repositories.revision_review_inputs import (
     read_review_decision,
     read_review_start,
@@ -2793,11 +2794,12 @@ def start_review(
                 return None
             return repository.read_member(page.page_id, member)
 
-    return open_review_service(
-        project_root,
-        render_policy=render_policy,
-        preview_loader=preview_loader,
-    ).start(start, baseline)
+    with review_invocation_gate(project_root):
+        return open_review_service(
+            project_root,
+            render_policy=render_policy,
+            preview_loader=preview_loader,
+        ).start(start, baseline)
 
 
 def review_status(project_root: Path, run_id: UUID) -> ReviewStatus:
@@ -2824,11 +2826,13 @@ def review_decide(
     decision_file: str,
 ) -> ReviewStatus:
     decision = read_review_decision(project_root, decision_file)
-    return open_review_service(project_root).decide(run_id, interrupt_id, decision)
+    with review_invocation_gate(project_root):
+        return open_review_service(project_root).decide(run_id, interrupt_id, decision)
 
 
 def review_continue(project_root: Path, run_id: UUID) -> ReviewStatus:
-    return open_review_service(project_root).continue_run(run_id)
+    with review_invocation_gate(project_root):
+        return open_review_service(project_root).continue_run(run_id)
 
 
 def review_render(project_root: Path, run_id: UUID, requirement_id: UUID) -> ReviewStatus:
@@ -2836,10 +2840,11 @@ def review_render(project_root: Path, run_id: UUID, requirement_id: UUID) -> Rev
         build_review_render_executor,
     )
 
-    return open_review_service(
-        project_root,
-        render_executor=build_review_render_executor(project_root),
-    ).complete_render(run_id, requirement_id)
+    with review_invocation_gate(project_root):
+        return open_review_service(
+            project_root,
+            render_executor=build_review_render_executor(project_root),
+        ).complete_render(run_id, requirement_id)
 
 
 def local_api_openapi(port: int) -> dict[str, object]:
