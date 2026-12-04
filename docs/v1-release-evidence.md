@@ -152,7 +152,9 @@ Freeze rules:
 - Host probe: `createDocument`, annotation round-trip, layer UUID round-trip and
   BGRA pixel readback pass.
 - Plugin: `nemugraph`, client, docker, extension and `krita_host` import;
-  `NemuGraphDocker()` constructs; `QtTransport` selects Qt 6.
+  `NemuGraphDocker()` constructs; `QtTransport` selects Qt 6. A live loopback
+  `ApiClient`/`QtTransport` capabilities call returned API v1 with the read-only
+  extension and ORA/SVG media types.
 - Page: 960×1440 ORA verifies and imports as 16 nodes / 7 groups. KRA save,
   close and reopen preserve the annotation, page identity and all 16 layer UUIDs.
 - Draft: one hidden generated draft appends under `Generated Drafts`; save/reopen
@@ -161,8 +163,8 @@ Freeze rules:
   annotation and artist save ID survive save/reopen.
 - Known failure: `setActiveNode` did not stick in the headless run; the manual
   Layers-docker selection fallback remains required.
-- Not exercised in this run: HTTP rerender/concept/export through the docker and
-  interactive GUI selection.
+- Not exercised in this run: HTTP command routes (rerender/concept/export)
+  through the docker and interactive GUI selection.
 
 ## Verdict
 

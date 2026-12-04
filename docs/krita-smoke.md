@@ -69,6 +69,7 @@ operator-local `kritarunner` wrapper; no product entry point launches Krita.
 | `nemugraph`, client, docker, extension and `krita_host` imports | PASS |
 | `NemuGraphDocker()` construction (`objectName=nemugraph`) | PASS |
 | `QtTransport` construction and Qt major selection | PASS, Qt 6 |
+| `ApiClient`/`QtTransport` capabilities against a live loopback Core | PASS: API v1, read-only extension, ORA/SVG media types |
 | Real page-3 ORA verify/import | PASS: 960×1440, 16 nodes, 7 role groups |
 | Save `.kra`, close, reopen | PASS: annotation, page identity and all 16 layer UUIDs match |
 | Native node inspection after reopen | PASS: 16 nodes |
@@ -77,7 +78,7 @@ operator-local `kritarunner` wrapper; no product entry point launches Krita.
 | Add hidden generated draft under `Generated Drafts` | PASS: 18 layers, prior UUIDs preserved |
 | Save/reopen after draft append | PASS: 18 layers, generated owner present, prior UUIDs preserved |
 | Native sync plan from saved map and native layers | PASS: `can_sync`, one command, pending annotation persisted across save/reopen |
-| HTTP rerender/concept/export through the docker on this host | NOT TESTED in this run |
+| HTTP command routes (rerender/concept/export) through the docker on this host | NOT TESTED in this run; capabilities/read transport passed |
 | Interactive `setActiveNode` selection with a real window | NOT TESTED (manual fallback remains) |
 
 ## 1. Host probe
