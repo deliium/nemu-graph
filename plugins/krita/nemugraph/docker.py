@@ -6,8 +6,12 @@ from typing import Optional
 
 try:  # pragma: no cover - only inside Krita
     from krita import DockWidget
-    from PyQt5.QtCore import QTimer
-    from PyQt5.QtWidgets import (
+except ImportError:  # host-free import
+    DockWidget = object  # type: ignore
+
+try:  # Krita 6 / Qt 6
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import (
         QComboBox,
         QFileDialog,
         QFormLayout,
@@ -19,11 +23,25 @@ try:  # pragma: no cover - only inside Krita
         QVBoxLayout,
         QWidget,
     )
-except ImportError:  # host-free import
-    DockWidget = object  # type: ignore
-    QTimer = None  # type: ignore
-    QComboBox = QFileDialog = QFormLayout = QHBoxLayout = QLabel = object  # type: ignore
-    QLineEdit = QPlainTextEdit = QPushButton = QVBoxLayout = QWidget = object  # type: ignore
+except ImportError:
+    try:  # Krita 5 / Qt 5
+        from PyQt5.QtCore import QTimer  # type: ignore[no-redef]
+        from PyQt5.QtWidgets import (  # type: ignore[no-redef]
+            QComboBox,
+            QFileDialog,
+            QFormLayout,
+            QHBoxLayout,
+            QLabel,
+            QLineEdit,
+            QPlainTextEdit,
+            QPushButton,
+            QVBoxLayout,
+            QWidget,
+        )
+    except ImportError:  # host-free import
+        QTimer = None  # type: ignore
+        QComboBox = QFileDialog = QFormLayout = QHBoxLayout = QLabel = object  # type: ignore
+        QLineEdit = QPlainTextEdit = QPushButton = QVBoxLayout = QWidget = object  # type: ignore
 
 from .client import ApiClient, ClientError, QtTransport
 from .controller import NemuController
@@ -120,7 +138,8 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         form = QFormLayout()
         self._port = QLineEdit("8765")
         self._token = QLineEdit()
-        self._token.setEchoMode(QLineEdit.Password)
+        echo_mode = getattr(QLineEdit, "EchoMode", QLineEdit)
+        self._token.setEchoMode(echo_mode.Password)
         self._connect = QPushButton("Connect")
         self._connect.clicked.connect(self.connect_to_core)
         form.addRow("Port", self._port)

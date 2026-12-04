@@ -6,11 +6,11 @@
 
 | Field | Value |
 |---|---|
-| Acceptance target | KDE Krita **5.2.13**, Linux x86-64 AppImage |
-| Target runtime | Qt 5 / PyQt5, Python 3.9+ source compatibility |
-| Historical 2026-12-02 Xvfb result | **Passed** the recorded host, import, save, sync, rerender, refresh, conflict and disconnect walk-through. This is scoped to that Xvfb build and does not certify the current release candidate. |
-| Current V1 acceptance result | **NOT TESTED** — no interactive Krita 5.2.13 host was available while preparing the v1-15 candidate. |
-| Recorded build | `krita 5.2.13 (git 6d3651a)` AppImage, Python `3.10.7`, Qt/PyQt `5.15.7`, Linux x86-64 |
+| Acceptance target | KDE Krita **6.0.5**, Linux x86-64 |
+| Target runtime | Qt 6 / PyQt6, Python 3.14 embedded, Python 3.9+ source compatibility |
+| Current 2026-12-04 native result | **PASS (host actions)** — host probe, plugin import, docker construction, page-3 ORA import, KRA save/reopen, additive draft append, and sync planning/pending persistence. HTTP rerender/concept/export and full interactive GUI remain separately tracked. |
+| Historical 2026-12-02 Xvfb result | **Passed** the older 5.2.13 walk-through; scoped to that build and not current acceptance. |
+| Recorded build | `krita 6.0.5`, Python `3.14.10`, Qt/PyQt `6.12.1`, Linux x86-64 |
 | Probe | `plugins/krita/tests/host_probe.py` plus the repository smoke harness |
 
 ### Recorded host results
@@ -51,6 +51,34 @@ or indexes.
 Do not mark the plugin fully supported on a build until the remaining checklist
 rows below are filled with that build's real output. Offline contract tests are
 not a substitute for real GUI and layer operations.
+
+## 0. Current Krita 6.0.5 native run (2026-12-04)
+
+Host: Krita **6.0.5**, embedded Python **3.14.10**, Qt/PyQt **6.12.1**, Linux
+x86-64. PyQt6 came from the distribution package (`python-pyqt6`), matching the
+host Qt6 libraries. The plugin keeps the PyQt5 fallback for Krita 5.
+
+Run `plugins/krita/tests/host_probe.py` through `kritarunner` (or Scripter on an
+interactive host). The page/save/sync probe used the exact acceptance ORA from
+`tests/test_page_export_cli.py::test_krita_acceptance_package` and an
+operator-local `kritarunner` wrapper; no product entry point launches Krita.
+
+| Check | Result |
+|---|---|
+| Host probe: `createDocument`, annotation round-trip, layer UUID round-trip, BGRA pixel readback | PASS |
+| `nemugraph`, client, docker, extension and `krita_host` imports | PASS |
+| `NemuGraphDocker()` construction (`objectName=nemugraph`) | PASS |
+| `QtTransport` construction and Qt major selection | PASS, Qt 6 |
+| Real page-3 ORA verify/import | PASS: 960×1440, 16 nodes, 7 role groups |
+| Save `.kra`, close, reopen | PASS: annotation, page identity and all 16 layer UUIDs match |
+| Native node inspection after reopen | PASS: 16 nodes |
+| Layer selection by UUID in this headless run | FAIL (documented manual Layers-docker fallback) |
+| PNG decode via host adapter | PASS: 960×1440 RGBA |
+| Add hidden generated draft under `Generated Drafts` | PASS: 18 layers, prior UUIDs preserved |
+| Save/reopen after draft append | PASS: 18 layers, generated owner present, prior UUIDs preserved |
+| Native sync plan from saved map and native layers | PASS: `can_sync`, one command, pending annotation persisted across save/reopen |
+| HTTP rerender/concept/export through the docker on this host | NOT TESTED in this run |
+| Interactive `setActiveNode` selection with a real window | NOT TESTED (manual fallback remains) |
 
 ## 1. Host probe
 

@@ -1,8 +1,8 @@
 # V1 release evidence
 
 Status: **measured at candidate `be95388dd0278d6e1098dff61a20f87c9e7326c7`**.
-Verdict: **NOT VERIFIED** — required native Krita 5.2.13 and live ComfyUI rows are
-`NOT TESTED`.
+Verdict: **NOT VERIFIED** — Krita 6.0.5 host actions pass, but live ComfyUI and
+full native HTTP/GUI legs are `NOT TESTED`.
 
 This file is the single release record for NemuGraph V1. The matrix below is
 frozen by Task 9. Task 10 builds exclusively from `git archive` of the candidate
@@ -15,7 +15,7 @@ row names a candidate SHA, it is not release evidence.
 |---|---|
 | `offline` | Socket-disabled suite, fixtures, fake providers, deterministic artifacts. |
 | `loopback` | Isolated real loopback process through the installed wheel. |
-| `native-host` | Real Krita 5.2.13 AppImage with the packaged plugin. |
+| `native-host` | Real Krita 6.0.5 Linux host with the packaged plugin. |
 | `live-service` | Real ComfyUI 0.47.0 or an explicitly authorized DeepSeek call. |
 | `historical` | A dated observation from an older SHA or environment; never current acceptance. |
 
@@ -48,7 +48,7 @@ Disposition values: `confirmed`, `resolved on candidate`, `still unverified`,
 | Strict typing | Audit ran `python -m mypy src/nemu_graph` and reported PASS; preflight ran `.venv/bin/mypy --cache-dir /dev/null src/nemu_graph` and found four errors. Planning rerun at `a36dbec` with mypy 1.20.2 found four `unused-ignore` errors in 121 files (`revision_reviews.py:235,1400`, `local_api_commands.py:487`, `local_api.py:57`). | Task 2 reruns the exact command; no strictness change. | Task 2 | confirmed |
 | Clean install / unsupported minor | 3.12 passed 1,118 tests with 5 skips. Local 3.13 lacked page-export codecs (57 failures, 1,046 passes, 5 skips); no distinct 3.13 logic failure established. No locked resolution or isolated wheel test. | Hash-locked 3.12/3.13 source and wheel installs plus the full suite; Task 3/10. | Task 3 | resolved on candidate (development run; Task 10 republishes) |
 | Installed CLI | Cold `nemu plan` failed with `generation_not_configured`; the offline stub produced no buildable direction. Fixture injection produced four RTL pages and twelve panels, verified exports, and byte-identical rebuilds. | Installed-wheel fixture journey on `tests/fixtures/mvp-v1/chapter.md`; cold provider-disabled negative case; Task 4/10. | Task 4 | resolved on candidate (development run; Task 10 republishes) |
-| Packaged Docker / save / host | The 5.2.13 claim contradicted unchecked steps; the audit host had only 6.0.5. Historical December 2 Xvfb evidence is scoped to that run. Shipping-path defects were reported for default construction, bindings, callback order and explicit save/recovery. | Task 5 repairs shipped contracts; Task 6 prepares interactive 5.2.13 evidence. | Task 5, Task 6 | resolved on candidate (offline regressions; native host still unverified) |
+| Packaged Docker / save / host | The old 5.2.13 claim contradicted unchecked steps. On 2026-12-04 the acceptance target was deliberately changed to Krita 6.0.5, which is installed on this host. Shipping-path defects were reported for default construction, bindings, callback order and explicit save/recovery. | Task 5 repairs shipped contracts; the Krita 6.0.5 native run covers probe, plugin import, docker construction, ORA import, KRA save/reopen, additive draft and sync planning. | Task 5, Task 6 | resolved on candidate for tested host actions; HTTP/GUI legs still unverified |
 | Panel mapping / async / concept | Preflight reported shipped defects in registration, delayed callbacks and concept round authority. Existing fake-host tests hide delayed callbacks and disconnect before completion. | Task 5 delayed-callback, stale-epoch and concept-round regressions. | Task 5 | resolved on candidate |
 | Layered artifact spec | API OpenAPI equality and 27 routes passed; both generator and checked artifact can be wrong together. Runtime `layeredArtifact` serves ORA/SVG bytes while the spec advertises JSON. | Task 5 runtime/spec binary parity with digest and media-type fixtures. | Task 5 | resolved on candidate |
 | Review identity / replay | Terminal review identity bypass was not covered; exact actor/body/run/interrupt mismatches and CLI/API concurrency were unproven. | `tests/test_local_api_decisions.py` terminal CLI replay, isolated mismatch copies, and cross-process gate race. | Task 1 | resolved on candidate |
@@ -56,7 +56,7 @@ Disposition values: `confirmed`, `resolved on candidate`, `still unverified`,
 | ComfyUI live | No live server result; mocks cover unavailable and ambiguous outcomes. | Opt-in test now counts one real `POST /prompt`, verifies the published PNG and proves zero-dispatch replay; no local server was available for this candidate, so the live row is NOT TESTED. | Task 7 | still unverified |
 | DeepSeek live | No live result; the legacy opt-in request had only a post-response length assertion. No authorization or budget was recorded. | Bounded `generate_structured` smoke plus socket-disabled authorization, endpoint, price, over-budget and metering negatives; paid execution was not authorized, so the live row is NOT TESTED. | Task 8 | still unverified |
 | Architecture / roadmap / status docs | P2 findings: stale architecture, roadmap and v1-14 status; contradictory Krita/API/release claims. | Task 9 reconciles docs, roadmap numbering and v1-14 implementation status. | Task 9 | confirmed |
-| Native host acceptance | No supported native host acceptance on the audit machine. | Task 6 prepared the checklist and `tests/krita_release_server.py`; the interactive 5.2.13 run remains NOT TESTED in this environment. | Task 6, Task 10 | still unverified — NOT TESTED on this candidate |
+| Native host acceptance | The audit host ran Krita 6.0.5 but the old target was 5.2.13. | Target changed to Krita 6.0.5; the native run passes host probe, plugin import, docker construction, page-3 ORA import, KRA save/reopen, additive draft and sync planning/pending. Interactive selection and HTTP rerender/concept/export remain separately unverified. | Task 6, Task 10 | partially resolved on candidate |
 
 ## Candidate matrix (frozen by Task 9)
 
@@ -79,7 +79,8 @@ Freeze rules:
 | Installed-wheel fixture journey | PASS | PASS | offline | 1 journey test each; wheel `488e532a...` |
 | Isolated real loopback CLI lifecycle | PASS: 3 tests | PASS: 3 tests | loopback | installed wheel, real 127.0.0.1 and fixture release server |
 | Review identity / race / packaged editor regressions | PASS | PASS | offline | part of the full suite |
-| Real Krita 5.2.13 edit/sync/save/reopen/attachment | NOT TESTED | n/a | native-host | only Krita 6.0.5 present; not the accepted target |
+| Real Krita 6.0.5 host probe/import/save/reopen/append/sync-plan | PASS | n/a | native-host | 16 nodes/7 groups imported; 18 layers after additive draft; pending sync survived save/reopen |
+| Real Krita 6.0.5 HTTP rerender/concept/export and interactive GUI | NOT TESTED | n/a | native-host | not exercised in the headless `kritarunner` run |
 | Real ComfyUI 0.47.0 publish and replay | NOT TESTED | n/a | live-service | no compatible local server available |
 | Authorized budgeted DeepSeek structured smoke | NOT TESTED | optional | live-service | no current paid authorization |
 
@@ -114,7 +115,9 @@ Freeze rules:
 | 2026-12-04 | `be95388` archive, 3.12/3.13 wheel venvs | build wheel, install with `--no-index --no-deps`, `pip check`, `nemu --version`, `nemu config-check`, installed journey | PASS both; wheel SHA-256 `488e532a24d5e83478aa67aa824b48bd39424ed6ae25914c8d8ee14ab7bd64d9` |
 | 2026-12-04 | `be95388` archive, 3.12/3.13 wheel venvs | `NEMU_MVP_LOOPBACK=1 pytest -o addopts= --allow-hosts=127.0.0.1 tests/test_mvp_loopback.py` | PASS: 3 tests each |
 | 2026-12-04 | `be95388` archive | `python plugins/krita/package_plugin.py --output nemugraph-krita-v1.zip` | PASS: 38,677 bytes, 14 members, SHA-256 `f4499ce1d3850d6cd2f37a32cfee9c82b7c15f346d8ae20073c0a0882d454853` |
-| 2026-12-04 | `be95388` candidate host | Krita 5.2.13 native checklist / ComfyUI 0.47.0 live / authorized DeepSeek | NOT TESTED: host has Krita 6.0.5 only, no compatible ComfyUI server, no paid authorization |
+| 2026-12-04 | `be95388` candidate host | Krita 6.0.5 host probe via `kritarunner` | PASS: Krita 6.0.5, Python 3.14.10, Qt/PyQt 6.12.1; annotation, UUID and BGRA pixel round-trips |
+| 2026-12-04 | `be95388` candidate host | Krita 6.0.5 plugin import, docker construction, page-3 ORA import/save/reopen/additive draft/sync plan | PASS: 16 nodes/7 groups, 18 layers after draft, pending annotation persisted; `setActiveNode` needs the manual fallback |
+| 2026-12-04 | `be95388` candidate host | ComfyUI 0.47.0 live / authorized DeepSeek | NOT TESTED: no compatible ComfyUI server, no paid authorization |
 
 ## Frozen candidate measurements
 
@@ -130,16 +133,43 @@ Freeze rules:
   `f4499ce1d3850d6cd2f37a32cfee9c82b7c15f346d8ae20073c0a0882d454853`.
 - Offline suite: 1,135 passed, 6 skipped on both minors. Loopback: 3 passed on
   both minors. Installed-wheel journey: 1 passed on both minors.
-- Native host: the machine exposes Krita 6.0.5, which is explicitly not the
-  accepted 5.2.13 target. The interactive 5.2.13 checklist is **NOT TESTED**.
+- Native host: Krita 6.0.5 host probe, plugin import, docker construction,
+  page-3 ORA import, KRA save/reopen, additive draft append and sync
+  planning/pending pass. HTTP rerender/concept/export and interactive
+  `setActiveNode` remain **NOT TESTED** in the headless run.
 - ComfyUI: no compatible loopback server was available. **NOT TESTED**.
 - DeepSeek: no current paid authorization or approved budget. **NOT TESTED**.
 
+### Krita 6.0.5 native run (2026-12-04)
+
+- Host: KDE Krita `6.0.5`, embedded CPython `3.14.10`, Qt/PyQt `6.12.1`,
+  Linux x86-64.
+- Bindings: distribution `python-pyqt6` package; the plugin supports PyQt6 and
+  keeps the PyQt5 fallback for Krita 5.
+- Entry point: `kritarunner -s <operator-module>` imported the checked-in
+  `plugins/krita` package and the exact page-3 ORA generated by
+  `tests/test_page_export_cli.py::test_krita_acceptance_package`.
+- Host probe: `createDocument`, annotation round-trip, layer UUID round-trip and
+  BGRA pixel readback pass.
+- Plugin: `nemugraph`, client, docker, extension and `krita_host` import;
+  `NemuGraphDocker()` constructs; `QtTransport` selects Qt 6.
+- Page: 960×1440 ORA verifies and imports as 16 nodes / 7 groups. KRA save,
+  close and reopen preserve the annotation, page identity and all 16 layer UUIDs.
+- Draft: one hidden generated draft appends under `Generated Drafts`; save/reopen
+  keeps 18 layers, the generated owner and every prior UUID.
+- Sync: native sync planning returns `can_sync` with one command; the pending
+  annotation and artist save ID survive save/reopen.
+- Known failure: `setActiveNode` did not stick in the headless run; the manual
+  Layers-docker selection fallback remains required.
+- Not exercised in this run: HTTP rerender/concept/export through the docker and
+  interactive GUI selection.
+
 ## Verdict
 
-**NOT VERIFIED.** Offline, installed-wheel and loopback readiness pass at the
-frozen candidate, but two required release gates — real Krita 5.2.13 artist
-preservation and real ComfyUI publish/replay — have no acceptable evidence, and
-the optional paid DeepSeek smoke was not authorized. Required rows that were not
-run prevent a positive V1 verdict. Narrower offline readiness is reported above
+**NOT VERIFIED.** Offline, installed-wheel, loopback and Krita 6.0.5 host-action
+readiness pass at the frozen candidate. The required real ComfyUI publish/replay
+gate still has no acceptable evidence; the Krita 6.0.5 HTTP rerender/concept/
+export and interactive GUI legs were not exercised; and the optional paid
+DeepSeek smoke was not authorized. Required rows that were not run prevent a
+positive V1 verdict. Narrower offline and host-action readiness is reported above
 and is not a full V1 acceptance.

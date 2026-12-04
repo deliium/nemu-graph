@@ -22,7 +22,7 @@ current candidate passes V1 acceptance. `v1-15` owns the SHA-bound release gate.
 - [x] **v1-10 ComfyUI Render Backend** — opt-in draft rendering with a durable render journal, prompt IDs, reconciliation, and immutable media.
 - [x] **v1-11 Layered Page Composition and Export** — deterministic OpenRaster, PNG, PDF, layer-map, and text-source publication per page.
 - [x] **v1-12 Review and Incremental Revision** — scoped human review, single-panel revisions, durable decisions, and accepted-review export.
-- [x] **v1-13 Krita Plugin and Local API** — authenticated loopback API, opt-in command extension, packaged PyQt5 docker, verified import, sync, and concept actions.
+- [x] **v1-13 Krita Plugin and Local API** — authenticated loopback API, opt-in command extension, packaged PyQt5/PyQt6 docker, verified import, sync, and concept actions.
 - [x] **v1-14 End-to-End MVP** — implementation-complete project-to-export journey with optional concept art and editor handoff. V1 release sign-off is tracked by v1-15.
 - [ ] **v1-15 Release Stabilization** — final V1 acceptance: clean locked installs, installed-CLI journey, real Krita/ComfyUI checks, strict gates, and SHA-bound evidence.
 

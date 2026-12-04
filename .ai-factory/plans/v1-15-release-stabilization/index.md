@@ -20,7 +20,7 @@ Goals:
 3. Make fresh-environment installation and testing reproducible.
 4. Add a public offline demo or fixture-backed CLI smoke test.
 5. Verify the installed nemu entry point end-to-end.
-6. Validate the real Krita 5.2.13 workflow and preserve artist edits.
+6. Validate the real Krita 6.0.5 workflow and preserve artist edits.
 7. Verify one live ComfyUI render and safe replay.
 8. Add an optional budget-limited DeepSeek smoke test.
 9. Correct contradictory Krita, API, roadmap and release documentation.
@@ -67,7 +67,7 @@ Rationale: The existing roadmap predates this stabilization milestone; the v1-14
 | Audit finding | Planning disposition |
 |---|---|
 | P1-1 / P2-5: cold `nemu plan` failed with `generation_not_configured`; the offline stub produced no buildable direction. Fixture injection did yield four RTL pages and twelve panels, verified exports and byte-identical rebuilds. | State the provider requirement and add the checked-in fixture-backed smoke as the audit's explicit alternative. Exercise the non-editable installed executable with fixture cold setup and real CLI plan replay/build/export/bindings. |
-| P1-2: the 5.2.13 claim contradicted unchecked steps; audit host had only 6.0.5. | Preserve December 2 Xvfb evidence under its limited scope. Repair independently confirmed shipped defects and require current, interactive 5.2.13 artist preservation evidence. |
+| P1-2: the old 5.2.13 claim contradicted unchecked steps; the audit host had 6.0.5. | The acceptance target changed to Krita 6.0.5 on 2026-12-04 at the operator's request. Preserve the December 2 5.2.13 Xvfb evidence as historical. Repair independently confirmed shipped defects and record current 6.0.5 host evidence. |
 | P1-3 / P2-4: 3.12 passed 1,118 tests with 5 skips; local 3.13 lacked page-export codecs (57 failures, 1,046 passes, 5 skips). No distinct 3.13 logic failure was established; no locked resolution or isolated wheel test. | Pin complete verification environments for existing CI minors and verify both clean builds. Keep runtime extras optional; full test installation includes them. |
 | Audit used `python -m mypy src/nemu_graph` and reported PASS. The V2 preflight used `.venv/bin/mypy --cache-dir /dev/null src/nemu_graph` and reported four errors. | The exact latter command was rerun at the audit SHA with mypy 1.20.2: four `unused-ignore` errors across 121 files. Treat exact strict gate as FAIL at baseline; preserve both historical observations. |
 | API OpenAPI equality and 27 routes passed; the V2 preflight flagged binary payload mismatch. | Generator and checked artifact can agree and both be wrong. Confirmed `layeredArtifact` runtime ORA/SVG vs spec JSON; also close terminal review identity bypass and prove CLI/API concurrency. `workspace_binding.py` and test are now tracked, so the older missing-file finding is resolved for source but still checked in the plugin zip. |
@@ -82,7 +82,7 @@ Authority: the original request defines acceptance, payment and scope; the indep
 | Cold planning with providers disabled reports the existing fixed error; the public fixture smoke seeds via the existing fixture provider and replays pinned IDs through the actual installed console script without dispatch. Default workflows and machine-readable payloads stay stable. | Audit P1-1/P2-5; `tests/mvp_support.py::plan_fixture`, `transport/mvp_planning.py::plan_chapter` | Task 4 negative operation plus clean wheel journey on `tests/fixtures/mvp-v1/chapter.md`, all build/export IDs and member hashes. |
 | Optional runtime extras vs full release-tooling environment. Only the version- and hash-locked installation is used for suite acceptance. | Audit P1-3/P2-4; `[project.optional-dependencies]`; CI | Clean 3.12/3.13 installs, wheel recipe and extras closure, exact strict mypy, socket-disabled tests and real loopback through the installed wheel. |
 | Read-only by default; authenticated commands require explicit opt-in/reviewer. Artifact detail receives binary ORA/SVG; collection remains JSON. Exact completed review replay returns prior result, changed identity/body conflicts; at most one acceptance across CLI/API. | V2 preflight; `LocalApiApp`, `RevisionReviewService`, `journal_decision` | Binary digest/spec tests, a same-ID changed actor/body regression and concurrent entry-point acceptance test. |
-| Working `.kra` is native artist-owned. Sync requires a valid binding and deliberate save. After restart, distinguish a missing receipt, reserved/running work and terminal outcomes; any retry uses the same validated identity. Add a draft hidden, once, without replacing prior layers. | Audit P1-2; V1-14 editor phase; `docs/krita-smoke.md` sections 4–7 | Actual 5.2.13 installed plugin: working-map and sentinel readback after save, sync, rerender, attach and fresh-host reopen. Fixture render, if used in Krita, labeled separately. |
+| Working `.kra` is native artist-owned. Sync requires a valid binding and deliberate save. After restart, distinguish a missing receipt, reserved/running work and terminal outcomes; any retry uses the same validated identity. Add a draft hidden, once, without replacing prior layers. | Audit P1-2; V1-14 editor phase; `docs/krita-smoke.md` sections 0 and 4–7 | Actual Krita 6.0.5 installed plugin: host probe, page import, save/reopen, additive draft and sync planning/pending. Rerender/concept/export and interactive GUI legs are separately tracked. |
 | Real ComfyUI first dispatch publishes one pinned PNG; exact published replay is local and changed input conflicts. Ambiguous dispatch uses the same prompt UUID and never resubmits. | Audit §§6, 8; `docs/comfyui-rendering.md`; `render_runtime.py` | One counted real submit and immutable replay, plus separately identified simulated uncertainty coverage. |
 | DeepSeek without current authorization/budget has no dispatch; approved smoke uses one fixed capped attempt with no automatic resend. | Original Request; audit §§6, 10; `DeepSeekProvider.generate_structured` | No-authorization and budget tests, then optional live result with attempt count/usage or explicit NOT TESTED. |
 
@@ -90,7 +90,7 @@ Authority: the original request defines acceptance, payment and scope; the indep
 
 - Keep CLI thin, assembly in `transport/`, domain IO-free, persistence and artifact verification in repositories, and providers behind existing adapters. No new API major, workflow scheduler, schemas, project migrations or V2 work.
 - Use one tracked candidate SHA on `main`. Verification archives that SHA into ordinary files for clean builds; no worktrees or checkouts on another branch. Commit the final evidence separately so it can refer to the immutable candidate.
-- Treat current native Krita 5.2.13 and real ComfyUI publish/replay as full-release gates. DeepSeek is optional and independently reported. Missing host/service/authorization is an execution gate for that row, not assumed evidence or permission. No integrations were run while creating this plan.
+- Treat current native Krita 6.0.5 and real ComfyUI publish/replay as full-release gates. DeepSeek is optional and independently reported. Missing host/service/authorization is an execution gate for that row, not assumed evidence or permission. The 6.0.5 target was set after planning and recorded in the evidence file.
 
 ## Phase Index
 
@@ -122,7 +122,7 @@ Authority: the original request defines acceptance, payment and scope; the indep
 ### Phase 3: Krita and API
 
 - [x] Task 5: Repair shipped Docker and API contracts ([details](phase-03-krita-and-api.md#task-5-repair-shipped-docker-and-api-contracts)) (depends on 1)
-- [x] Task 6: Prepare real Krita 5.2.13 acceptance ([details](phase-03-krita-and-api.md#task-6-prepare-real-krita-5213-acceptance)) (depends on 4, 5)
+- [x] Task 6: Prepare real Krita 6.0.5 acceptance ([details](phase-03-krita-and-api.md#task-6-prepare-real-krita-605-acceptance)) (depends on 4, 5)
 
 ### Phase 4: Live smokes
 
@@ -147,7 +147,7 @@ All checkpoints stay on `main`. Stage only V1 deliverables.
 - Audit and V2 preflight observations have a documented disposition, including the exact no-cache mypy result and confirmed regression evidence.
 - The documented environment installs in clean Linux 3.12/3.13 runs; full offline suite, strict mypy, Ruff lint/format and isolated loopback pass.
 - The installed wheel's `nemu` drives the fixture-backed project journey, including persistence and byte verification. Cold fixture setup is separately identified.
-- Real Krita 5.2.13 preserves artist corrections across save, sync, rerender, attach and reopen; real ComfyUI publishes once and replays safely. Both providers have explicit PASS, FAIL or NOT TESTED results.
+- Real Krita 6.0.5 preserves artist corrections across save, sync, rerender, attach and reopen; real ComfyUI publishes once and replays safely. Both providers have explicit PASS, FAIL or NOT TESTED results.
 - Release docs, roadmap and API spec match verified behavior. `docs/v1-release-evidence.md` binds all claims to the exact tested SHA and derives the V1 verdict from the required gates.
 
 ## Follow-up

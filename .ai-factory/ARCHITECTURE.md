@@ -49,7 +49,7 @@ src/nemu_graph/
 ├── errors.py        # Stable NemuError taxonomy
 ├── cli.py           # Installed entry point (thin presentation)
 └── __main__.py      # Module entry point delegating to cli
-plugins/krita/       # Host-only PyQt5/LibKis plugin (never imported by Core)
+plugins/krita/       # Host-only PyQt5/PyQt6/LibKis plugin (never imported by Core)
 tests/               # Offline tests, fixtures, boundary enforcement
 docs/                # Architecture, project format, workflow runtime, API contract
 ```
@@ -67,7 +67,7 @@ Dependencies point inward. The allowlist is executable, not aspirational:
 - ✅ `transport` → `settings`, `domain`, `generation`, `services`, `workflows`,
   `repositories`, `integrations`, `layout`, `composition`, `export`
 - ✅ `cli.py` → `settings`, `transport` (assembly and DTO re-exports only)
-- ✅ `plugins/krita/` → host Python, PyQt5, LibKis only; no Core imports at runtime
+- ✅ `plugins/krita/` → host Python, PyQt5/PyQt6, LibKis only; no Core imports at runtime
 - ✅ `errors` and `logging` are shared leaves importable from any package
 - ❌ `domain`, `services`, or `workflows` importing `repositories`,
   `integrations`, or concrete providers

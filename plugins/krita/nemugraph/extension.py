@@ -4,11 +4,17 @@ from __future__ import annotations
 
 try:  # pragma: no cover - only inside Krita
     from krita import Extension, Krita
-    from PyQt5.QtWidgets import QAction
 except ImportError:  # host-free import
     Krita = None  # type: ignore
     Extension = object  # type: ignore
-    QAction = None  # type: ignore
+
+try:  # Krita 6 / Qt 6
+    from PyQt6.QtGui import QAction
+except ImportError:
+    try:  # Krita 5 / Qt 5
+        from PyQt5.QtWidgets import QAction  # type: ignore[no-redef]
+    except ImportError:  # host-free import
+        QAction = None  # type: ignore
 
 
 class NemuGraphExtension(Extension):  # type: ignore[misc]

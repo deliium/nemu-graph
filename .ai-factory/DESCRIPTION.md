@@ -12,7 +12,7 @@ persistence, and durable workflow orchestration for the Krita plugin.
 - LangGraph `StateGraph` for durable chapter workflows
 - `httpx` for replaceable provider adapters
 - stdlib `http.server` for the authenticated loopback editor API
-- A separate host-side Krita PyQt5 plugin under `plugins/krita/`
+- A separate host-side Krita PyQt5/PyQt6 plugin under `plugins/krita/`
 - `pytest` (offline, sockets disabled), `ruff`, and strict `mypy`
 - Optional `page-export` extra: Pillow and fontTools
 

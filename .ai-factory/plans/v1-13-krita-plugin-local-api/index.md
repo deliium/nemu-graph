@@ -1,6 +1,12 @@
 <!-- aif:plan-mode:ultra -->
 # Ultra Implementation Plan: v1-13-krita-plugin-local-api
 
+> **Krita 6.0.5 target update (2026-12-04):** The V1 acceptance target is now
+> KDE Krita 6.0.5 (Qt 6/PyQt6) at the operator's request. The original 5.2.13
+> contract and measurements below remain historical. The plugin keeps a PyQt5
+> fallback and the current 6.0.5 evidence lives in `docs/krita-smoke.md` and
+> `docs/v1-release-evidence.md`.
+
 Mode: ultra  
 Artifact ID: `v1-13-krita-plugin-local-api`  
 Milestone ID: `v1-13`  

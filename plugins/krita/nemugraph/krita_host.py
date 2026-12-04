@@ -12,7 +12,11 @@ from typing import Any, List, Optional, Tuple
 
 try:  # pragma: no cover - exercised only inside Krita
     import krita  # type: ignore
-    from PyQt5.QtCore import QByteArray, QUuid  # type: ignore
+
+    try:  # Krita 6 / Qt 6
+        from PyQt6.QtCore import QByteArray, QUuid  # type: ignore
+    except ImportError:  # Krita 5 / Qt 5
+        from PyQt5.QtCore import QByteArray, QUuid  # type: ignore
 except ImportError:  # pragma: no cover - host-free import path
     krita = None  # type: ignore
     QByteArray = None  # type: ignore
@@ -151,20 +155,28 @@ def select_node(document: Any, node_uuid: str) -> str:
 
 def decode_png_to_rgba(data: bytes) -> Tuple[int, int, bytes]:
     _require_host()
-    try:
-        from PyQt5.QtGui import QImage  # type: ignore
+    try:  # Krita 6 / Qt 6
+        from PyQt6.QtGui import QImage  # type: ignore
+
+        qt6 = True
     except ImportError:
-        raise HostError("host_unavailable", "Qt image support is unavailable") from None
+        try:  # Krita 5 / Qt 5
+            from PyQt5.QtGui import QImage  # type: ignore[no-redef]
+
+            qt6 = False
+        except ImportError:
+            raise HostError("host_unavailable", "Qt image support is unavailable") from None
     image = QImage()
     if not image.loadFromData(data):
         raise HostError("invalid_layer_png", "the layer image could not be decoded")
-    converted = image.convertToFormat(QImage.Format_RGBA8888)
+    target_format = QImage.Format.Format_RGBA8888 if qt6 else QImage.Format_RGBA8888
+    converted = image.convertToFormat(target_format)
     width = converted.width()
     height = converted.height()
     if width <= 0 or height <= 0 or width * height > 4096 * 4096:
         raise HostError("invalid_layer_png", "the layer image dimensions are invalid")
     pointer = converted.constBits()
-    pointer.setsize(converted.byteCount())
+    pointer.setsize(converted.sizeInBytes() if qt6 else converted.byteCount())
     return width, height, bytes(pointer)
 
 

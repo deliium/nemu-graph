@@ -6,13 +6,17 @@
 
 | Host | Status | Notes |
 |---|---|---|
-| KDE Krita **5.2.13**, Linux x86-64 AppImage, Qt 5/PyQt5 | **Acceptance target — current candidate NOT TESTED** | Historical December 2 Xvfb evidence covers host probe, packaged plugin load, ORA/KRA save-reopen, sync, fixture rerender, variant attach, stale conflict and disconnect; that run used the manual layer-selection fallback and a fixture renderer. Interactive current-candidate evidence is tracked in `docs/v1-release-evidence.md`. |
-| Krita 5.2.x, Windows x64 / macOS | Unverified | The plugin is Qt 5/PyQt5 and Python 3.9+ source compatible; package-specific smoke is still required. |
-| Krita 6.x (Qt 6) | Out of scope for v1-13 | Prior local evidence is ORA inspection only. |
+| KDE Krita **6.0.5**, Linux x86-64, Qt 6/PyQt6, Python 3.14 | **Verified on this host (2026-12-04)** | Host probe (annotation/UUID/pixel), plugin import, docker construction, real page-3 ORA import (16 nodes, 7 groups), KRA save/reopen, additive draft append, and native sync planning/pending persistence passed. Headless `setActiveNode` did not stick; use the documented Layers-docker selection fallback. |
+| Krita 6.x, Windows x64 / macOS | Unverified | The plugin is Qt 6/PyQt6 and Python 3.9+ source compatible; package-specific smoke is still required. |
+| KDE Krita 5.2.13 AppImage, Qt 5/PyQt5 | Legacy / historical | The plugin keeps a PyQt5 fallback. December 2 Xvfb evidence remains scoped to that older build and is not current acceptance. |
 
-The plugin is pure host-side Python. It does **not** import or install the Core
-wheel, does not run LangGraph, and must never run `pip` inside Krita's bundled
-interpreter.
+The plugin is pure host-side Python and supports both Krita 5 (PyQt5) and
+Krita 6 (PyQt6). It does **not** import or install the Core wheel, does not run
+LangGraph, and must never run `pip` inside Krita's bundled interpreter.
+
+Krita 6 requires PyQt6 in the host Python. Install the distribution package, for
+example `python-pyqt6` on Arch Linux or `python3-pyqt6` on Debian/Ubuntu. The
+plugin never vendors or installs Qt bindings.
 
 ## Package
 

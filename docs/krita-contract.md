@@ -16,9 +16,10 @@ The plugin source lives in `plugins/krita/`; it is never imported by Core.
 
 ## Client target
 
-- First client target: Krita 5.2+ Python scripting on a locally verified build.
-- The required acceptance build for v1-13 is KDE Krita 5.2.13 Linux x86-64
-  AppImage (Qt 5/PyQt5). Other rows are unverified until smoked.
+- First client target: Krita 6.0.5 Linux x86-64 (Qt 6/PyQt6) Python scripting on
+a locally verified build. Krita 5.2.x remains a PyQt5 compatibility target.
+- The current acceptance build is KDE Krita 6.0.5; other rows are unverified
+  until smoked.
 - The client uses only host-side Python and HTTP/JSON. It does not import Core,
   install the Core wheel, or require a matching Python version.
 - API major, storyboard schema version, SQLite schema version, and package

@@ -37,8 +37,8 @@ def main() -> int:
         record["errors"].append(f"krita_import:{type(error).__name__}")
         print(json.dumps(record, sort_keys=True))
         return 1
-    try:
-        from PyQt5.QtCore import (  # type: ignore
+    try:  # Krita 6 / Qt 6
+        from PyQt6.QtCore import (  # type: ignore
             PYQT_VERSION_STR,
             QT_VERSION_STR,
             QByteArray,
@@ -46,9 +46,19 @@ def main() -> int:
 
         record["qt"] = QT_VERSION_STR
         record["pyqt"] = PYQT_VERSION_STR
-    except Exception:
-        QByteArray = None  # type: ignore
-        record["errors"].append("pyqt_import")
+    except ImportError:
+        try:  # Krita 5 / Qt 5
+            from PyQt5.QtCore import (  # type: ignore[no-redef]
+                PYQT_VERSION_STR,
+                QT_VERSION_STR,
+                QByteArray,
+            )
+
+            record["qt"] = QT_VERSION_STR
+            record["pyqt"] = PYQT_VERSION_STR
+        except ImportError:
+            QByteArray = None  # type: ignore
+            record["errors"].append("pyqt_import")
     try:
         document = Krita.instance().createDocument(
             64, 64, "nemugraph-probe", "RGBA", "U8", "", 72.0

@@ -194,7 +194,7 @@ python -m pytest -q \
 ```
 
 The acceptance test writes `page-export-acceptance.json` in its workspace with
-the exact ORA and preview paths. Open that ORA in Krita 5.2+ and compare the
+the exact ORA and preview paths. Open that ORA in Krita 6.0.5 (or 5.2+ legacy) and compare the
 flattened result with the preview. Interactive GUI layer toggling is still a
 manual check; the exported visibility flags and sidecar map are the recorded
 basis until that step is performed.

@@ -17,11 +17,15 @@ from .docker import NemuGraphDocker
 from .extension import NemuGraphExtension
 
 if Krita is not None:
+    dock_position = getattr(DockWidgetFactoryBase, "DockPosition", DockWidgetFactoryBase)
+    dock_right = getattr(dock_position, "DockRight", None)
+    if dock_right is None:
+        dock_right = DockWidgetFactoryBase.DockRight
     Krita.instance().addExtension(NemuGraphExtension(Krita.instance()))
     Krita.instance().addDockWidgetFactory(
         DockWidgetFactory(
             "nemugraph",
-            DockWidgetFactoryBase.DockRight,
+            dock_right,
             NemuGraphDocker,
         )
     )

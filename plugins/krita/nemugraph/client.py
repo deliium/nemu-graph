@@ -300,24 +300,46 @@ def _json_bytes(payload: JSON) -> bytes:
     )
 
 
+def _qt_enum(owner: object, group: str, name: str) -> object:
+    """Return a Qt5/Qt6 enum member across PyQt's flattened/nested APIs."""
+
+    nested = getattr(owner, group, None)
+    if nested is not None:
+        return getattr(nested, name)
+    return getattr(owner, name)
+
+
 class QtTransport(Transport):
-    """Bounded Qt 5 transport; constructed only inside the Krita UI thread."""
+    """Bounded Qt 5/6 transport; constructed only inside the Krita UI thread."""
 
     def __init__(self) -> None:
-        try:
-            from PyQt5.QtCore import QTimer, QUrl  # type: ignore
-            from PyQt5.QtNetwork import (  # type: ignore
+        try:  # Krita 6 / Qt 6
+            from PyQt6.QtCore import QTimer, QUrl  # type: ignore
+            from PyQt6.QtNetwork import (  # type: ignore
                 QNetworkAccessManager,
                 QNetworkProxy,
                 QNetworkRequest,
             )
+
+            qt6 = True
         except ImportError:
-            raise ClientError("qt_unavailable", "PyQt5 transport is unavailable") from None
+            try:  # Krita 5 / Qt 5
+                from PyQt5.QtCore import QTimer, QUrl  # type: ignore[no-redef]
+                from PyQt5.QtNetwork import (  # type: ignore[no-redef]
+                    QNetworkAccessManager,
+                    QNetworkProxy,
+                    QNetworkRequest,
+                )
+
+                qt6 = False
+            except ImportError:
+                raise ClientError("qt_unavailable", "Qt network transport is unavailable") from None
+        self._qt6 = qt6
         self._QTimer = QTimer
         self._QUrl = QUrl
         self._QNetworkRequest = QNetworkRequest
         self._manager = QNetworkAccessManager()
-        self._manager.setProxy(QNetworkProxy(QNetworkProxy.NoProxy))
+        self._manager.setProxy(QNetworkProxy(_qt_enum(QNetworkProxy, "ProxyType", "NoProxy")))
         self._pending: List[Any] = []
 
     def request(
@@ -329,17 +351,17 @@ class QtTransport(Transport):
         callback: Callback,
         timeout_ms: int,
     ) -> None:
-        from PyQt5.QtCore import QByteArray  # type: ignore
-        from PyQt5.QtNetwork import QNetworkReply, QNetworkRequest  # type: ignore
+        if self._qt6:
+            from PyQt6.QtCore import QByteArray  # type: ignore
+            from PyQt6.QtNetwork import QNetworkReply, QNetworkRequest  # type: ignore
+        else:
+            from PyQt5.QtCore import QByteArray  # type: ignore[no-redef]
+            from PyQt5.QtNetwork import QNetworkReply, QNetworkRequest  # type: ignore[no-redef]
 
         request = QNetworkRequest(self._QUrl(url))
-        if hasattr(QNetworkRequest, "RedirectPolicyAttribute"):
-            request.setAttribute(
-                QNetworkRequest.RedirectPolicyAttribute,
-                QNetworkRequest.ManualRedirectPolicy,
-            )
-        else:
-            request.setAttribute(QNetworkRequest.FollowRedirectsAttribute, False)
+        redirect = _qt_enum(QNetworkRequest, "Attribute", "RedirectPolicyAttribute")
+        manual = _qt_enum(QNetworkRequest, "RedirectPolicy", "ManualRedirectPolicy")
+        request.setAttribute(redirect, manual)
         try:
             request.setMaximumRedirectsAllowed(0)
         except AttributeError:
@@ -363,7 +385,10 @@ class QtTransport(Transport):
             reply.setReadBufferSize(64 * 1024)
 
         def status_code() -> int:
-            return int(reply.attribute(QNetworkRequest.HttpStatusCodeAttribute) or 0)
+            return int(
+                reply.attribute(_qt_enum(QNetworkRequest, "Attribute", "HttpStatusCodeAttribute"))
+                or 0
+            )
 
         def headers() -> Dict[str, str]:
             return {
@@ -431,7 +456,7 @@ class QtTransport(Transport):
                     deliver(False, b"", "length_mismatch")
                     return
             error = reply.error()
-            ok = error == QNetworkReply.NoError
+            ok = error == _qt_enum(QNetworkReply, "NetworkError", "NoError")
             deliver(ok, payload, "" if ok else "network_error")
 
         reply.readyRead.connect(on_ready_read)
