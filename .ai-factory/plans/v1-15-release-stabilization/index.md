@@ -122,7 +122,7 @@ Authority: the original request defines acceptance, payment and scope; the indep
 ### Phase 3: Krita and API
 
 - [x] Task 5: Repair shipped Docker and API contracts ([details](phase-03-krita-and-api.md#task-5-repair-shipped-docker-and-api-contracts)) (depends on 1)
-- [ ] Task 6: Prepare real Krita 5.2.13 acceptance ([details](phase-03-krita-and-api.md#task-6-prepare-real-krita-5213-acceptance)) (depends on 4, 5)
+- [x] Task 6: Prepare real Krita 5.2.13 acceptance ([details](phase-03-krita-and-api.md#task-6-prepare-real-krita-5213-acceptance)) (depends on 4, 5)
 
 ### Phase 4: Live smokes
 
@@ -132,7 +132,7 @@ Authority: the original request defines acceptance, payment and scope; the indep
 ### Phase 5: Release verdict
 
 - [x] Task 9: Reconcile docs and freeze candidate ([details](phase-05-release-verdict.md#task-9-reconcile-docs-and-freeze-candidate)) (depends on 1, 2, 3, 4, 5, 6, 7, 8)
-- [ ] Task 10: Verify frozen SHA and record release verdict ([details](phase-05-release-verdict.md#task-10-verify-frozen-sha-and-record-release-verdict)) (depends on 9)
+- [x] Task 10: Verify frozen SHA and record release verdict ([details](phase-05-release-verdict.md#task-10-verify-frozen-sha-and-record-release-verdict)) (depends on 9)
 
 ## Commit Plan
 

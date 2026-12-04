@@ -1,7 +1,8 @@
 # V1 release evidence
 
-Status: **matrix frozen for the v1-15 candidate**; Task 10 records the tested SHA
-and the final verdict.
+Status: **measured at candidate `be95388dd0278d6e1098dff61a20f87c9e7326c7`**.
+Verdict: **NOT VERIFIED** — required native Krita 5.2.13 and live ComfyUI rows are
+`NOT TESTED`.
 
 This file is the single release record for NemuGraph V1. The matrix below is
 frozen by Task 9. Task 10 builds exclusively from `git archive` of the candidate
@@ -55,11 +56,11 @@ Disposition values: `confirmed`, `resolved on candidate`, `still unverified`,
 | ComfyUI live | No live server result; mocks cover unavailable and ambiguous outcomes. | Opt-in test now counts one real `POST /prompt`, verifies the published PNG and proves zero-dispatch replay; no local server was available for this candidate, so the live row is NOT TESTED. | Task 7 | still unverified |
 | DeepSeek live | No live result; the legacy opt-in request had only a post-response length assertion. No authorization or budget was recorded. | Bounded `generate_structured` smoke plus socket-disabled authorization, endpoint, price, over-budget and metering negatives; paid execution was not authorized, so the live row is NOT TESTED. | Task 8 | still unverified |
 | Architecture / roadmap / status docs | P2 findings: stale architecture, roadmap and v1-14 status; contradictory Krita/API/release claims. | Task 9 reconciles docs, roadmap numbering and v1-14 implementation status. | Task 9 | confirmed |
-| Native host acceptance | No supported native host acceptance on the audit machine. | Task 6 prepared the checklist and `tests/krita_release_server.py`; the interactive 5.2.13 run remains NOT TESTED in this environment. | Task 6, Task 10 | still unverified |
+| Native host acceptance | No supported native host acceptance on the audit machine. | Task 6 prepared the checklist and `tests/krita_release_server.py`; the interactive 5.2.13 run remains NOT TESTED in this environment. | Task 6, Task 10 | still unverified — NOT TESTED on this candidate |
 
 ## Candidate matrix (frozen by Task 9)
 
-Candidate SHA: _recorded by Task 10 from the frozen source archive._
+Candidate SHA: `be95388dd0278d6e1098dff61a20f87c9e7326c7` (branch `main`).
 
 Freeze rules:
 
@@ -72,13 +73,13 @@ Freeze rules:
 
 | Required gate | Linux 3.12 | Linux 3.13 | Evidence class | Status |
 |---|---|---|---|---|
-| Hash-checked dependency install | pending | pending | offline | pending |
-| Full socket-disabled suite | pending | pending | offline | pending |
-| Exact strict mypy and Ruff | pending | pending | offline | pending |
-| Installed-wheel fixture journey | pending | pending | offline | pending |
-| Isolated real loopback CLI lifecycle | pending | pending | loopback | pending |
-| Review identity / race / packaged editor regressions | pending | pending | offline | pending |
-| Real Krita 5.2.13 edit/sync/save/reopen/attachment | NOT TESTED | n/a | native-host | no interactive 5.2.13 host available |
+| Hash-checked dependency install | PASS | PASS | offline | 60 pins per minor; `pip check` clean |
+| Full socket-disabled suite | PASS: 1,135 passed, 6 skipped | PASS: 1,135 passed, 6 skipped | offline | from `git archive` at the candidate SHA |
+| Exact strict mypy, Ruff lint and formatter | PASS | PASS | offline | mypy 1.20.2, 121 files; 270 files formatted |
+| Installed-wheel fixture journey | PASS | PASS | offline | 1 journey test each; wheel `488e532a...` |
+| Isolated real loopback CLI lifecycle | PASS: 3 tests | PASS: 3 tests | loopback | installed wheel, real 127.0.0.1 and fixture release server |
+| Review identity / race / packaged editor regressions | PASS | PASS | offline | part of the full suite |
+| Real Krita 5.2.13 edit/sync/save/reopen/attachment | NOT TESTED | n/a | native-host | only Krita 6.0.5 present; not the accepted target |
 | Real ComfyUI 0.47.0 publish and replay | NOT TESTED | n/a | live-service | no compatible local server available |
 | Authorized budgeted DeepSeek structured smoke | NOT TESTED | optional | live-service | no current paid authorization |
 
@@ -108,9 +109,37 @@ Freeze rules:
 | 2026-12-04 | worktree (dirty), offline | `pytest -q tests/test_comfyui_backend.py tests/test_render_cli.py tests/test_comfyui_live.py` | PASS: 2 skipped live cases; offline reconciliation and artifact contracts pass |
 | 2026-12-04 | worktree (dirty), offline | `pytest -q tests/test_providers.py tests/test_deepseek_live.py` | PASS: 1 skipped live case; authorization, endpoint/model, price, over-budget, incomplete-metering and no-redirect cases pass |
 | 2026-12-04 | `a36dbec` planning baseline | `python -m pytest -q tests/test_local_api_decisions.py tests/test_mvp_restart.py tests/test_project_state_gate.py tests/test_revision_review_cli.py` | PASS: 21 tests |
+| 2026-12-04 | `be95388` archive, CPython 3.12.14 | `pip download --require-hashes` + `pip install --no-index --require-hashes` + editable source + full pytest + exact mypy + Ruff | PASS: 60 pins, `pip check` clean, 1,135 passed / 6 skipped |
+| 2026-12-04 | `be95388` archive, CPython 3.13.15 | same locked source procedure | PASS: 60 pins, `pip check` clean, 1,135 passed / 6 skipped |
+| 2026-12-04 | `be95388` archive, 3.12/3.13 wheel venvs | build wheel, install with `--no-index --no-deps`, `pip check`, `nemu --version`, `nemu config-check`, installed journey | PASS both; wheel SHA-256 `488e532a24d5e83478aa67aa824b48bd39424ed6ae25914c8d8ee14ab7bd64d9` |
+| 2026-12-04 | `be95388` archive, 3.12/3.13 wheel venvs | `NEMU_MVP_LOOPBACK=1 pytest -o addopts= --allow-hosts=127.0.0.1 tests/test_mvp_loopback.py` | PASS: 3 tests each |
+| 2026-12-04 | `be95388` archive | `python plugins/krita/package_plugin.py --output nemugraph-krita-v1.zip` | PASS: 38,677 bytes, 14 members, SHA-256 `f4499ce1d3850d6cd2f37a32cfee9c82b7c15f346d8ae20073c0a0882d454853` |
+| 2026-12-04 | `be95388` candidate host | Krita 5.2.13 native checklist / ComfyUI 0.47.0 live / authorized DeepSeek | NOT TESTED: host has Krita 6.0.5 only, no compatible ComfyUI server, no paid authorization |
+
+## Frozen candidate measurements
+
+- Candidate: `be95388dd0278d6e1098dff61a20f87c9e7326c7` on `main`.
+- Date: 2026-12-04 UTC. Platform: Linux x86-64.
+- Source method: `git archive "$candidate_sha"` into a clean directory; untracked
+  V2 planning files were excluded. Measurements were kept outside that tree.
+- Interpreters/tools: CPython 3.12.14 and 3.13.15, pytest 9.2.0, mypy 1.20.2,
+  Ruff 0.17.6, pip 26.3.
+- Project wheel: `nemu_graph-0.1.0-py3-none-any.whl`, SHA-256
+  `488e532a24d5e83478aa67aa824b48bd39424ed6ae25914c8d8ee14ab7bd64d9`.
+- Plugin zip: `nemugraph-krita-v1.zip`, 38,677 bytes, 14 members, SHA-256
+  `f4499ce1d3850d6cd2f37a32cfee9c82b7c15f346d8ae20073c0a0882d454853`.
+- Offline suite: 1,135 passed, 6 skipped on both minors. Loopback: 3 passed on
+  both minors. Installed-wheel journey: 1 passed on both minors.
+- Native host: the machine exposes Krita 6.0.5, which is explicitly not the
+  accepted 5.2.13 target. The interactive 5.2.13 checklist is **NOT TESTED**.
+- ComfyUI: no compatible loopback server was available. **NOT TESTED**.
+- DeepSeek: no current paid authorization or approved budget. **NOT TESTED**.
 
 ## Verdict
 
-**NOT VERIFIED** until the candidate matrix is measured on a frozen SHA and all
-required rows pass. Missing native host, live service or paid authorization is
-`NOT TESTED`, never a pass.
+**NOT VERIFIED.** Offline, installed-wheel and loopback readiness pass at the
+frozen candidate, but two required release gates — real Krita 5.2.13 artist
+preservation and real ComfyUI publish/replay — have no acceptable evidence, and
+the optional paid DeepSeek smoke was not authorized. Required rows that were not
+run prevent a positive V1 verdict. Narrower offline readiness is reported above
+and is not a full V1 acceptance.
