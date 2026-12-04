@@ -882,7 +882,8 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
             schema["minimum"] = minimum
         return {"name": name, "in": "query", "required": False, "schema": schema}
 
-    def binary_response(description: str, media_type: str) -> dict[str, object]:
+    def binary_response(description: str, media_type: str | tuple[str, ...]) -> dict[str, object]:
+        media_types = (media_type,) if isinstance(media_type, str) else media_type
         return {
             "description": description,
             "headers": {
@@ -890,7 +891,9 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
                     "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 }
             },
-            "content": {media_type: {"schema": {"type": "string", "format": "binary"}}},
+            "content": {
+                item: {"schema": {"type": "string", "format": "binary"}} for item in media_types
+            },
         }
 
     error = ref("ErrorEnvelopeV1")
@@ -1030,7 +1033,11 @@ def openapi_document(port: int = 8765) -> dict[str, object]:
                     path_parameter("revision_id"),
                     path_parameter("artifact_id"),
                 ],
-                "responses": {"200": response("Layered artifact", ref("LayeredArtifactV1"))},
+                "responses": {
+                    "200": binary_response(
+                        "Layered artifact", ("image/openraster", "image/svg+xml")
+                    )
+                },
             }
         },
         "/v1/projects/{project_id}/exports/{export_id}": {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import signal
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import mvp_support
 import pytest
@@ -192,3 +194,92 @@ def test_loopback_commands_sigint_and_token_rotation(tmp_path: Path) -> None:
             assert fresh.status_code == 200
     finally:
         assert _stop(second, signal.SIGTERM) in {0, -signal.SIGTERM}
+
+
+def test_krita_release_server_counts_one_fixture_submit(tmp_path: Path) -> None:
+    import httpx
+    from krita_release_server import _summary, build_server
+
+    root = tmp_path / "project"
+    init = mvp_support.init_project(root)
+    plan = mvp_support.plan_fixture(root, init)
+    assert plan.direction_id is not None
+    built = mvp_support.build_structural(root, plan.direction_id)
+    manifest_id = str(built["manifest_id"])
+    exported = mvp_support.export_base(root, manifest_id)
+    presets = root / "scripts" / "presets.json"
+    presets.write_text(
+        json.dumps(
+            {
+                "render_preset": {
+                    "id": "baseline",
+                    "recipe_id": "baseline-v1",
+                    "model": "fixture",
+                    "model_version": "v1",
+                    "width": 64,
+                    "height": 64,
+                    "seed": 4242,
+                },
+                "export_preset": {
+                    "id": "page",
+                    "inputs_path": "scripts/page-export.json",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    editor = mvp_support.prepare_editor(
+        root,
+        head=UUID(init["head_revision_id"]),
+        manifest_id=manifest_id,
+        export_id=exported.export_id,
+        presets_path="scripts/presets.json",
+    )
+    reviewer = UUID("aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa")
+    server, token, backend = build_server(
+        root, bindings_path=editor.bindings_path, reviewer_id=reviewer
+    )
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        bindings = json.loads((root / editor.bindings_path).read_text(encoding="utf-8"))
+        chapter = bindings["chapters"][0]
+        page = chapter["pages"][0]
+        panel = page["panels"][0]
+        command = {
+            "kind": "panel_render",
+            "command_id": str(uuid4()),
+            "expected_head": bindings["creative_revision_id"],
+            "chapter_id": chapter["chapter_id"],
+            "page_id": page["creative_page_id"],
+            "panel_id": panel["creative_panel_id"],
+            "preset_id": None,
+            "seed": None,
+            "parent_draft_id": None,
+        }
+        body = json.dumps(command).encode("utf-8")
+        headers = {
+            "Host": f"127.0.0.1:{server.port}",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        }
+        with httpx.Client(trust_env=False, timeout=10.0) as client:
+            for _ in range(2):
+                response = client.post(
+                    f"http://127.0.0.1:{server.port}/v1/projects/"
+                    f"{bindings['project_id']}/editor-commands/jobs/"
+                    f"{command['command_id']}/execute",
+                    headers=headers,
+                    content=body,
+                )
+                assert response.status_code == 200, response.text
+                assert response.json()["phase"] == "succeeded"
+        assert backend is not None
+        assert len(backend.submitted) == 1
+        summary = _summary(backend)
+        assert summary["submits"] == 1
+        assert summary["render_backend"] == "fixture"
+    finally:
+        server.shutdown()
+        worker.join(timeout=5.0)

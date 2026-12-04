@@ -8,7 +8,7 @@ AI-assisted manga storyboards. The architecture centers on a pure domain and
 explicit port/adapter boundaries: the domain and application contracts never
 import SQLite, filesystems, LangGraph, or provider SDKs; adapters live in
 `repositories/` and `integrations/`; and one composition root in `transport/`
-wires concrete implementations for the CLI and future local API.
+wires concrete implementations for the CLI and the authenticated loopback editor API.
 
 The project keeps a single bounded context (one manga project and its chapters)
 expressed as technical-layer packages rather than per-context folders. This is
@@ -21,7 +21,7 @@ in [`docs/architecture.md`](../docs/architecture.md).
 ## Decision Rationale
 
 - **Project type:** local-first creative tooling and orchestration Core for a
-  future Krita plugin.
+  Krita plugin.
 - **Tech stack:** Python 3.12+, Pydantic v2 schemas, standard-library `sqlite3`,
   LangGraph `StateGraph`, installed as a `nemu` CLI.
 - **Key factor:** hard module boundaries and testable ports matter more than
@@ -106,8 +106,8 @@ Dependencies point inward. The allowlist is executable, not aspirational:
    unless explicitly selected, and tests run with sockets disabled.
 7. **Replaceable boundaries:** layout and composition implement the pure
    structural Nemu path; `composition` adds bounded page rasters and `export`
-   encodes OpenRaster/PNG/PDF. Backend `.kra` writes and editor automation stay
-   separate future work.
+   encodes OpenRaster/PNG/PDF. Backend `.kra` writes and editor automation stay in the
+   host plugin, outside Core.
 8. **Optional rendering is a discrete command:** ComfyUI drafts live in a
    versioned render-only journal and immutable overlay, never in graph
    checkpoints, creative revisions, or artist files. `domain/render_drafts.py`

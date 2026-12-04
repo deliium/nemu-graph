@@ -518,6 +518,45 @@ def publish_example_project(tmp_path: Path) -> tuple[Workspace, UUID]:
     return workspace, REVISION_ID
 
 
+def publish_example_project_with_svg(tmp_path: Path) -> tuple[Workspace, UUID]:
+    """Publish the v2 fixture with one layered page artifact as an SVG."""
+
+    from nemu_graph.domain.assets import AssetManifest
+
+    workspace = fixture_workspace(tmp_path)
+    artifacts = FilesystemArtifactStore(workspace)
+    store = SQLiteProjectStore.open(workspace, artifacts)
+    project = decode_project(fixture_storyboard_bytes(), fixture_descriptor())
+    assets = bind_fixture_assets(workspace, artifacts)
+    payload = assets.model_dump(mode="json")
+    svg = artifacts.put("layered", ".svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+    payload["pages"].append(
+        {
+            "id": "a0000000-0000-4000-8000-000000000099",
+            "version": 1,
+            "source": {"kind": "authored"},
+            "page_id": payload["pages"][0]["page_id"],
+            "artifact": svg.model_dump(mode="json"),
+            "input_renders": [],
+            "composer": "fixture-composer",
+            "composer_version": "1",
+        }
+    )
+    assets = AssetManifest.model_validate(payload)
+    editor = bind_fixture_editor()
+    write_krita_sentinel(workspace)
+    publish_fixture_revision(
+        store,
+        artifacts,
+        project,
+        assets,
+        editor,
+        REVISION_ID,
+        None,
+    )
+    return workspace, REVISION_ID
+
+
 def publish_example_project_without_approvals(tmp_path: Path) -> tuple[Workspace, UUID]:
     """Publish the v2 fixture with its catalog facts but no approval evidence."""
 

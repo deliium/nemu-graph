@@ -198,12 +198,15 @@ runs with sockets disabled; one smoke test is opt-in:
 ```sh
 NEMU_COMFYUI_LIVE=1 NEMU_RENDER_BACKEND=comfyui \
 NEMU_COMFYUI_LIVE_MODEL=<installed-checkpoint> \
-python -m pytest --force-enable-socket tests/test_comfyui_live.py
+python -m pytest -o addopts= --allow-hosts=127.0.0.1 -q tests/test_comfyui_live.py
 ```
 
-If no compatible local server is available, that live criterion remains
-outstanding; all mock-server, structural-only, and artifact checks are still
-required.
+The smoke counts one real `POST /prompt`, verifies the published PNG through the
+normal reader, then repeats the exact options with the backend disabled and
+asserts the same manifest/media and zero network activity. A changed seed on the
+same draft ID must conflict without a request. If no compatible local server is
+available, record the row as **NOT TESTED**; all mock-server, structural-only and
+artifact checks are still required.
 
 ## Configuration
 

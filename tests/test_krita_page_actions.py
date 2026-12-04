@@ -350,3 +350,33 @@ def test_dirty_page_workflow_never_writes_or_dispatches() -> None:
     assert not plan.can_sync
     assert not host.annotations
     assert not controller.commands
+
+
+class SubmitController:
+    def __init__(self):
+        self.commands = []
+
+    def submit(self, command):
+        self.commands.append(command)
+
+
+def test_page_workflow_uses_one_submit_path_after_writing_pending() -> None:
+    working_map = _working_map()
+    host = FakeHost(working_map)
+    controller = SubmitController()
+    workflow = PageWorkflow(host, controller)
+    plan = workflow.sync_page(
+        object(),
+        working_map,
+        expected_head=HEAD,
+        current_head=HEAD,
+        artist_save_id=SAVE,
+        previous_artist_save_id=None,
+        document_path="krita/page.kra",
+        modified=False,
+    )
+    assert plan.can_sync
+    assert len(host.annotations) == 1
+    assert len(controller.commands) == 1
+    assert controller.commands[0]["command_id"] == SAVE
+    assert controller.commands[0]["kind"] == "page_sync"

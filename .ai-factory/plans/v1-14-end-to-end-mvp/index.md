@@ -5,7 +5,7 @@ Artifact ID: `v1-14-end-to-end-mvp`
 Mode: ultra  
 Branch: main  
 Created: 2026-12-03  
-Status: ready for implementation
+Status: implementation complete; V1 release sign-off tracked in v1-15. Historical task ledger preserved.
 
 ## Original Request
 

@@ -121,17 +121,17 @@ Authority: the original request defines acceptance, payment and scope; the indep
 
 ### Phase 3: Krita and API
 
-- [ ] Task 5: Repair shipped Docker and API contracts ([details](phase-03-krita-and-api.md#task-5-repair-shipped-docker-and-api-contracts)) (depends on 1)
+- [x] Task 5: Repair shipped Docker and API contracts ([details](phase-03-krita-and-api.md#task-5-repair-shipped-docker-and-api-contracts)) (depends on 1)
 - [ ] Task 6: Prepare real Krita 5.2.13 acceptance ([details](phase-03-krita-and-api.md#task-6-prepare-real-krita-5213-acceptance)) (depends on 4, 5)
 
 ### Phase 4: Live smokes
 
-- [ ] Task 7: Prepare live ComfyUI dispatch and replay ([details](phase-04-live-smokes.md#task-7-prepare-live-comfyui-dispatch-and-replay)) (depends on 1, 3)
-- [ ] Task 8: Prepare authorized budgeted DeepSeek smoke ([details](phase-04-live-smokes.md#task-8-prepare-authorized-budgeted-deepseek-smoke)) (depends on 1, 3)
+- [x] Task 7: Prepare live ComfyUI dispatch and replay ([details](phase-04-live-smokes.md#task-7-prepare-live-comfyui-dispatch-and-replay)) (depends on 1, 3)
+- [x] Task 8: Prepare authorized budgeted DeepSeek smoke ([details](phase-04-live-smokes.md#task-8-prepare-authorized-budgeted-deepseek-smoke)) (depends on 1, 3)
 
 ### Phase 5: Release verdict
 
-- [ ] Task 9: Reconcile docs and freeze candidate ([details](phase-05-release-verdict.md#task-9-reconcile-docs-and-freeze-candidate)) (depends on 1, 2, 3, 4, 5, 6, 7, 8)
+- [x] Task 9: Reconcile docs and freeze candidate ([details](phase-05-release-verdict.md#task-9-reconcile-docs-and-freeze-candidate)) (depends on 1, 2, 3, 4, 5, 6, 7, 8)
 - [ ] Task 10: Verify frozen SHA and record release verdict ([details](phase-05-release-verdict.md#task-10-verify-frozen-sha-and-record-release-verdict)) (depends on 9)
 
 ## Commit Plan

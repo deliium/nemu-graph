@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "plugins" / "krita"))
 
-from nemugraph.client import ApiClient  # noqa: E402
+from nemugraph.client import ApiClient, ClientError  # noqa: E402
 from nemugraph.controller import NemuController  # noqa: E402
 
 
@@ -175,3 +175,99 @@ def test_project_and_panel_selection_loads_exact_ids() -> None:
     assert controller.state.selected_page_id == "page"
     assert controller.state.panels[0]["panel_id"] == "panel"
     assert controller.state.selected_panel_id == "panel"
+
+
+class DelayedTransport:
+    """Test transport that delivers callbacks only when the test asks."""
+
+    def __init__(self) -> None:
+        self.calls = []
+        self.callbacks = []
+        self.bodies = []
+
+    def request(self, method, url, headers, body, callback, timeout_ms):
+        path = urlsplit(url).path
+        self.calls.append((method, path))
+        self.callbacks.append(callback)
+        self.bodies.append(body)
+
+    def deliver(self, index: int, status: int, payload: object) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.callbacks[index](True, status, {"Content-Type": "application/json"}, body, "")
+
+    def deliver_error(self, index: int, code: str) -> None:
+        self.callbacks[index](False, 0, {}, b"", code)
+
+
+def _connected(transport: DelayedTransport) -> NemuController:
+    controller = NemuController(_client(transport))
+    controller.state.project_id = "project"
+    controller.state.status = "connected"
+    controller.state.capabilities = {"extensions": {"editor_commands": 1}}
+    return controller
+
+
+def test_submit_executes_only_after_a_matching_reserve_callback() -> None:
+    transport = DelayedTransport()
+    controller = _connected(transport)
+    command = {"kind": "page_export", "command_id": "c1"}
+    controller.submit(command)
+    assert [call[1] for call in transport.calls] == ["/v1/projects/project/editor-commands/jobs"]
+    assert controller.state.jobs["c1"]["phase"] == "reserving"
+    controller.submit(command)
+    assert len(transport.calls) == 1
+    transport.deliver(0, 202, {"command_id": "c1", "phase": "reserved"})
+    assert [call[1] for call in transport.calls] == [
+        "/v1/projects/project/editor-commands/jobs",
+        "/v1/projects/project/editor-commands/jobs/c1/execute",
+    ]
+    transport.deliver(1, 200, {"command_id": "c1", "phase": "succeeded"})
+    assert controller.state.jobs["c1"]["phase"] == "succeeded"
+
+
+def test_submit_does_not_execute_a_failed_reservation() -> None:
+    transport = DelayedTransport()
+    controller = _connected(transport)
+    controller.submit({"kind": "page_export", "command_id": "c2"})
+    transport.deliver(0, 409, {"error": {"code": "workflow_conflict"}})
+    assert controller.state.jobs["c2"]["phase"] == "failed"
+    assert all("execute" not in call[1] for call in transport.calls)
+
+
+def test_load_job_distinguishes_missing_unreachable_and_terminal() -> None:
+    transport = DelayedTransport()
+    controller = _connected(transport)
+    controller.load_job("missing")
+    assert controller.state.jobs["missing"]["phase"] == "checking"
+    transport.deliver_error(0, "not_found")
+    assert controller.state.jobs["missing"]["phase"] == "missing"
+
+    controller.load_job("offline")
+    transport.deliver_error(1, "network_error")
+    assert controller.state.jobs["offline"]["phase"] == "unreachable"
+
+    controller.load_job("done")
+    transport.deliver(2, 200, {"command_id": "done", "phase": "succeeded"})
+    assert controller.state.jobs["done"]["phase"] == "succeeded"
+
+
+def test_concept_round_is_cleared_and_stale_round_is_ignored() -> None:
+    transport = DelayedTransport()
+    controller = _connected(transport)
+    controller.state.concept_round = {"run_id": "old"}
+    controller.select_page("page")
+    assert controller.state.concept_round is None
+
+    controller.state.concept_runs = [{"run_id": "run-a", "round": 0}]
+    controller.select_concept_run("run-a")
+    first = len(transport.callbacks) - 1
+    controller.state.concept_runs = [{"run_id": "run-b", "round": 0}]
+    controller.select_concept_run("run-b")
+    transport.deliver(first, 200, {"run_id": "run-a", "candidates": [{"label": "A"}]})
+    assert controller.state.concept_round is None
+    transport.deliver(len(transport.callbacks) - 1, 200, {"run_id": "run-b", "candidates": []})
+    assert controller.state.concept_round["run_id"] == "run-b"
+
+
+def test_client_error_is_imported_for_recovery_contract() -> None:
+    assert ClientError("not_found", "missing").code == "not_found"

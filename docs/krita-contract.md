@@ -1,6 +1,6 @@
 [← Project Format](project-format.md) · [Back to README](../README.md)
 
-# Future Krita and localhost API Contract (v1)
+# Krita and localhost API contract (v1)
 
 ## Status
 
@@ -26,7 +26,7 @@ The plugin source lives in `plugins/krita/`; it is never imported by Core.
 
 ## API v1 surface
 
-JSON over HTTP on `127.0.0.1` only. The API is read-only for project data in v1.
+JSON over HTTP on `127.0.0.1` only. The API is read-only for project data by default; the opt-in `--commands` extension adds authenticated editor commands.
 
 ### Capabilities
 
@@ -146,9 +146,9 @@ stay in Krita.
 `nemu page-export` now publishes a derived OpenRaster document plus a
 `PageLayerMapV1` sidecar (`*.layers.json`). This is not a v1-02 creative artifact
 and does not update `editor-map.json`. It is an immutable historical export that
-a later Krita client may import explicitly.
+a Krita client imports explicitly.
 
-The future import sequence must be:
+The import sequence is:
 
 1. Verify the ORA SHA-256 and the manifest entry before opening anything.
 2. Read the layer map and match every stack/layer ID; reject unmatched,
@@ -161,10 +161,10 @@ The future import sequence must be:
 5. Verify the imported tree against the map, then issue host-side opaque working
    tags for verified counterparts only. A user rename after import must not be
    used for identity.
-6. Store the artist working revision and working tags through a future
-   authorized transition. Generated refresh may replace only explicitly selected
-   generated tags and must preserve artist groups, manual lettering, and author
-   overlays.
+6. Store the artist working revision and working tags through the opt-in
+   page-sync command's authorized transition. Generated refresh may replace only
+   explicitly selected generated tags and must preserve artist groups, manual
+   lettering, and author overlays.
 
 Dialogue/SFX are rasterized in v1-11. Native editable text layers in Krita are
 not promised until independently verified. ORA and its mapping remain immutable
@@ -204,7 +204,7 @@ unknown versions and validate every exact reference before importing an image.
 The v1-07 preview is `nemu workflow concept-media RUN_ID --project-root PATH
 --round N --asset UUID --asset-version N`. Verify the whole PNG against the
 exchange digest before explicit import and display the revision and candidate
-versions. A future export may name only explicit workspace-relative snapshots.
+versions. An export may name only explicit workspace-relative snapshots.
 Bad version, size, hash or ownership means aborting the import; the exchange
 does not accept absolute paths or arbitrary write parameters. Snapshot
 registration publishes `visual_bible/inputs/<command_id>-media.json` once,
@@ -243,7 +243,7 @@ requires a note; approval and rejection have an optional note. An identical
 retry reuses the decision ID, review ID and interrupt ID. On a stale conflict,
 reload and require a fresh selection and confirmation; do not resubmit
 automatically. The CLI accepts the supplied reviewer UUID for local attribution.
-A future transport must establish the actor independently. Editing a board or
+The transport establishes the actor independently. Editing a board or
 its embedded data cannot confer approval.
 
 ## See Also

@@ -8,7 +8,8 @@
 |---|---|
 | Acceptance target | KDE Krita **5.2.13**, Linux x86-64 AppImage |
 | Target runtime | Qt 5 / PyQt5, Python 3.9+ source compatibility |
-| Target smoke result | **Passed** the recorded host, import, save, sync, rerender, refresh, conflict and disconnect walk-through on 2026-12-02. |
+| Historical 2026-12-02 Xvfb result | **Passed** the recorded host, import, save, sync, rerender, refresh, conflict and disconnect walk-through. This is scoped to that Xvfb build and does not certify the current release candidate. |
+| Current V1 acceptance result | **NOT TESTED** — no interactive Krita 5.2.13 host was available while preparing the v1-15 candidate. |
 | Recorded build | `krita 5.2.13 (git 6d3651a)` AppImage, Python `3.10.7`, Qt/PyQt `5.15.7`, Linux x86-64 |
 | Probe | `plugins/krita/tests/host_probe.py` plus the repository smoke harness |
 
@@ -130,7 +131,25 @@ Run `plugins/krita/tests/host_probe.py` in the target build's Scripter.
 - [ ] Stale/duplicate decision requires a fresh confirmation.
 - [ ] Export ORA/PNG/PDF and verify immutable bytes.
 
-## 8. Sign-off
+## 8. Fixture-render operator helper
+
+Task 6 uses `tests/krita_release_server.py` only for the native host's optional
+fixture-render leg. It is not a product entry point and never replaces the real
+ComfyUI check.
+
+```sh
+.venv/bin/python tests/krita_release_server.py \
+  --project-root /tmp/opencode/krita-release/project \
+  --bindings scripts/bindings.json \
+  --reviewer-id aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa \
+  --summary-out /tmp/opencode/krita-release/summary.json
+```
+
+It prints `NEMUGRAPH_API_PORT=` and `NEMUGRAPH_API_TOKEN=` for the docker and
+writes only fixture submit counts and prompt IDs to the summary. Record the
+result as fixture-backed, separate from a live ComfyUI submission.
+
+## 9. Sign-off
 
 - [ ] `python -m pytest` passes offline with sockets disabled.
 - [ ] `python -m ruff check .`, `ruff format --check .`, `python -m mypy

@@ -2,7 +2,7 @@
 
 NemuGraph is a local-first, single-process Python Core for AI-assisted manga
 nemu (storyboard) production. It owns creative structure, versioned project
-persistence, and durable workflow orchestration for a future Krita plugin.
+persistence, and durable workflow orchestration for the Krita plugin.
 
 ## Stack
 

@@ -138,3 +138,78 @@ def test_docker_pending_sync_and_receipt_update_are_explicit() -> None:
     assert docker._working_map.pending_command_id is None
     assert docker._working_map.creative_revision_id == "a0000000-0000-4000-8000-000000000005"
     assert docker._working_map.artist_save_id == "a0000000-0000-4000-8000-000000000006"
+
+
+def test_docker_open_page_uses_the_adapter_and_exact_panel_bindings() -> None:
+    from types import SimpleNamespace
+
+    from nemugraph.docker import NemuGraphDocker
+
+    page_id = "a0000000-0000-4000-8000-000000000003"
+    export_id = "e" * 64
+    docker = object.__new__(NemuGraphDocker)
+    docker._host = None
+    docker._document = None
+    docker._working_map = None
+    docker._board = None
+    docker._working_path = None
+    docker._sync_applied = set()
+    docker._status = SimpleNamespace(setText=lambda _text: None)
+    docker._controller = SimpleNamespace(
+        state=SimpleNamespace(
+            epoch=4,
+            project_id="a0000000-0000-4000-8000-000000000002",
+            selected_page_id=page_id,
+            pages=[
+                {
+                    "page_id": page_id,
+                    "chapter_id": "a0000000-0000-4000-8000-000000000004",
+                    "current_head_revision_id": "a0000000-0000-4000-8000-000000000005",
+                    "structural_manifest_id": "1" * 64,
+                    "structural_page_id": "a0000000-0000-4000-8000-000000000006",
+                    "initial_export_id": export_id,
+                }
+            ],
+            panels=[
+                {
+                    "panel_id": "a0000000-0000-4000-8000-000000000007",
+                    "structural_panel_id": "a0000000-0000-4000-8000-000000000008",
+                }
+            ],
+        )
+    )
+
+    class Client:
+        def export_manifest(self, project_id, requested_export, callback):
+            callback(
+                {
+                    "pages": [
+                        {
+                            "page_id": "a0000000-0000-4000-8000-000000000006",
+                            "members": [
+                                {"kind": "layers", "sha256": "2" * 64},
+                                {"kind": "ora", "sha256": "3" * 64},
+                            ],
+                        }
+                    ]
+                },
+                None,
+            )
+
+        def download(self, path, callback, expected_sha256=None):
+            callback((b"bytes", {}), None)
+
+    docker._client = Client()
+    docker._adapter = lambda: object()
+    captured = {}
+
+    def _capture(*args):
+        captured["args"] = args
+
+    docker._import_downloaded = _capture
+    docker._open_page()
+    assert captured
+    panel_bindings = captured["args"][7]
+    assert panel_bindings == {
+        "a0000000-0000-4000-8000-000000000008": "a0000000-0000-4000-8000-000000000007"
+    }

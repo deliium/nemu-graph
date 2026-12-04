@@ -117,6 +117,7 @@ class NemuController:
                 self.state.panels = []
                 self.state.selected_page_id = None
                 self.state.selected_panel_id = None
+                self.state.concept_round = None
             self._changed()
             if self.state.project_id is None and self.state.projects:
                 first = self.state.projects[0].get("project_id")
@@ -158,6 +159,7 @@ class NemuController:
         self.state.panels = []
         self.state.selected_page_id = None
         self.state.selected_panel_id = None
+        self.state.concept_round = None
         self._changed()
         self.load_pages(project_id, head)
 
@@ -221,6 +223,7 @@ class NemuController:
         self.state.selected_page_id = page_id
         self.state.selected_panel_id = None
         self.state.panels = []
+        self.state.concept_round = None
         self._changed()
         if self.state.project_id is not None and self.state.revision_id is not None:
             self.load_panels(self.state.project_id, self.state.revision_id, page_id)
@@ -288,6 +291,8 @@ class NemuController:
         epoch = self.state.epoch
 
         def loaded(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if self.state.project_id != project_id or self.state.selected_concept_run_id != run_id:
+                return
             if error is not None or payload is None:
                 self._fail(error)
                 return
@@ -299,20 +304,94 @@ class NemuController:
     def load_job(self, command_id: str) -> None:
         if self.state.project_id is None:
             raise ControllerError("not_connected", "connection is not ready")
+        project_id = self.state.project_id
         epoch = self.state.epoch
+        self.state.jobs[command_id] = {"phase": "checking", "command_id": command_id}
+        self._changed()
 
         def loaded(payload: Optional[JSON], error: Optional[ClientError]) -> None:
-            if error is not None or payload is None:
+            if epoch != self.state.epoch or project_id != self.state.project_id:
+                return
+            if error is not None:
+                if error.code in {"not_found", "http_404"}:
+                    self.state.jobs[command_id] = {
+                        "phase": "missing",
+                        "command_id": command_id,
+                    }
+                else:
+                    self.state.jobs[command_id] = {
+                        "phase": "unreachable",
+                        "command_id": command_id,
+                        "error_code": error.code,
+                    }
+                self._changed()
+                return
+            if payload is None:
+                self.state.jobs[command_id] = {
+                    "phase": "missing",
+                    "command_id": command_id,
+                }
+                self._changed()
                 return
             self.state.jobs[command_id] = payload
             self._changed()
+            if payload.get("phase") == "running":
+                self._poll(command_id)
 
-        self.state.jobs[command_id] = {"phase": "reserved"}
-        self._client.job_status(self.state.project_id, command_id, self._guard(epoch, loaded))
+        self._client.job_status(project_id, command_id, self._guard(epoch, loaded))
 
     def select_panel(self, panel_id: str) -> None:
         self.state.selected_panel_id = panel_id
         self._changed()
+
+    def submit(self, command: JSON) -> None:
+        """Reserve and execute one command in callback order, deduplicated by ID."""
+
+        if not self.can_mutate():
+            raise ControllerError("commands_unavailable", "editor commands are not negotiated")
+        command_id = str(command.get("command_id", ""))
+        if not command_id:
+            raise ControllerError("invalid_command", "command id is required")
+        existing = self.state.jobs.get(command_id)
+        if isinstance(existing, dict):
+            phase = existing.get("phase")
+            if phase in {"succeeded", "failed", "conflict"}:
+                return
+            if phase == "reserved":
+                self.execute(command)
+                return
+            if phase == "running":
+                self._poll(command_id)
+                return
+            if phase == "reserving":
+                return
+        project_id = self.state.project_id
+        if project_id is None:
+            raise ControllerError("not_connected", "connection is not ready")
+        epoch = self.state.epoch
+        self.state.jobs[command_id] = {"phase": "reserving", "command_id": command_id}
+        self._changed()
+
+        def reserved(payload: Optional[JSON], error: Optional[ClientError]) -> None:
+            if epoch != self.state.epoch or project_id != self.state.project_id:
+                return
+            if error is not None or payload is None:
+                self.state.jobs[command_id] = {
+                    "phase": "failed",
+                    "command_id": command_id,
+                    "error_code": "reserve_failed" if error is None else error.code,
+                }
+                self._fail(error)
+                return
+            self.state.jobs[command_id] = payload
+            self._changed()
+            phase = payload.get("phase")
+            if phase == "reserved":
+                self.execute(command)
+            elif phase == "running":
+                self._poll(command_id)
+
+        self._client.reserve_job(project_id, command, self._guard(epoch, reserved))
 
     def reserve(self, command: JSON) -> None:
         if not self.can_mutate():
@@ -338,7 +417,13 @@ class NemuController:
         if not self.can_mutate():
             raise ControllerError("commands_unavailable", "editor commands are not negotiated")
         command_id = str(command.get("command_id", ""))
-        if command_id not in self.state.jobs:
+        receipt = self.state.jobs.get(command_id)
+        if not isinstance(receipt, dict):
+            raise ControllerError("not_reserved", "command must be reserved first")
+        phase = receipt.get("phase")
+        if phase in {"succeeded", "failed", "conflict"}:
+            return
+        if phase != "reserved":
             raise ControllerError("not_reserved", "command must be reserved first")
         epoch = self.state.epoch
 

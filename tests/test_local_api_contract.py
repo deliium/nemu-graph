@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
 
 import pytest
+import support
 from local_api_support import auth_headers, publish_api_fixture
 
 from nemu_graph.cli import main
@@ -159,6 +161,50 @@ def test_openapi_is_reproducible_and_checked_in(app: LocalApiApp) -> None:
     checked_in = Path("docs/openapi/krita-local-v1.json")
     assert checked_in.is_file()
     assert json.loads(checked_in.read_text(encoding="utf-8")) == first
+
+
+def test_layered_artifact_route_serves_binary_media(tmp_path: Path) -> None:
+    workspace, revision_id = support.publish_example_project_with_svg(tmp_path)
+    app = LocalApiApp(workspace.root, token=TOKEN, port=8765, commands=False)
+    project_id = workspace.descriptor().project_id
+    listing = _request(
+        app,
+        "GET",
+        f"/v1/projects/{project_id}/revisions/{revision_id}/layered-artifacts",
+    )
+    assert listing.status == 200
+    artifacts = json.loads(listing.body)["artifacts"]
+    by_type = {item["media_type"]: item for item in artifacts}
+    assert set(by_type) == {"image/openraster", "image/svg+xml"}
+
+    document = openapi_document(8765)
+    content = document["paths"][
+        "/v1/projects/{project_id}/revisions/{revision_id}/layered-artifacts/{artifact_id}"
+    ]["get"]["responses"]["200"]["content"]
+    assert set(content) == set(by_type)
+    assert content == {
+        media_type: {"schema": {"type": "string", "format": "binary"}} for media_type in by_type
+    }
+    headers = document["paths"][
+        "/v1/projects/{project_id}/revisions/{revision_id}/layered-artifacts/{artifact_id}"
+    ]["get"]["responses"]["200"]["headers"]
+    assert headers["X-Content-SHA256"]["schema"]["pattern"] == "^[0-9a-f]{64}$"
+
+    for media_type, item in by_type.items():
+        response = _request(
+            app,
+            "GET",
+            (
+                f"/v1/projects/{project_id}/revisions/{revision_id}"
+                f"/layered-artifacts/{item['artifact_id']}"
+            ),
+        )
+        assert response.status == 200
+        assert response.media_type == media_type
+        assert len(response.body) == item["size_bytes"]
+        digest = hashlib.sha256(response.body).hexdigest()
+        assert response.headers["X-Content-SHA256"] == digest
+        assert digest == item["sha256"]
 
 
 def test_openapi_route_inventory_matches_runtime(app: LocalApiApp) -> None:

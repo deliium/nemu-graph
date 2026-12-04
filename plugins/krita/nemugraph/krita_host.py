@@ -95,6 +95,16 @@ def open_document(path: str) -> Any:
     return document
 
 
+def active_document() -> Any:
+    _require_host()
+    app = krita.Krita.instance()
+    window = app.activeWindow() if app is not None else None
+    if window is None:
+        return None
+    view = window.activeView()
+    return None if view is None else view.document()
+
+
 def save_new(document: Any, path: str) -> bool:
     _require_host()
     try:

@@ -187,8 +187,12 @@ class PageWorkflow:
         )
         self._host.write_annotation(document, encode_working_map(pending))
         if self._controller is not None:
-            self._controller.reserve(command)
-            self._controller.execute(command)
+            submit = getattr(self._controller, "submit", None)
+            if submit is not None:
+                submit(command)
+            else:
+                self._controller.reserve(command)
+                self._controller.execute(command)
         return plan
 
     def ensure_generated_group(

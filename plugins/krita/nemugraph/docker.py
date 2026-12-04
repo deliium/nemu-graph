@@ -58,6 +58,9 @@ class KritaHostAdapter:
     def open(self, path: str) -> object:
         return self._host.open_document(path)
 
+    def active_document(self) -> object:
+        return self._host.active_document()
+
     def save_new(self, document: object, path: str) -> bool:
         return self._host.save_new(document, path)
 
@@ -157,10 +160,10 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._working_dir = QLineEdit()
         self._working_dir.setPlaceholderText("Local NemuGraph project workspace root")
         self._select_workspace = QPushButton("Select workspace")
-        self._save_working = QPushButton("Save As .kra")
+        self._save_working_button = QPushButton("Save As .kra")
         working_row.addWidget(self._working_dir)
         working_row.addWidget(self._select_workspace)
-        working_row.addWidget(self._save_working)
+        working_row.addWidget(self._save_working_button)
         layout.addLayout(working_row)
 
         actions = QHBoxLayout()
@@ -210,7 +213,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._select_layer.clicked.connect(self._select_layer_clicked)
         self._confirm_layer.clicked.connect(self._confirm_active_layer)
         self._select_workspace.clicked.connect(self._select_workspace_clicked)
-        self._save_working.clicked.connect(self._save_working)
+        self._save_working_button.clicked.connect(self._save_working)
         self._compare.clicked.connect(self._compare_candidates)
         self._open_concept.clicked.connect(self._open_concept_sheet)
         self._reimport.clicked.connect(self._reimport_reference)
@@ -412,10 +415,14 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         if not isinstance(pending, str):
             return False
         job = self._controller.state.jobs.get(pending)
-        return not isinstance(job, dict) or job.get("phase") not in {
+        if not isinstance(job, dict):
+            return True
+        return job.get("phase") not in {
             "succeeded",
             "failed",
             "conflict",
+            "missing",
+            "reserved",
         }
 
     @staticmethod
@@ -450,7 +457,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         for button in (self._open, self._export):
             button.setEnabled(has_selection)
         self._working.setEnabled(has_selection)
-        self._save_working.setEnabled(self._document is not None and binding_ready)
+        self._save_working_button.setEnabled(self._document is not None and binding_ready)
         self._select_workspace.setEnabled(self._controller is not None)
         self._compare.setEnabled(self._concept_round is not None)
         self._open_concept.setEnabled(self._concept_round is not None)
@@ -610,6 +617,13 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         except WorkspaceBindingError as error:
             self._show_error(error.code)
             return
+        from .working_map import encode_working_map
+
+        try:
+            self._adapter().write_annotation(self._document, encode_working_map(self._working_map))
+        except Exception as error:
+            self._show_error(getattr(error, "code", "annotation_failed"))
+            return
         try:
             saved = self._adapter().save_new(self._document, path)
         except Exception as error:
@@ -639,8 +653,12 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         if not isinstance(structural_page_id, str):
             return
         target = self._export_target
+        epoch = self._controller.state.epoch
+        page_id = self._controller.state.selected_page_id
 
         def loaded(payload, error):
+            if not self._selection_current(epoch, project_id, page_id):
+                return
             if error is not None or payload is None:
                 self._show_error(getattr(error, "code", "export_failed"))
                 return
@@ -714,8 +732,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             "parent_draft_id": None,
         }
         try:
-            self._controller.reserve(command)
-            self._controller.execute(command)
+            self._controller.submit(command)
         except Exception as error:
             self._show_error(getattr(error, "code", "regenerate_failed"))
 
@@ -743,7 +760,13 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             return
         from uuid import uuid4
 
-        artist_save_id = str(uuid4())
+        pending = getattr(self._working_map, "pending_command_id", None)
+        pending_job = (
+            None if not isinstance(pending, str) else self._controller.state.jobs.get(pending)
+        )
+        pending_phase = pending_job.get("phase") if isinstance(pending_job, dict) else None
+        recover = isinstance(pending, str) and pending_phase in {"missing", "reserved"}
+        artist_save_id = pending if recover else str(uuid4())
         try:
             plan = PageWorkflow(self._adapter(), self._controller).sync_page(
                 self._document,
@@ -779,6 +802,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             self._append_pending()
             return
         state = self._controller.state
+        epoch = state.epoch
         project_id = state.project_id
         revision_id = state.revision_id
         page_id = state.selected_page_id
@@ -801,6 +825,8 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             return
 
         def variants_loaded(payload, error):
+            if not self._selection_current(epoch, project_id, page_id):
+                return
             if error is not None or payload is None:
                 self._show_error(getattr(error, "code", "variants_unavailable"))
                 return
@@ -826,6 +852,8 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                 return
 
             def media_loaded(media_payload, media_error):
+                if not self._selection_current(epoch, project_id, page_id):
+                    return
                 if media_error is not None or media_payload is None:
                     self._show_error(getattr(media_error, "code", "variant_unavailable"))
                     return
@@ -885,9 +913,40 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self._pending_draft = None
         self._status.setText("generated draft added as a new hidden layer")
 
+    def _selection_current(
+        self,
+        epoch: int,
+        project_id: str,
+        page_id: object = None,
+        export_id: object = None,
+    ) -> bool:
+        if self._controller is None or self._client is None:
+            return False
+        state = self._controller.state
+        if state.epoch != epoch or state.project_id != project_id:
+            return False
+        if isinstance(page_id, str) and state.selected_page_id != page_id:
+            return False
+        if isinstance(export_id, str):
+            row = self._page_row()
+            if row is None or row.get("initial_export_id") != export_id:
+                return False
+        return True
+
+    def _concept_current(self, epoch: int, project_id: str, run_id: str, round_number: int) -> bool:
+        if self._controller is None:
+            return False
+        state = self._controller.state
+        if state.epoch != epoch or state.project_id != project_id:
+            return False
+        if state.selected_concept_run_id != run_id:
+            return False
+        round_payload = state.concept_round
+        return isinstance(round_payload, dict) and round_payload.get("round") == round_number
+
     def _open_page(self) -> None:
-        if self._host is None or self._controller is None or self._client is None:
-            self._show_error("host_unavailable")
+        if self._controller is None or self._client is None:
+            self._show_error("not_connected")
             return
         row = self._page_row()
         if row is None:
@@ -898,12 +957,31 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             self._show_error("no_initial_export")
             return
         project_id = self._controller.state.project_id
+        creative_page_id = row.get("page_id")
         structural_page_id = row.get("structural_page_id")
-        if not isinstance(project_id, str) or not isinstance(structural_page_id, str):
+        if (
+            not isinstance(project_id, str)
+            or not isinstance(creative_page_id, str)
+            or not isinstance(structural_page_id, str)
+        ):
             self._show_error("page_not_bound")
             return
+        panel_bindings: dict[str, str] = {}
+        for panel in self._controller.state.panels:
+            structural = panel.get("structural_panel_id")
+            creative = panel.get("panel_id")
+            if not isinstance(structural, str) or not isinstance(creative, str):
+                continue
+            existing = panel_bindings.get(structural)
+            if existing is not None and existing != creative:
+                self._show_error("panel_mapping_ambiguous")
+                return
+            panel_bindings[structural] = creative
+        epoch = self._controller.state.epoch
 
         def manifest_loaded(payload, error):
+            if not self._selection_current(epoch, project_id, creative_page_id, export_id):
+                return
             if error is not None or payload is None:
                 self._show_error(getattr(error, "code", "export_unavailable"))
                 return
@@ -930,12 +1008,16 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                 return
 
             def layers_loaded(result, layers_error):
+                if not self._selection_current(epoch, project_id, creative_page_id, export_id):
+                    return
                 if layers_error is not None or result is None:
                     self._show_error(getattr(layers_error, "code", "layer_map_unavailable"))
                     return
                 layers_bytes, _headers = result
 
                 def ora_loaded(ora_result, ora_error):
+                    if not self._selection_current(epoch, project_id, creative_page_id, export_id):
+                        return
                     if ora_error is not None or ora_result is None:
                         self._show_error(getattr(ora_error, "code", "ora_unavailable"))
                         return
@@ -948,6 +1030,9 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                         ora_bytes,
                         layers_bytes,
                         row,
+                        panel_bindings,
+                        epoch,
+                        creative_page_id,
                     )
 
                 self._client.download(
@@ -975,6 +1060,9 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         ora_bytes: bytes,
         layers_bytes: bytes,
         row: object,
+        panel_bindings: dict[str, str],
+        epoch: int,
+        creative_page_id: str,
     ) -> None:
         import hashlib
         import json
@@ -984,6 +1072,8 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
 
         from .ora import ImportExpectation, prepare_marked_ora, verify_ora
 
+        if not self._selection_current(epoch, project_id, creative_page_id, export_id):
+            return
         try:
             layer_map = json.loads(layers_bytes.decode("utf-8"))
             if not isinstance(layer_map, dict):
@@ -997,6 +1087,11 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                 ),
                 layer_map,
             )
+            for layer in verified.layers:
+                if layer.panel_id is None:
+                    continue
+                if panel_bindings.get(str(layer.panel_id)) is None:
+                    raise ValueError("panel_mapping_missing")
             marked = prepare_marked_ora(ora_bytes, verified)
             handle = tempfile.NamedTemporaryFile(
                 suffix=".ora", prefix="nemugraph-import-", delete=False
@@ -1015,6 +1110,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                     structural_manifest_id=str(row.get("structural_manifest_id")),
                     structural_page_id=structural_page_id,
                     export_id=export_id,
+                    panel_bindings=panel_bindings,
                 )
             finally:
                 try:
@@ -1031,16 +1127,45 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         self.bind_document(document, working_map)
         self._status.setText("verified page imported; save a new .kra to begin")
 
+    def _pick_open_path(self, title: str) -> object:
+        if self._workspace_binding is None:
+            self._show_error("workspace_required")
+            return None
+        default_directory = self._workspace_binding.root / "krita"
+        if QFileDialog is object:
+            return None
+        path, _selected = QFileDialog.getOpenFileName(None, title, str(default_directory), "*.kra")
+        return path or None
+
     def _open_working(self) -> None:
-        if self._document is None or self._working_map is None:
-            self._show_error("working_map_unavailable")
+        if self._controller is None or self._controller.state.project_id is None:
+            self._show_error("not_connected")
             return
-        path = self._working_path or str(getattr(self._document, "fileName", lambda: "")())
+        path: object = None
+        if self._document is not None and self._working_map is not None:
+            path = self._working_path or str(getattr(self._document, "fileName", lambda: "")())
+        else:
+            if self._workspace_binding is None:
+                self._show_error("workspace_required")
+                return
+            adapter = self._adapter()
+            active_getter = getattr(adapter, "active_document", None)
+            active = active_getter() if callable(active_getter) else None
+            if active is not None:
+                path = str(getattr(active, "fileName", lambda: "")())
+            if not path:
+                path = self._pick_open_path("Open working .kra")
         from pathlib import Path
 
-        if not path or not Path(path).is_file():
+        if not isinstance(path, str) or not path or not Path(path).is_file():
             self._show_error("save_working_file_first")
             return
+        if self._workspace_binding is not None:
+            try:
+                krita_relative_path(self._workspace_binding, path)
+            except WorkspaceBindingError as error:
+                self._show_error(error.code)
+                return
         try:
             document = self._adapter().open(path)
             from .working_map import decode_working_map
@@ -1048,6 +1173,13 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             working_map = decode_working_map(self._adapter().read_annotation(document))
         except Exception as error:
             self._show_error(getattr(error, "code", "open_failed"))
+            return
+        state = self._controller.state
+        page_ids = {str(page.get("page_id")) for page in state.pages}
+        if working_map.project_id != state.project_id or (
+            page_ids and working_map.page_id not in page_ids
+        ):
+            self._show_error("foreign_working_file")
             return
         self.bind_document(document, working_map)
         self._working_path = path
@@ -1084,10 +1216,9 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             "drafts": [],
         }
         try:
-            self._controller.reserve(command)
             self._export_command_id = command["command_id"]
             self._export_target = target
-            self._controller.execute(command)
+            self._controller.submit(command)
         except Exception as error:
             self._show_error(getattr(error, "code", "export_failed"))
 
@@ -1150,6 +1281,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         round_number = round_payload.get("round")
         asset_id = sheet.get("asset_id")
         asset_version = sheet.get("asset_version")
+        epoch = self._controller.state.epoch
         if not all(isinstance(value, str) for value in (run_id, asset_id)):
             self._show_error("no_concept_candidate")
             return
@@ -1158,6 +1290,8 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             return
 
         def loaded(payload, error):
+            if not self._concept_current(epoch, project_id, run_id, round_number):
+                return
             if error is not None or payload is None:
                 self._show_error(getattr(error, "code", "concept_media_unavailable"))
                 return
@@ -1232,8 +1366,15 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
         if not isinstance(project_id, str) or not isinstance(revision_id, str) or document is None:
             self._show_error("concept_board_unavailable")
             return
+        epoch = self._controller.state.epoch
 
         def bible_loaded(payload, error):
+            if (
+                self._controller is None
+                or self._controller.state.epoch != epoch
+                or self._controller.state.project_id != project_id
+            ):
+                return
             if error is not None or payload is None:
                 self._show_error(getattr(error, "code", "visual_bible_unavailable"))
                 return
@@ -1258,6 +1399,12 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                 return
 
             def media_loaded(media_payload, media_error):
+                if (
+                    self._controller is None
+                    or self._controller.state.epoch != epoch
+                    or self._controller.state.project_id != project_id
+                ):
+                    return
                 if media_error is not None or media_payload is None:
                     self._show_error(getattr(media_error, "code", "approved_reference_unavailable"))
                     return
@@ -1371,8 +1518,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
                 "sheets": sheets,
             }
             try:
-                self._controller.reserve(command)
-                self._controller.execute(command)
+                self._controller.submit(command)
             except Exception as execute_error:
                 self._show_error(getattr(execute_error, "code", "snapshot_register_failed"))
                 return
@@ -1424,8 +1570,7 @@ class NemuGraphDocker(DockWidget):  # type: ignore[misc]
             "note": None,
         }
         try:
-            self._controller.reserve(command)
-            self._controller.execute(command)
+            self._controller.submit(command)
         except Exception as error:
             self._show_error(getattr(error, "code", "decision_failed"))
 

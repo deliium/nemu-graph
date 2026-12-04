@@ -6,7 +6,7 @@
 
 | Host | Status | Notes |
 |---|---|---|
-| KDE Krita **5.2.13**, Linux x86-64 AppImage, Qt 5/PyQt5 | **Verified target** | Host probe, packaged plugin load, ORA/KRA save-reopen, sync, rerender, variant attach, stale conflict and disconnect recorded in `krita-smoke.md`. Headless selection uses the documented manual fallback. |
+| KDE Krita **5.2.13**, Linux x86-64 AppImage, Qt 5/PyQt5 | **Acceptance target — current candidate NOT TESTED** | Historical December 2 Xvfb evidence covers host probe, packaged plugin load, ORA/KRA save-reopen, sync, fixture rerender, variant attach, stale conflict and disconnect; that run used the manual layer-selection fallback and a fixture renderer. Interactive current-candidate evidence is tracked in `docs/v1-release-evidence.md`. |
 | Krita 5.2.x, Windows x64 / macOS | Unverified | The plugin is Qt 5/PyQt5 and Python 3.9+ source compatible; package-specific smoke is still required. |
 | Krita 6.x (Qt 6) | Out of scope for v1-13 | Prior local evidence is ORA inspection only. |
 

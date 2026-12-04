@@ -743,3 +743,124 @@ def test_incomplete_429_encoding_or_oversize_is_ambiguous() -> None:
     with pytest.raises(ProviderAmbiguousError):
         provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
     client.close()
+
+
+# -- bounded paid smoke preflight and single-attempt adapter checks -----------
+
+from decimal import Decimal  # noqa: E402
+
+from deepseek_smoke_support import (  # noqa: E402
+    SmokeRefused,
+    evaluate_result,
+    prepare_smoke,
+)
+
+from nemu_graph.generation.models import StructuredLLMResult, TokenUsage  # noqa: E402
+
+
+def _smoke_settings(**overrides: object) -> Settings:
+    values: dict[str, object] = {
+        "llm_provider": "deepseek",
+        "deepseek_api_key": SecretStr("sk-synthetic-test"),
+        "deepseek_base_url": "https://api.deepseek.com",
+        "deepseek_model": "deepseek-chat",
+        "generation_input_price_usd_per_million": Decimal("1"),
+        "generation_output_price_usd_per_million": Decimal("2"),
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_deepseek_smoke_refuses_without_authorization() -> None:
+    with pytest.raises(SmokeRefused) as refused:
+        prepare_smoke(_smoke_settings(), authorized=False, max_usd="1")
+    assert refused.value.code == "not_authorized"
+
+
+def test_deepseek_smoke_refuses_bad_endpoint_model_and_prices() -> None:
+    cases = [
+        ("https://api.example.invalid", "deepseek-chat", Decimal("1"), "endpoint_not_allowed"),
+        ("https://api.deepseek.com", "other-model", Decimal("1"), "model_not_allowed"),
+        (
+            "https://api.deepseek.com",
+            "deepseek-chat",
+            Decimal("0.000001"),
+            "over_budget",
+        ),
+    ]
+    for endpoint, model, ceiling, code in cases:
+        settings = _smoke_settings(deepseek_base_url=endpoint, deepseek_model=model)
+        with pytest.raises(SmokeRefused) as refused:
+            prepare_smoke(settings, authorized=True, max_usd=ceiling)
+        assert refused.value.code == code
+
+    settings = _smoke_settings(generation_input_price_usd_per_million=None)
+    with pytest.raises(SmokeRefused) as invalid:
+        prepare_smoke(settings, authorized=True, max_usd="1")
+    assert invalid.value.code == "input_price_invalid"
+
+
+def test_deepseek_smoke_preflight_builds_one_bounded_request() -> None:
+    plan = prepare_smoke(_smoke_settings(), authorized=True, max_usd="1")
+    assert plan.request.model == "deepseek-chat"
+    assert plan.request.max_output_tokens == 64
+    assert plan.request.messages[0].role == "user"
+    assert "ready" in plan.request.messages[0].content
+    assert plan.execution(now=100.0).deadline == 130.0
+
+
+def test_deepseek_smoke_evaluates_usage_and_refuses_incomplete_metering() -> None:
+    plan = prepare_smoke(_smoke_settings(), authorized=True, max_usd="1")
+    result = StructuredLLMResult(
+        text='{"ready":true}',
+        finish_reason="stop",
+        usage=TokenUsage(input_tokens=7, output_tokens=3),
+        latency_ms=12,
+    )
+    evidence = evaluate_result(plan, result, 0.5)
+    assert evidence["request_count"] == 1
+    assert evidence["input_tokens"] == 7
+    assert evidence["output_tokens"] == 3
+
+    incomplete = StructuredLLMResult(text='{"ready":true}', finish_reason="stop")
+    with pytest.raises(SmokeRefused) as refused:
+        evaluate_result(plan, incomplete, 0.5)
+    assert refused.value.code == "usage_missing"
+
+    wrong_shape = StructuredLLMResult(
+        text='{"ready":false}',
+        finish_reason="stop",
+        usage=TokenUsage(input_tokens=1, output_tokens=1),
+    )
+    with pytest.raises(SmokeRefused) as shape:
+        evaluate_result(plan, wrong_shape, 0.5)
+    assert shape.value.code == "invalid_shape"
+
+
+def test_deepseek_smoke_adapter_sends_one_request_without_following_redirects() -> None:
+    from nemu_graph.integrations.deepseek import DeepSeekProvider
+
+    plan = prepare_smoke(_smoke_settings(), authorized=True, max_usd="1")
+    calls: list[str] = []
+
+    def handler(incoming: httpx.Request) -> httpx.Response:
+        calls.append(str(incoming.url))
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    client = _client(handler)
+    provider = DeepSeekProvider(
+        client=client,
+        base_url="https://api.deepseek.com",
+        model="deepseek-chat",
+        api_key=SecretStr("sk-synthetic-test"),
+        async_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            trust_env=False,
+            follow_redirects=False,
+        ),
+    )
+    with pytest.raises(ProviderRejectedError):
+        provider.generate_structured(plan.request, plan.execution())
+    client.close()
+    assert len(calls) == 1
+    assert all("deepseek.com" in url for url in calls)

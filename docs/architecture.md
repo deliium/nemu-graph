@@ -14,16 +14,16 @@ boundaries.
 ## Process model
 
 - **Core** is a standalone Python 3.12+ process. It owns configuration, domain
-  schemas, local storage, orchestration, generation ports, and future
+  schemas, local storage, orchestration, generation ports, and
   composition/export.
 - **LangGraph** runs in-process inside Core for explicit, synchronous workflows.
   A read-only project-status graph stays ephemeral and checkpoint-free. Chapter
   runs use the official SQLite saver for durable threads, interrupts, and crash
   recovery. There is no autonomous loop, background service, or server
   dependency.
-- **Krita** is the editor and a separate future client process. It communicates
-  over a future authenticated localhost API. Core never imports the Krita SDK or
-  Qt bindings, and no canvas UI is built here.
+- **Krita** is the editor and a separate host process. It communicates over the
+  authenticated loopback editor API. Core never imports the Krita SDK or Qt
+  bindings, and no canvas UI is built here.
 - **Providers** are replaceable adapters behind Core ports. Provider selection
   is explicit; disabled is the default.
 
@@ -45,7 +45,7 @@ are forbidden, are checked with `ast`, and include imports under `TYPE_CHECKING`
 | `composition` | `domain`, `layout` | Deterministic structural SVG assembly and bounded RGBA page raster assembly |
 | `export` | `domain`, `composition` | Deterministic OpenRaster, PNG, and PDF encoders |
 | `integrations` | `domain`, `generation`, `services.ports`, `settings` | Replaceable external provider adapters |
-| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations`, `layout`, `composition`, `export` | In-process dependency assembly; future local API |
+| `transport` | `settings`, `domain`, `generation`, `services`, `workflows`, `repositories`, `integrations`, `layout`, `composition`, `export` | In-process dependency assembly; authenticated loopback editor API |
 | `cli.py`, `__main__.py` | `settings`; `cli.py` may import `transport.workflow_runtime`; `__main__` may import `cli` | Installed entry points |
 
 Consequences:
@@ -212,7 +212,7 @@ mode matrix, and recovery procedures.
 ## Version compatibility
 
 Package version, storyboard JSON schema version, revision manifest schema
-version, SQLite `user_version`, and the future localhost API major are
+version, SQLite `user_version`, and the loopback API major are
 independent.
 
 - Python: `>=3.12`; tested on 3.12 and 3.13. Newer interpreters are eligible by
@@ -234,7 +234,7 @@ independent.
 
 ## Deterministic composition invariants
 
-Structural layout/composition and future layered export obey these rules:
+Structural layout/composition and layered export obey these rules:
 
 - Layout uses integer pixel coordinates, positive page dimensions, and explicit
   back-to-front layer order. The structural engine is documented in
@@ -246,11 +246,11 @@ Structural layout/composition and future layered export obey these rules:
 - Only persisted inputs are used. There is no random state, wall clock, or
   provider call inside composition.
 - SVG carries no scripts or external references. Structural SVG is a preview
-  product; OpenRaster remains a separate future generated layered asset.
+  product; OpenRaster is a separate generated layered asset.
 - Structural exports live under Core-owned
   `pages/exported/structural-nemu/` and are addressed by content digests. They
   are not creative revisions and never reuse or mutate an editable `.kra`.
-- Krita imports future generated layers into a separately saved `.kra`.
+- Krita imports generated layers into a separately saved `.kra`.
   Rerender/export creates a new artifact ID and never mutates a working file.
 - Golden-byte tests cover structural SVG today. No unified renderer, layer
   composer, or `.kra` writer ships in this milestone.
@@ -271,7 +271,7 @@ Future localhost logging is limited to route template, status, elapsed time, and
 non-secret IDs. Tokens, query strings, paths, and payload contents are excluded.
 
 See [ADR 0001](adr/0001-standalone-core.md) and the
-[future Krita contract](krita-contract.md).
+[Krita and local API contract](krita-contract.md).
 
 ## See Also
 

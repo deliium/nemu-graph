@@ -149,6 +149,7 @@ def prepare_editor(
     manifest_id: str,
     export_id: str,
     bindings_out: str = "scripts/bindings.json",
+    presets_path: str | None = None,
 ):
     return prepare_editor_projection(
         root,
@@ -157,6 +158,7 @@ def prepare_editor(
             structural_manifest_id=manifest_id,
             export_id=export_id,
             bindings_out=bindings_out,
+            presets_path=presets_path,
         ),
     )
 

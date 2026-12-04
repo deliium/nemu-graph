@@ -389,14 +389,39 @@ correctness evidence, not a latency target.
 
 ## Opt-in live smoke
 
+No live provider or host call is part of CI. Record each row as **PASS**,
+**FAIL** or **NOT TESTED** with the exact candidate SHA.
+
+One bounded DeepSeek structured attempt requires fresh paid authorization and an
+approved USD ceiling. The preflight refuses before dispatch when authorization,
+endpoint, model, prices or the 512-input/64-output estimate are missing or over
+budget. It never prints answer text or credentials.
+
 ```sh
 NEMU_DEEPSEEK_LIVE=1 NEMU_LLM_PROVIDER=deepseek \
+NEMU_DEEPSEEK_SMOKE_AUTHORIZED=1 \
+NEMU_DEEPSEEK_SMOKE_MAX_USD=<approved-usd> \
+NEMU_GENERATION_INPUT_PRICE_USD_PER_MILLION=<approved-input-rate> \
+NEMU_GENERATION_OUTPUT_PRICE_USD_PER_MILLION=<approved-output-rate> \
   python -m pytest -o addopts= -q tests/test_deepseek_live.py
+```
 
+One real ComfyUI dispatch and a local replay:
+
+```sh
 NEMU_COMFYUI_LIVE=1 NEMU_RENDER_BACKEND=comfyui \
   NEMU_COMFYUI_LIVE_MODEL=CHECKPOINT \
   python -m pytest -o addopts= --allow-hosts=127.0.0.1 -q tests/test_comfyui_live.py
+```
 
+The ComfyUI smoke counts one actual `POST /prompt`, verifies the published PNG
+through the normal reader, then repeats the exact options with the backend
+disabled and asserts the same manifest/media with zero network activity. A
+changed seed on the same draft ID must conflict without a request.
+
+NEMU_MVP_LOOPBACK=1 isolates the installed loopback lifecycle:
+
+```sh
 NEMU_MVP_LOOPBACK=1 python -m pytest -o addopts= \
   --allow-hosts=127.0.0.1 -q tests/test_mvp_loopback.py
 
