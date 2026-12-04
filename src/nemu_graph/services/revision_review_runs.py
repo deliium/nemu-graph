@@ -23,6 +23,7 @@ from nemu_graph.domain.incremental_review import (
     RevisionDecisionV1,
     RevisionEditV1,
     RevisionReviewStartV1,
+    review_digest,
 )
 from nemu_graph.errors import StorageError, WorkflowConflictError
 from nemu_graph.services.incremental_stages import (
@@ -222,26 +223,31 @@ class RevisionReviewService:
         run = self._store.require_run(run_id)
         if run.target.kind == "concept":
             raise WorkflowConflictError("concept decisions use the native concept command")
+        # Validate a persisted decision against the journal before any overlay bytes
+        # are read. A terminal decision must replay without touching the artist file.
+        prior = self._store.get_decision(decision.decision_id)
+        if prior is not None:
+            self._validate_prior_decision(run, interrupt_id, decision, prior)
         with self._open_checkpointer(False) as checkpointer:
+            if prior is not None:
+                graph = self._graph(run, checkpointer, {})
+                snapshot = _get_state(graph, _config(run.run_id))
+                if prior.outcome is not None:
+                    return self._project(run, snapshot)
+                if prior.interrupt_id is None:
+                    raise WorkflowConflictError("review decision has no active interrupt")
+                graph = self._graph(run, checkpointer, self._overlay_bytes(decision.edit))
+                self._invoke(
+                    graph,
+                    Command(resume={prior.interrupt_id: {"decision_id": str(prior.decision_id)}}),
+                    run.run_id,
+                )
+                return self._project(run, _get_state(graph, _config(run.run_id)))
             graph = self._graph(run, checkpointer, self._overlay_bytes(decision.edit))
             snapshot = _get_state(graph, _config(run.run_id))
             values = dict(getattr(snapshot, "values", {}) or {})
             interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
-            prior = self._store.get_decision(decision.decision_id)
             active = next((item for item in interrupts if str(item.id) == interrupt_id), None)
-            if prior is not None and active is None:
-                if prior.outcome is not None:
-                    return self._project(run, snapshot)
-                if prior.interrupt_id is not None:
-                    self._invoke(
-                        graph,
-                        Command(
-                            resume={prior.interrupt_id: {"decision_id": str(prior.decision_id)}}
-                        ),
-                        run.run_id,
-                    )
-                    return self._project(run, _get_state(graph, _config(run.run_id)))
-                raise WorkflowConflictError("review decision has no active interrupt")
             if active is None:
                 raise WorkflowConflictError("review interrupt is stale")
             self._validate_decision(run, values, active, decision)
@@ -521,6 +527,22 @@ class RevisionReviewService:
             or any(item.run_id == run_id for item in self._store.stages(run_id))
             or any(item.run_id == run_id for item in self._store.attempts(run_id))
         )
+
+    def _validate_prior_decision(
+        self,
+        run: ReviewRunRecordV1,
+        interrupt_id: str,
+        decision: RevisionDecisionV1,
+        prior: object,
+    ) -> None:
+        """Validate an already-journaled decision before touching artist bytes."""
+
+        if getattr(prior, "run_id", None) != run.run_id:
+            raise WorkflowConflictError("review decision belongs to another run")
+        if getattr(prior, "command_digest", None) != review_digest(decision):
+            raise WorkflowConflictError("review decision conflicts with prior use")
+        if getattr(prior, "interrupt_id", None) != interrupt_id:
+            raise WorkflowConflictError("review decision interrupt changed")
 
     def _validate_decision(
         self,

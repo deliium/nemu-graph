@@ -3,19 +3,112 @@
 from __future__ import annotations
 
 import os
+import queue
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import mvp_support
 import pytest
+from conftest import clean_environment
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("NEMU_MVP_LOOPBACK") != "1",
     reason="set NEMU_MVP_LOOPBACK=1 to start a real loopback Core",
 )
+
+NEMU_SCRIPT = Path(sys.executable).with_name("nemu")
+
+
+def _child_environment() -> dict[str, str]:
+    env = clean_environment()
+    env.pop("PYTHONPATH", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _drain(stream) -> None:
+    if stream is None:
+        return
+    for _line in stream:
+        pass
+
+
+def _terminate(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def _start(root: Path, cwd: Path, *extra: str):
+    assert NEMU_SCRIPT.is_file(), f"installed nemu script is missing: {NEMU_SCRIPT}"
+    process = subprocess.Popen(
+        [
+            str(NEMU_SCRIPT),
+            "serve",
+            "--project-root",
+            str(root),
+            "--port",
+            "0",
+            *extra,
+        ],
+        cwd=cwd,
+        env=_child_environment(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    lines: queue.Queue[str | None] = queue.Queue()
+
+    def _read_stdout() -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=_read_stdout, daemon=True).start()
+    threading.Thread(target=_drain, args=(process.stderr,), daemon=True).start()
+
+    port: int | None = None
+    token: str | None = None
+    deadline = time.monotonic() + 15
+    try:
+        while port is None or token is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("loopback startup timed out")
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty:
+                raise AssertionError("loopback startup timed out") from None
+            if line is None:
+                raise AssertionError("loopback exited before announcing readiness")
+            if line.startswith("NEMUGRAPH_API_PORT="):
+                port = int(line.split("=", 1)[1])
+            elif line.startswith("NEMUGRAPH_API_TOKEN="):
+                token = line.split("=", 1)[1].strip()
+    except BaseException:
+        _terminate(process)
+        raise
+    return process, port, token
+
+
+def _stop(process: subprocess.Popen[str], sig: signal.Signals) -> int:
+    process.send_signal(sig)
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+    return process.returncode
 
 
 def test_loopback_health_and_graceful_stop(tmp_path: Path) -> None:
@@ -23,36 +116,10 @@ def test_loopback_health_and_graceful_stop(tmp_path: Path) -> None:
 
     root = tmp_path / "project"
     mvp_support.init_project(root)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "nemu_graph",
-            "serve",
-            "--project-root",
-            str(root),
-            "--port",
-            "0",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    assert process.stdout is not None
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    process, port, token = _start(root, cwd)
     try:
-        port: int | None = None
-        token: str | None = None
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and (port is None or token is None):
-            line = process.stdout.readline()
-            if line.startswith("NEMUGRAPH_API_PORT="):
-                port = int(line.split("=", 1)[1])
-            elif line.startswith("NEMUGRAPH_API_TOKEN="):
-                token = line.split("=", 1)[1].strip()
-        assert port is not None and token is not None
         headers = {
             "Host": f"127.0.0.1:{port}",
             "Authorization": f"Bearer {token}",
@@ -68,66 +135,27 @@ def test_loopback_health_and_graceful_stop(tmp_path: Path) -> None:
             assert unauthorized.status_code == 401
             assert unauthorized.json() == {"error": {"code": "unauthorized"}}
     finally:
-        process.send_signal(signal.SIGTERM)
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-    assert process.returncode in {0, -signal.SIGTERM}
-
-
-def _start(root: Path, *extra: str):
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "nemu_graph",
-            "serve",
-            "--project-root",
-            str(root),
-            "--port",
-            "0",
-            *extra,
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    assert process.stdout is not None
-    port: int | None = None
-    token: str | None = None
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and (port is None or token is None):
-        line = process.stdout.readline()
-        if line.startswith("NEMUGRAPH_API_PORT="):
-            port = int(line.split("=", 1)[1])
-        elif line.startswith("NEMUGRAPH_API_TOKEN="):
-            token = line.split("=", 1)[1].strip()
-    assert port is not None and token is not None
-    return process, port, token
-
-
-def _stop(process: subprocess.Popen[str], sig: signal.Signals) -> int:
-    process.send_signal(sig)
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
-    return process.returncode
+        assert _stop(process, signal.SIGTERM) in {0, -signal.SIGTERM}
 
 
 def test_loopback_commands_sigint_and_token_rotation(tmp_path: Path) -> None:
     import httpx
 
-    root = tmp_path / "project"
-    mvp_support.init_project(root)
+    journey = mvp_support.full_journey(tmp_path)
+    root = journey["root"]
+    bindings_path = journey["editor"].bindings_path
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
     reviewer = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
-    first, first_port, first_token = _start(root, "--commands", "--reviewer-id", reviewer)
+    first, first_port, first_token = _start(
+        root,
+        cwd,
+        "--commands",
+        "--reviewer-id",
+        reviewer,
+        "--bindings-file",
+        bindings_path,
+    )
     try:
         headers = {
             "Host": f"127.0.0.1:{first_port}",
@@ -142,7 +170,7 @@ def test_loopback_commands_sigint_and_token_rotation(tmp_path: Path) -> None:
     finally:
         assert _stop(first, signal.SIGINT) in {0, 130, -signal.SIGINT}
 
-    second, second_port, second_token = _start(root)
+    second, second_port, second_token = _start(root, cwd)
     try:
         assert second_token != first_token
         with httpx.Client(trust_env=False, timeout=5.0) as client:

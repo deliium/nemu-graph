@@ -54,7 +54,7 @@ _MAX_ARTIFACT = 128 * 1024 * 1024
 _UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _SHA_PATTERN = r"[0-9a-f]{64}"
 
-_COMMAND_ADAPTER: TypeAdapter[CommandV1] = TypeAdapter(CommandV1)  # type: ignore[arg-type]
+_COMMAND_ADAPTER: TypeAdapter[CommandV1] = TypeAdapter(CommandV1)
 
 
 @dataclass(frozen=True, slots=True)

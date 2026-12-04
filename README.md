@@ -26,6 +26,8 @@ canvas, and Core code never reads or writes artist `.kra` files.
 
 ## Install
 
+Development installs resolve dependencies from the configured index:
+
 ```sh
 python3.12 -m venv .venv
 . .venv/bin/activate
@@ -33,6 +35,29 @@ python -m pip install -e '.[dev]'
 # optional layered PNG/PDF/ORA export codecs
 python -m pip install -e '.[dev,page-export]'
 ```
+
+Release verification is hash-locked for Linux x86-64 on CPython 3.12 and 3.13:
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip download --require-hashes --only-binary=:all: \
+  -r requirements/v1-linux-py312.txt -d wheelhouse
+python -m pip install --no-index --find-links wheelhouse \
+  --require-hashes -r requirements/v1-linux-py312.txt
+python -m pip install --no-index --no-deps --no-build-isolation -e .
+```
+
+Use `requirements/v1-linux-py313.txt` on 3.13. The same commands reproduce the
+non-editable wheel check and the fixture-backed CLI smoke; see
+[Clean release verification environment](docs/v1-mvp.md#clean-release-verification-environment).
+The locked environment includes the `dev`, `page-export` and `comfyui` extras;
+everyday Core use does not require the provider or GPU extras.
+
+Cold `nemu plan` needs a configured structured provider (DeepSeek); the offline
+stub cannot publish direction. `tests/test_installed_cli_smoke.py` labels its
+fixture setup separately and replays pinned IDs through the installed script
+without provider dispatch.
 
 ## CLI
 

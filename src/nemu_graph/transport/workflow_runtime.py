@@ -39,6 +39,7 @@ from nemu_graph.domain.incremental_review import (
     CandidateManifestV1,
     ReviewRunRecordV1,
     ReviewTargetV1,
+    RevisionDecisionV1,
 )
 from nemu_graph.domain.panel_direction import (
     build_manifest,
@@ -2843,6 +2844,17 @@ def review_decide(
     decision_file: str,
 ) -> ReviewStatus:
     decision = read_review_decision(project_root, decision_file)
+    return review_decide_command(project_root, run_id, interrupt_id, decision)
+
+
+def review_decide_command(
+    project_root: Path,
+    run_id: UUID,
+    interrupt_id: str,
+    decision: RevisionDecisionV1,
+) -> ReviewStatus:
+    """Apply one typed review decision through the shared serialized entry point."""
+
     with review_invocation_gate(project_root):
         return open_review_service(project_root).decide(run_id, interrupt_id, decision)
 
@@ -2941,6 +2953,7 @@ __all__ = [
     "redirect_panel_direction",
     "review_continue",
     "review_decide",
+    "review_decide_command",
     "review_preview",
     "review_render",
     "review_status",

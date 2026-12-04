@@ -484,7 +484,7 @@ class LocalApiCommands:
         edit: Any = None
         if command.edit is not None:
             try:
-                edit = TypeAdapter(RevisionEditV1).validate_python(command.edit)  # type: ignore[arg-type]
+                edit = TypeAdapter(RevisionEditV1).validate_python(command.edit)
             except ValueError:
                 raise InvalidDataError("review edit is invalid") from None
         native = RevisionDecisionV1(
@@ -499,11 +499,9 @@ class LocalApiCommands:
             action=command.action,
             edit=edit,
         )
-        from nemu_graph.transport.workflow_runtime import open_review_service
+        from nemu_graph.transport.workflow_runtime import review_decide_command
 
-        status = open_review_service(self._root).decide(
-            command.run_id, command.interrupt_id, native
-        )
+        status = review_decide_command(self._root, command.run_id, command.interrupt_id, native)
         return {
             "run_id": str(status.run_id),
             "status": status.status,

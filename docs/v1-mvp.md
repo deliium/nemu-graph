@@ -11,6 +11,8 @@ agent loop.
 
 ## Install and verify
 
+Development installs resolve dependencies from the configured index:
+
 ```sh
 python3.12 -m venv .venv
 . .venv/bin/activate
@@ -18,11 +20,94 @@ python -m pip install -e '.[dev,page-export,comfyui]'
 python -m pytest -q
 python -m ruff check .
 python -m ruff format --check .
-python -m mypy src/nemu_graph
+python -m mypy --cache-dir /dev/null src/nemu_graph
 ```
 
 The default test suite blocks sockets and uses fake LLM/ComfyUI ports. It does
 not start a server, call a provider, or open Krita.
+
+## Clean release verification environment
+
+Release acceptance uses only the version- and hash-locked Linux x86-64
+environments in `requirements/`. They cover runtime, `dev`, `page-export` and
+`comfyui` dependencies plus `build`, `setuptools`, `wheel` and `pip`.
+
+Source checkout on CPython 3.12 (use `v1-linux-py313.txt` for 3.13):
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip download --require-hashes --only-binary=:all: \
+  -r requirements/v1-linux-py312.txt -d "$PWD/wheelhouse"
+python -m pip install --no-index --find-links "$PWD/wheelhouse" \
+  --require-hashes -r requirements/v1-linux-py312.txt
+python -m pip install --no-index --no-deps --no-build-isolation -e .
+python -m pip check
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q
+python -m mypy --cache-dir /dev/null src/nemu_graph
+python -m ruff check --no-cache .
+python -m ruff format --no-cache --check .
+```
+
+Loopback is a separate opt-in run; the default suite never opens a network
+socket:
+
+```sh
+NEMU_MVP_LOOPBACK=1 python -m pytest -o addopts= --allow-hosts=127.0.0.1 \
+  -p no:cacheprovider -q tests/test_mvp_loopback.py
+```
+
+Non-editable wheel on the same lock:
+
+```sh
+python -m build --wheel --no-isolation --outdir dist
+sha256sum dist/nemu_graph-0.1.0-*.whl
+python3.12 -m venv /tmp/nemu-wheel
+/tmp/nemu-wheel/bin/python -m pip install --no-index \
+  --find-links "$PWD/wheelhouse" --require-hashes \
+  -r requirements/v1-linux-py312.txt
+/tmp/nemu-wheel/bin/python -m pip install --no-index --no-deps \
+  dist/nemu_graph-0.1.0-*.whl
+cd /tmp && /tmp/nemu-wheel/bin/nemu --version
+```
+
+Regenerate a lock only when the dependency set or platform changes. Resolve in a
+fresh seed venv from `.[dev,page-export,comfyui]` plus `build`, `setuptools`,
+`wheel` and `pip`; capture `pip list --format=freeze`; download one wheel per
+pin with `pip download --no-deps --only-binary=:all:`; and write
+`name==version --hash=sha256:<digest>` lines. Do not commit index credentials,
+machine paths or source distributions.
+
+### Installed CLI smoke
+
+`tests/test_installed_cli_smoke.py` runs the real installed `nemu` executable
+against a disposable project outside the source tree, with
+`NEMU_LLM_PROVIDER=disabled` and `NEMU_RENDER_BACKEND=disabled`. It initializes a
+project, checks the cold provider-disabled failure, replays a fixture-planned
+chapter, builds structural pages, exports ORA/PNG/PDF, and prepares editor
+bindings, asserting the published bytes through the normal readers.
+
+Cold `nemu plan` requires a configured structured provider (DeepSeek). The
+offline stub cannot publish a buildable direction. The smoke uses
+`mvp_support.plan_fixture` only for cold fixture setup; the installed `nemu plan`
+run is a provider-disabled replay of pinned IDs and never dispatches.
+
+From a non-editable wheel environment:
+
+```sh
+NEMU_INSTALLED_WHEEL=1 /tmp/nemu-wheel/bin/python -m pytest -q \
+  -p no:cacheprovider tests/test_installed_cli_smoke.py
+```
+
+The same environment runs the isolated loopback lifecycle separately:
+
+```sh
+NEMU_MVP_LOOPBACK=1 /tmp/nemu-wheel/bin/python -m pytest -o addopts= \
+  --allow-hosts=127.0.0.1 -q -p no:cacheprovider tests/test_mvp_loopback.py
+```
+
+Without `NEMU_INSTALLED_WHEEL=1`, the editable CI run exercises the same
+console-script contract through the source checkout.
 
 ## Exact CLI path
 
