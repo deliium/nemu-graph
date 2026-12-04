@@ -1,6 +1,6 @@
 # V1 release evidence
 
-Status: **measured at candidate `be95388dd0278d6e1098dff61a20f87c9e7326c7`**.
+Status: **measured at candidate `e8b167d76d5e8b6a843cb505c33dec2e34e0307b`**.
 Verdict: **NOT VERIFIED** — Krita 6.0.5 host actions pass, but live ComfyUI and
 full native HTTP/GUI legs are `NOT TESTED`.
 
@@ -60,7 +60,7 @@ Disposition values: `confirmed`, `resolved on candidate`, `still unverified`,
 
 ## Candidate matrix (frozen by Task 9)
 
-Candidate SHA: `be95388dd0278d6e1098dff61a20f87c9e7326c7` (branch `main`).
+Candidate SHA: `e8b167d76d5e8b6a843cb505c33dec2e34e0307b` (branch `main`).
 
 Freeze rules:
 
@@ -110,27 +110,27 @@ Freeze rules:
 | 2026-12-04 | worktree (dirty), offline | `pytest -q tests/test_comfyui_backend.py tests/test_render_cli.py tests/test_comfyui_live.py` | PASS: 2 skipped live cases; offline reconciliation and artifact contracts pass |
 | 2026-12-04 | worktree (dirty), offline | `pytest -q tests/test_providers.py tests/test_deepseek_live.py` | PASS: 1 skipped live case; authorization, endpoint/model, price, over-budget, incomplete-metering and no-redirect cases pass |
 | 2026-12-04 | `a36dbec` planning baseline | `python -m pytest -q tests/test_local_api_decisions.py tests/test_mvp_restart.py tests/test_project_state_gate.py tests/test_revision_review_cli.py` | PASS: 21 tests |
-| 2026-12-04 | `be95388` archive, CPython 3.12.14 | `pip download --require-hashes` + `pip install --no-index --require-hashes` + editable source + full pytest + exact mypy + Ruff | PASS: 60 pins, `pip check` clean, 1,135 passed / 6 skipped |
-| 2026-12-04 | `be95388` archive, CPython 3.13.15 | same locked source procedure | PASS: 60 pins, `pip check` clean, 1,135 passed / 6 skipped |
-| 2026-12-04 | `be95388` archive, 3.12/3.13 wheel venvs | build wheel, install with `--no-index --no-deps`, `pip check`, `nemu --version`, `nemu config-check`, installed journey | PASS both; wheel SHA-256 `488e532a24d5e83478aa67aa824b48bd39424ed6ae25914c8d8ee14ab7bd64d9` |
-| 2026-12-04 | `be95388` archive, 3.12/3.13 wheel venvs | `NEMU_MVP_LOOPBACK=1 pytest -o addopts= --allow-hosts=127.0.0.1 tests/test_mvp_loopback.py` | PASS: 3 tests each |
-| 2026-12-04 | `be95388` archive | `python plugins/krita/package_plugin.py --output nemugraph-krita-v1.zip` | PASS: 38,677 bytes, 14 members, SHA-256 `f4499ce1d3850d6cd2f37a32cfee9c82b7c15f346d8ae20073c0a0882d454853` |
-| 2026-12-04 | `be95388` candidate host | Krita 6.0.5 host probe via `kritarunner` | PASS: Krita 6.0.5, Python 3.14.10, Qt/PyQt 6.12.1; annotation, UUID and BGRA pixel round-trips |
-| 2026-12-04 | `be95388` candidate host | Krita 6.0.5 plugin import, docker construction, page-3 ORA import/save/reopen/additive draft/sync plan | PASS: 16 nodes/7 groups, 18 layers after draft, pending annotation persisted; `setActiveNode` needs the manual fallback |
-| 2026-12-04 | `be95388` candidate host | ComfyUI 0.47.0 live / authorized DeepSeek | NOT TESTED: no compatible ComfyUI server, no paid authorization |
+| 2026-12-04 | `e8b167d` archive, CPython 3.12.14 | `pip download --require-hashes` + `pip install --no-index --require-hashes` + editable source + full pytest + exact mypy + Ruff | PASS: 60 pins, `pip check` clean, 1,135 passed / 6 skipped |
+| 2026-12-04 | `e8b167d` archive, CPython 3.13.15 | same locked source procedure | PASS: 60 pins, `pip check` clean, 1,135 passed / 6 skipped |
+| 2026-12-04 | `e8b167d` archive, 3.12/3.13 wheel venvs | build wheel, install with `--no-index --no-deps`, `pip check`, `nemu --version`, `nemu config-check`, installed journey | PASS both; wheel SHA-256 `2fde830e7f28c0963f406ad2a74b1a367875210022e0a86c2a4891b14e203885` |
+| 2026-12-04 | `e8b167d` archive, 3.12/3.13 wheel venvs | `NEMU_MVP_LOOPBACK=1 pytest -o addopts= --allow-hosts=127.0.0.1 tests/test_mvp_loopback.py` | PASS: 3 tests each |
+| 2026-12-04 | `e8b167d` archive | `python plugins/krita/package_plugin.py --output nemugraph-krita-v1.zip` | PASS: 39,239 bytes, 14 members, SHA-256 `421315a2188b5bc95320c1d2edcf552d529f6158b7f51a124c110b75c6631849` |
+| 2026-12-04 | `e8b167d` candidate host | Krita 6.0.5 host probe via `kritarunner` | PASS: Krita 6.0.5, Python 3.14.10, Qt/PyQt 6.12.1; annotation, UUID and BGRA pixel round-trips |
+| 2026-12-04 | `e8b167d` candidate host | Krita 6.0.5 plugin import, docker construction, page-3 ORA import/save/reopen/additive draft/sync plan | PASS: 16 nodes/7 groups, 18 layers after draft, pending annotation persisted; `setActiveNode` needs the manual fallback |
+| 2026-12-04 | `e8b167d` candidate host | ComfyUI 0.47.0 live / authorized DeepSeek | NOT TESTED: no compatible ComfyUI server, no paid authorization |
 
 ## Frozen candidate measurements
 
-- Candidate: `be95388dd0278d6e1098dff61a20f87c9e7326c7` on `main`.
+- Candidate: `e8b167d76d5e8b6a843cb505c33dec2e34e0307b` on `main`.
 - Date: 2026-12-04 UTC. Platform: Linux x86-64.
 - Source method: `git archive "$candidate_sha"` into a clean directory; untracked
   V2 planning files were excluded. Measurements were kept outside that tree.
 - Interpreters/tools: CPython 3.12.14 and 3.13.15, pytest 9.2.0, mypy 1.20.2,
   Ruff 0.17.6, pip 26.3.
 - Project wheel: `nemu_graph-0.1.0-py3-none-any.whl`, SHA-256
-  `488e532a24d5e83478aa67aa824b48bd39424ed6ae25914c8d8ee14ab7bd64d9`.
-- Plugin zip: `nemugraph-krita-v1.zip`, 38,677 bytes, 14 members, SHA-256
-  `f4499ce1d3850d6cd2f37a32cfee9c82b7c15f346d8ae20073c0a0882d454853`.
+  `2fde830e7f28c0963f406ad2a74b1a367875210022e0a86c2a4891b14e203885`.
+- Plugin zip: `nemugraph-krita-v1.zip`, 39,239 bytes, 14 members, SHA-256
+  `421315a2188b5bc95320c1d2edcf552d529f6158b7f51a124c110b75c6631849`.
 - Offline suite: 1,135 passed, 6 skipped on both minors. Loopback: 3 passed on
   both minors. Installed-wheel journey: 1 passed on both minors.
 - Native host: Krita 6.0.5 host probe, plugin import, docker construction,
