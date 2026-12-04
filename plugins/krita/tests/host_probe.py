@@ -1,7 +1,13 @@
-"""Scripter-compatible LibKis probe for the recorded Krita smoke build.
+"""Scripter- and kritarunner-compatible LibKis probe for Krita 5/6.
 
-Run this file from Krita's Scripter on a disposable workspace. It prints a JSON
-record; it never installs the plugin, writes artist files, or touches a project.
+Supports Krita 6 (Qt 6/PyQt6) and Krita 5 (Qt 5/PyQt5). Run this file from
+Krita's Scripter on a disposable workspace, or copy it to
+``~/.local/share/krita/pythonscripts/nemugraph_host_probe.py`` and run:
+
+    kritarunner -s nemugraph_host_probe
+
+It prints a JSON record; it never installs the plugin, writes artist files, or
+touches a project.
 """
 
 from __future__ import annotations

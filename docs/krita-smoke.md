@@ -82,7 +82,17 @@ operator-local `kritarunner` wrapper; no product entry point launches Krita.
 
 ## 1. Host probe
 
-Run `plugins/krita/tests/host_probe.py` in the target build's Scripter.
+Run `plugins/krita/tests/host_probe.py` in the target build's Scripter, or via
+`kritarunner` on Linux:
+
+```sh
+cp plugins/krita/tests/host_probe.py \
+  ~/.local/share/krita/pythonscripts/nemugraph_host_probe.py
+kritarunner -s nemugraph_host_probe
+```
+
+Krita 6 needs PyQt6 available to its embedded Python (distribution
+`python-pyqt6`); Krita 5 uses PyQt5.
 
 - [ ] Record `krita_version`, `sys.version`, Qt, PyQt, platform.
 - [ ] `open_document` is true.
