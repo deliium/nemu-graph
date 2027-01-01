@@ -66,6 +66,8 @@ STATE_ORDER: dict[str, int] = {
 TERMINAL_STATES = frozenset({"published", "stale", "failed", "cancelled"})
 
 Seed = Annotated[int, Field(strict=True, ge=0, le=2**64 - 1)]
+DenoisePermille = Annotated[int, Field(strict=True, ge=0, le=1000)]
+ReferenceRole = Literal["approved_design", "composition_guide"]
 
 
 def _dimension(value: int) -> int:
@@ -133,6 +135,7 @@ class RenderParametersV1(FrozenDomainModel):
     model_version: NonBlankText
     recipe_id: NonBlankText
     recipe_version: PositiveInt
+    denoise_permille: DenoisePermille | None = None
 
     @field_validator("width", "height")
     @classmethod
@@ -141,15 +144,25 @@ class RenderParametersV1(FrozenDomainModel):
 
 
 class RenderReferenceV1(FrozenDomainModel):
-    """One exact approved-design asset pin, verified before binding."""
+    """One exact asset pin: an approved design or one composition guide."""
 
-    role: Literal["approved_design"] = "approved_design"
+    role: ReferenceRole = "approved_design"
     asset: VersionRef
     blob_id: UUID
     sha256: Sha256
-    entry: VersionRef
-    approval: VersionRef
-    variant: VersionRef
+    entry: VersionRef | None = None
+    approval: VersionRef | None = None
+    variant: VersionRef | None = None
+
+    @model_validator(mode="after")
+    def _role_fields_match(self) -> RenderReferenceV1:
+        design_fields = (self.entry, self.approval, self.variant)
+        if self.role == "approved_design":
+            if any(item is None for item in design_fields):
+                raise ValueError("approved-design reference is incomplete")
+        elif any(item is not None for item in design_fields):
+            raise ValueError("composition guide cannot carry design pins")
+        return self
 
 
 class ArtFrameV1(FrozenDomainModel):
@@ -181,6 +194,9 @@ class RenderProvenanceV1(FrozenDomainModel):
     prompt_sha256: Sha256
     logical_target: NonBlankText
     panel_art_frame: ArtFrameV1 | None = None
+    composition_id: Sha256 | None = None
+    composition_guide_sha256: Sha256 | None = None
+    composition_plan_sha256: Sha256 | None = None
     assembler_version: PositiveInt = 1
     projection_version: PositiveInt = 1
 
@@ -316,7 +332,11 @@ class RenderManifestV1(FrozenDomainModel):
     seed: Seed
     width: RenderDimension
     height: RenderDimension
+    denoise_permille: DenoisePermille | None = None
     references: tuple[RenderReferenceV1, ...] = Field(default=(), max_length=MAX_REFERENCES)
+    composition_id: Sha256 | None = None
+    composition_guide_sha256: Sha256 | None = None
+    composition_plan_sha256: Sha256 | None = None
     png_sha256: Sha256
     response_sha256: Sha256
     media_id: Sha256
@@ -337,9 +357,36 @@ class RenderManifestV1(FrozenDomainModel):
         return self
 
 
-def canonical_bytes(model: FrozenDomainModel) -> bytes:
-    """Canonical UTF-8 JSON for one render-domain value."""
+_LATE_MANIFEST_FIELDS = (
+    "denoise_permille",
+    "composition_id",
+    "composition_guide_sha256",
+    "composition_plan_sha256",
+)
 
+
+def canonical_bytes(model: FrozenDomainModel) -> bytes:
+    """Canonical UTF-8 JSON for one render-domain value.
+
+    Later optional manifest fields are omitted while they are null so manifests
+    published before composition support remain byte-for-byte verifiable.
+    """
+
+    if isinstance(model, RenderManifestV1):
+        payload = model.model_dump(mode="json")
+        for key in _LATE_MANIFEST_FIELDS:
+            if payload.get(key) is None:
+                payload.pop(key, None)
+        import json
+
+        text = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return (text + "\n").encode("utf-8")
     return encode_json(model)
 
 
@@ -370,20 +417,22 @@ def selector_fingerprint(
     width: int,
     height: int,
     parent_draft_id: UUID | None,
+    denoise_permille: int | None = None,
 ) -> str:
-    return _digest(
-        {
-            "schema_version": RENDER_SCHEMA_VERSION,
-            "target": target.model_dump(mode="json"),
-            "recipe_id": recipe_id,
-            "model": model,
-            "model_version": model_version,
-            "seed": seed,
-            "width": width,
-            "height": height,
-            "parent_draft_id": None if parent_draft_id is None else str(parent_draft_id),
-        }
-    )
+    payload: dict[str, object] = {
+        "schema_version": RENDER_SCHEMA_VERSION,
+        "target": target.model_dump(mode="json"),
+        "recipe_id": recipe_id,
+        "model": model,
+        "model_version": model_version,
+        "seed": seed,
+        "width": width,
+        "height": height,
+        "parent_draft_id": None if parent_draft_id is None else str(parent_draft_id),
+    }
+    if denoise_permille is not None:
+        payload["denoise_permille"] = denoise_permille
+    return _digest(payload)
 
 
 def target_key(target: RenderTargetV1) -> str:
@@ -400,6 +449,7 @@ __all__ = [
     "ArtFrameV1",
     "ConceptRenderSourceV1",
     "ConceptRenderTargetV1",
+    "DenoisePermille",
     "MAX_PROMPT_BYTES",
     "MAX_REFERENCES",
     "PanelRenderTargetV1",
@@ -411,6 +461,7 @@ __all__ = [
     "RenderManifestV1",
     "RenderParametersV1",
     "RenderProvenanceV1",
+    "ReferenceRole",
     "RenderReferenceV1",
     "RenderSelectorV1",
     "RenderSheet",

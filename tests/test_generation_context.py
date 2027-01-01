@@ -124,6 +124,7 @@ def test_stage_input_budget_is_enforced_before_dispatch(tmp_path: Path) -> None:
 
 def test_repair_prompt_fits_the_default_budget_for_both_fixtures(tmp_path: Path) -> None:
     from nemu_graph.generation.models import ChatMessage
+    from nemu_graph.services.generation_gateway import REPAIR_INSTRUCTION
 
     workspace, revision = _revision(tmp_path)
     chapter = revision.project.chapters[0]
@@ -133,10 +134,12 @@ def test_repair_prompt_fits_the_default_budget_for_both_fixtures(tmp_path: Path)
 
     hint = ChatMessage(
         role="user",
-        content=(
-            '{"repair":{"validation_class":"schema_mismatch"},'
-            '"instruction":"Return exactly one JSON object that satisfies the supplied '
-            'JSON Schema. Do not include prose."}'
+        content=json.dumps(
+            {
+                "repair": {"validation_class": "schema_mismatch"},
+                "instruction": REPAIR_INSTRUCTION,
+            },
+            separators=(",", ":"),
         ),
     )
     for stage_input in (

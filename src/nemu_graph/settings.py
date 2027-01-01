@@ -28,7 +28,18 @@ from nemu_graph.errors import ConfigError
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LLMProviderName = Literal["disabled", "deepseek"]
 RenderBackendName = Literal["disabled", "comfyui"]
+ThinkingMode = Literal["enabled", "disabled"]
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_STRUCTURED_OUTPUT_STAGES = frozenset(
+    {"script_parse", "narrative_plan", "continuity", "concept_brief", "direction"}
+)
+DEFAULT_STAGE_OUTPUT_TOKEN_CEILINGS: dict[str, int] = {
+    "script_parse": 2048,
+    "narrative_plan": 2048,
+    "continuity": 2048,
+    "concept_brief": 1024,
+    "direction": 4096,
+}
 
 _URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
 
@@ -47,15 +58,19 @@ class Settings(BaseSettings):
     llm_provider: LLMProviderName = "disabled"
     deepseek_api_key: SecretStr | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = Field(default="deepseek-chat", min_length=1)
+    deepseek_model: str = Field(default="deepseek-flash", min_length=1)
+    deepseek_thinking_mode: ThinkingMode = "disabled"
     render_backend: RenderBackendName = "disabled"
     comfyui_base_url: str = "http://127.0.0.1:8188"
     render_connect_timeout_seconds: float = Field(default=3.0, gt=0, le=30)
     render_request_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
     render_poll_interval_seconds: float = Field(default=1.0, gt=0, le=30)
     render_total_wait_seconds: float = Field(default=120.0, gt=0, le=900)
-    generation_input_token_ceiling: int = Field(default=4096, ge=512, le=32768)
+    generation_input_token_ceiling: int = Field(default=5120, ge=512, le=32768)
     generation_output_token_ceiling: int = Field(default=1024, ge=64, le=8192)
+    generation_stage_output_token_ceilings: dict[str, int] = Field(
+        default_factory=lambda: dict(DEFAULT_STAGE_OUTPUT_TOKEN_CEILINGS)
+    )
     generation_stage_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     generation_request_limit_per_minute: int = Field(default=6, ge=1, le=600)
     generation_token_limit_per_minute: int = Field(default=30720, ge=1024, le=10_000_000)
@@ -78,6 +93,22 @@ class Settings(BaseSettings):
         if isinstance(value, bool):
             raise ValueError("count: bool")
         return value
+
+    @field_validator("generation_stage_output_token_ceilings", mode="before")
+    @classmethod
+    def _stage_output_ceilings_are_bounded(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            raise ValueError("stage_output_token_ceilings: object_required")
+        merged = dict(DEFAULT_STAGE_OUTPUT_TOKEN_CEILINGS)
+        for stage, limit in value.items():
+            if not isinstance(stage, str) or stage not in _STRUCTURED_OUTPUT_STAGES:
+                raise ValueError("stage_output_token_ceilings: unknown_stage")
+            if isinstance(limit, bool) or type(limit) is not int:
+                raise ValueError("stage_output_token_ceilings: count")
+            if not 64 <= limit <= 8192:
+                raise ValueError("stage_output_token_ceilings: out_of_range")
+            merged[stage] = limit
+        return merged
 
     @field_validator(
         "generation_input_price_usd_per_million",

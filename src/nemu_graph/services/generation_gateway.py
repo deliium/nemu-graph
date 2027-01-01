@@ -18,6 +18,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Literal, cast
 
 from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
 
 from nemu_graph.domain.execution import ExecutionControl
 from nemu_graph.errors import (
@@ -40,6 +41,7 @@ from nemu_graph.generation.models import (
     ChatMessage,
     StructuredLLMRequest,
     StructuredLLMResult,
+    ThinkingMode,
 )
 from nemu_graph.generation.stages import (
     SPEC_VERSION,
@@ -48,6 +50,7 @@ from nemu_graph.generation.stages import (
     StageValidationError,
     canonical_json_bytes,
     estimate_input_tokens,
+    stage_validation_error_from_pydantic,
 )
 from nemu_graph.services.ports import StructuredLLMProvider
 from nemu_graph.services.workflow_effects import (
@@ -76,6 +79,9 @@ _LOGGER = logging.getLogger("nemu_graph.services.generation_gateway")
 CONTRACT_VERSION = 1
 GENERATION_NAMESPACE = "nemu-graph/structured-generation/v1"
 RATE_WINDOW_SECONDS = 60.0
+REPAIR_INSTRUCTION = (
+    "Return one JSON object satisfying the supplied JSON Schema and all required fields; no prose."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,17 +101,36 @@ class GenerationPolicy:
     output_price_usd_per_million: Decimal | None = None
     max_response_bytes: int = MAX_RESPONSE_BYTES
     endpoint_fingerprint: str = ""
+    stage_output_token_ceilings: tuple[tuple[str, int], ...] = ()
+    thinking_mode: ThinkingMode = "disabled"
 
     def __post_init__(self) -> None:
         if self.repair_credits < 0 or self.throttle_credits < 0:
             raise ValueError("generation credits must be non-negative")
         if self.stage_timeout_seconds <= 0:
             raise ValueError("generation timeout must be positive")
+        seen: set[str] = set()
+        for stage, limit in self.stage_output_token_ceilings:
+            if not isinstance(stage, str) or not stage or stage in seen:
+                raise ValueError("stage output ceiling names must be distinct")
+            if type(limit) is not int or limit <= 0:
+                raise ValueError("stage output ceilings must be positive")
+            seen.add(stage)
+        if self.thinking_mode not in ("enabled", "disabled"):
+            raise ValueError("thinking mode is invalid")
 
     def max_attempts(self) -> int:
         """One initial attempt plus the configured repair and throttle credits."""
 
         return min(1 + self.repair_credits + self.throttle_credits, 8)
+
+    def output_token_limit(self, stage: str) -> int:
+        """Return the configured ceiling for one stage, or the global fallback."""
+
+        for name, limit in self.stage_output_token_ceilings:
+            if name == stage:
+                return limit
+        return self.output_token_ceiling
 
     def fingerprint(self) -> str:
         return hashlib.sha256(
@@ -116,6 +141,10 @@ class GenerationPolicy:
                     "model": self.model,
                     "input_token_ceiling": self.input_token_ceiling,
                     "output_token_ceiling": self.output_token_ceiling,
+                    "stage_output_token_ceilings": [
+                        [stage, limit] for stage, limit in self.stage_output_token_ceilings
+                    ],
+                    "thinking_mode": self.thinking_mode,
                     "max_response_bytes": self.max_response_bytes,
                     "contract": CONTRACT_VERSION,
                     "spec": SPEC_VERSION,
@@ -131,6 +160,10 @@ class GenerationPolicy:
             "model": self.model,
             "input_token_ceiling": self.input_token_ceiling,
             "output_token_ceiling": self.output_token_ceiling,
+            "stage_output_token_ceilings": {
+                stage: limit for stage, limit in self.stage_output_token_ceilings
+            },
+            "thinking_mode": self.thinking_mode,
             "stage_timeout_seconds": str(self.stage_timeout_seconds),
             "request_limit_per_minute": self.request_limit_per_minute,
             "token_limit_per_minute": self.token_limit_per_minute,
@@ -174,6 +207,10 @@ class GenerationPolicy:
                 ),
                 max_response_bytes=_required_int(payload, "max_response_bytes"),
                 endpoint_fingerprint=_optional_str(payload.get("endpoint_fingerprint")) or "",
+                stage_output_token_ceilings=_stage_output_token_ceilings(
+                    payload.get("stage_output_token_ceilings")
+                ),
+                thinking_mode=_thinking_mode(payload.get("thinking_mode")),
             )
         except (KeyError, TypeError, ValueError):
             raise ValueError("generation policy payload is invalid") from None
@@ -398,6 +435,7 @@ class StructuredGenerationGateway:
         if context.stage_input is None:
             raise GenerationInputError("generation context has no stage input")
 
+        output_limit = self._policy.output_token_limit(context.stage)
         control = execution if execution is not None else ExecutionControl()
         deadline = self._deadline(context, records, control)
         control = replace(control, deadline=deadline)
@@ -424,7 +462,7 @@ class StructuredGenerationGateway:
                 raise self._exhausted(context, records, "structured repair budget is exhausted")
             retry_reason = "repair"
 
-        hint = self._last_hint(records) if variant == "repair" else None
+        hint = self._last_hint(context, records) if variant == "repair" else None
         if last is not None and last.not_before is not None:
             self._sleep_until(last.not_before, control)
 
@@ -434,7 +472,7 @@ class StructuredGenerationGateway:
             if control.cancelled():
                 raise ProviderCancelledError(possibly_sent=False)
             messages, estimate = self._messages(context, hint, attempt_number, variant)
-            self._admit(context, estimate, deadline, control)
+            self._admit(context, estimate, output_limit, deadline, control)
 
             record = AttemptRecord(
                 effect_key=context.effect_key,
@@ -445,7 +483,7 @@ class StructuredGenerationGateway:
                 retry_reason=retry_reason,
                 request_sha256=_messages_digest(messages),
                 reserved_input_tokens=estimate,
-                reserved_output_tokens=self._policy.output_token_ceiling,
+                reserved_output_tokens=output_limit,
                 started_at=_iso(self._wall()),
                 deadline_at=_iso(self._wall() + max(0.0, deadline - self._monotonic())),
                 input_token_ceiling=self._policy.input_token_ceiling,
@@ -481,7 +519,7 @@ class StructuredGenerationGateway:
             request = StructuredLLMRequest(
                 messages=messages,
                 model=self._policy.model,
-                max_output_tokens=self._policy.output_token_ceiling,
+                max_output_tokens=output_limit,
             )
             _LOGGER.debug(
                 "generation attempt started",
@@ -570,8 +608,7 @@ class StructuredGenerationGateway:
                 result.usage.input_tokens is not None
                 and result.usage.input_tokens > self._policy.input_token_ceiling
             ) or (
-                result.usage.output_tokens is not None
-                and result.usage.output_tokens > self._policy.output_token_ceiling
+                result.usage.output_tokens is not None and result.usage.output_tokens > output_limit
             ):
                 _LOGGER.warning(
                     "provider usage exceeded a configured ceiling",
@@ -617,8 +654,19 @@ class StructuredGenerationGateway:
                         "run_id": str(context.request.run_id),
                         "stage": context.stage,
                         "error_code": error.validation_class,
+                        "schema": error.schema_name,
+                        "field_path": error.field_path,
+                        "category": error.error_category,
+                        "expected": error.expected,
                     },
                 )
+                if error.validation_class == "output_truncated":
+                    # The same prompt cannot fit into the same configured output
+                    # limit, so a repair attempt would only repeat a known failure.
+                    raise StructuredOutputExhaustedError(
+                        "structured output was truncated at the configured token limit",
+                        findings=(finding,),
+                    ) from None
                 if repair_used >= self._policy.repair_credits:
                     raise StructuredOutputExhaustedError(
                         "structured repair budget is exhausted",
@@ -627,7 +675,7 @@ class StructuredGenerationGateway:
                 repair_used += 1
                 variant = "repair"
                 retry_reason = "repair"
-                hint = error.validation_class
+                hint = self._hint_from_error(error)
                 attempt_number += 1
                 continue
 
@@ -725,12 +773,6 @@ class StructuredGenerationGateway:
             GenerationInputError.code: GenerationInputError,
         }.get(last.error_code or "", StorageError)
         raise error_type("generation attempt has a terminal outcome")
-
-    def _finding_record(self, error: StageValidationError) -> dict[str, object]:
-        return {
-            "code": error.validation_class,
-            "local_event_ids": list(error.event_ids),
-        }
 
     def _exhausted(
         self,
@@ -860,26 +902,108 @@ class StructuredGenerationGateway:
             raise StageValidationError("missing_stage_input")
         if result.finish_reason == "length":
             raise StageValidationError("output_truncated")
+        schema_name = context.spec.draft_model.__name__
         try:
             decoded = strict_json_object(result.text)
-        except StageValidationError:
+        except StageValidationError as error:
+            error.schema_name = schema_name
+            error.error_category = "json"
             raise
-        if type(decoded.get("schema_version")) is not int:
-            raise StageValidationError("schema_mismatch")
+        version = decoded.get("schema_version")
+        if type(version) is not int:
+            raise StageValidationError(
+                "schema_mismatch",
+                schema_name=schema_name,
+                field_path="schema_version",
+                error_category="missing" if "schema_version" not in decoded else "type",
+                expected="integer 1",
+            )
+        if version != 1:
+            raise StageValidationError(
+                "schema_mismatch",
+                schema_name=schema_name,
+                field_path="schema_version",
+                error_category="enum",
+                expected="1",
+            )
         try:
             draft = context.spec.draft_model.model_validate(decoded)
+        except PydanticValidationError as error:
+            raise stage_validation_error_from_pydantic(
+                error,
+                schema_name=schema_name,
+            ) from None
         except Exception:
-            raise StageValidationError("schema_mismatch") from None
+            raise StageValidationError(
+                "schema_mismatch",
+                schema_name=schema_name,
+                error_category="model",
+            ) from None
         try:
             normalized = context.spec.normalize(draft, stage_input)
-        except StageValidationError:
+        except StageValidationError as error:
+            if error.schema_name is None:
+                error.schema_name = schema_name
+            if error.error_category is None:
+                error.error_category = "semantic"
             raise
         except Exception:
-            raise StageValidationError("contract_violation") from None
+            raise StageValidationError(
+                "contract_violation",
+                schema_name=schema_name,
+                error_category="normalize",
+            ) from None
         try:
             return context.spec.output_model.model_validate(normalized.model_dump(mode="json"))
         except Exception:
-            raise StageValidationError("contract_violation") from None
+            raise StageValidationError(
+                "contract_violation",
+                schema_name=context.spec.output_model.__name__,
+                error_category="output_model",
+            ) from None
+
+    def _finding_record(self, error: StageValidationError) -> dict[str, object]:
+        record: dict[str, object] = {
+            "code": error.validation_class,
+            "local_event_ids": list(error.event_ids),
+        }
+        if error.schema_name is not None:
+            record["schema"] = error.schema_name
+        if error.field_path is not None:
+            record["field_path"] = error.field_path
+        if error.error_category is not None:
+            record["category"] = error.error_category
+        if error.expected is not None:
+            record["expected"] = error.expected
+        if error.panel_index is not None:
+            record["panel_index"] = error.panel_index
+        if error.region_ordinal is not None:
+            record["region_ordinal"] = error.region_ordinal
+        if error.text_alias is not None:
+            record["text_alias"] = error.text_alias
+        if error.invariant is not None:
+            record["invariant"] = error.invariant
+        if error.expected_beat_range is not None:
+            record["expected_beat_range"] = list(error.expected_beat_range)
+        if error.actual_beat_aliases is not None:
+            record["actual_beat_aliases"] = list(error.actual_beat_aliases)
+        if error.segment_alias is not None:
+            record["segment_alias"] = error.segment_alias
+        if error.scene_alias is not None:
+            record["scene_alias"] = error.scene_alias
+        if error.page_number is not None:
+            record["page_number"] = error.page_number
+        if error.actual is not None:
+            record["actual"] = error.actual
+        if error.subject_alias is not None:
+            record["subject_alias"] = error.subject_alias
+        if error.target_alias is not None:
+            record["target_alias"] = error.target_alias
+        if error.expected_relationship is not None:
+            record["expected_relationship"] = error.expected_relationship
+        if error.actual_relationship is not None:
+            record["actual_relationship"] = error.actual_relationship
+        return record
 
     def _marker(
         self,
@@ -955,7 +1079,7 @@ class StructuredGenerationGateway:
     def _messages(
         self,
         context: GenerationContext,
-        hint: str | None,
+        hint: Mapping[str, object] | None,
         attempt_number: int,
         variant: str,
     ) -> tuple[tuple[ChatMessage, ...], int]:
@@ -964,17 +1088,15 @@ class StructuredGenerationGateway:
             raise GenerationInputError("generation context has no stage input")
         messages = list(stage_input.messages)
         if variant == "repair" and hint is not None:
-            messages.append(
-                ChatMessage(
-                    role="user",
-                    content=(
-                        '{"repair":{"validation_class":"'
-                        f"{hint}"
-                        '"},"instruction":"Return exactly one JSON object that '
-                        'satisfies the supplied JSON Schema. Do not include prose."}'
-                    ),
-                )
+            content = json.dumps(
+                {
+                    "repair": hint,
+                    "instruction": REPAIR_INSTRUCTION,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
             )
+            messages.append(ChatMessage(role="user", content=content))
         rendered = tuple(messages)
         estimate = estimate_input_tokens(rendered)
         if estimate > self._policy.input_token_ceiling:
@@ -983,16 +1105,91 @@ class StructuredGenerationGateway:
             raise StructuredOutputExhaustedError("structured attempt budget is exhausted")
         return rendered, estimate
 
-    def _last_hint(self, records: tuple[AttemptRecord, ...]) -> str | None:
+    @staticmethod
+    def _hint_from_error(error: StageValidationError) -> dict[str, object]:
+        hint: dict[str, object] = {"validation_class": error.validation_class}
+        fields: tuple[tuple[str, object], ...] = (
+            ("category", error.error_category),
+            ("field_path", error.field_path),
+            ("panel_index", error.panel_index),
+            ("region_ordinal", error.region_ordinal),
+            ("text_alias", error.text_alias),
+            (
+                "expected_beat_range",
+                None if error.expected_beat_range is None else list(error.expected_beat_range),
+            ),
+            (
+                "actual_beat_aliases",
+                None if error.actual_beat_aliases is None else list(error.actual_beat_aliases),
+            ),
+            ("segment_alias", error.segment_alias),
+            ("invariant", error.invariant),
+            ("page_number", error.page_number),
+            ("actual", error.actual),
+            ("subject_alias", error.subject_alias),
+            ("target_alias", error.target_alias),
+            ("expected_relationship", error.expected_relationship),
+            ("actual_relationship", error.actual_relationship),
+        )
+        for key, value in fields:
+            if value is not None:
+                hint[key] = value
+        return hint
+
+    @staticmethod
+    def _hint_from_finding(
+        finding: Mapping[str, object],
+        *,
+        fallback: str,
+    ) -> dict[str, object]:
+        hint: dict[str, object] = {
+            "validation_class": str(finding.get("code", fallback)),
+        }
+        for key in (
+            "category",
+            "field_path",
+            "panel_index",
+            "region_ordinal",
+            "text_alias",
+            "expected_beat_range",
+            "actual_beat_aliases",
+            "segment_alias",
+            "invariant",
+            "page_number",
+            "actual",
+            "subject_alias",
+            "target_alias",
+            "expected_relationship",
+            "actual_relationship",
+        ):
+            value = finding.get(key)
+            if value is not None:
+                hint[key] = value
+        return hint
+
+    def _last_hint(
+        self,
+        context: GenerationContext,
+        records: tuple[AttemptRecord, ...],
+    ) -> dict[str, object] | None:
         for record in reversed(records):
-            if record.outcome == "invalid" and record.error_code is not None:
-                return record.error_code
+            if record.outcome != "invalid" or record.error_code is None:
+                continue
+            if context.unit is not None:
+                findings = self._store.unit_findings(
+                    context.effect_key,
+                    record.attempt_number,
+                )
+                if findings:
+                    return self._hint_from_finding(findings[0], fallback=record.error_code)
+            return {"validation_class": record.error_code}
         return None
 
     def _admit(
         self,
         context: GenerationContext,
         estimate: int,
+        output_limit: int,
         deadline: float,
         execution: ExecutionControl,
     ) -> None:
@@ -1009,7 +1206,7 @@ class StructuredGenerationGateway:
             tokens = (
                 sum(row.reserved_input_tokens + row.reserved_output_tokens for row in recent)
                 + estimate
-                + self._policy.output_token_ceiling
+                + output_limit
             )
             if requests <= self._policy.request_limit_per_minute and (
                 tokens <= self._policy.token_limit_per_minute
@@ -1216,6 +1413,37 @@ def _optional_str(value: object) -> str | None:
     if not isinstance(value, str):
         raise ValueError("policy text is invalid")
     return value
+
+
+def _thinking_mode(value: object) -> ThinkingMode:
+    if value is None:
+        return "disabled"
+    if value == "enabled":
+        return "enabled"
+    if value == "disabled":
+        return "disabled"
+    raise ValueError("thinking mode is invalid")
+
+
+def _stage_output_token_ceilings(value: object) -> tuple[tuple[str, int], ...]:
+    if value is None:
+        return ()
+    if isinstance(value, Mapping):
+        items: list[tuple[object, object]] = list(value.items())
+    elif isinstance(value, list):
+        items = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("stage output ceiling entry is invalid")
+            items.append((item[0], item[1]))
+    else:
+        raise ValueError("stage output ceilings are invalid")
+    parsed: list[tuple[str, int]] = []
+    for stage, limit in items:
+        if not isinstance(stage, str) or not stage or type(limit) is not int:
+            raise ValueError("stage output ceiling entry is invalid")
+        parsed.append((stage, limit))
+    return tuple(parsed)
 
 
 def _iso(timestamp: float) -> str:

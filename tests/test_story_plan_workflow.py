@@ -128,7 +128,13 @@ def test_prop_requirements_are_exposed_for_visual_development(tmp_path: Path) ->
         if "Stage: segment_unheaded_v1" in message:
             return support.story_plan_reply_factory(request, execution)
         events = context["events"]
-        beats = [{"event_ids": [event["event_id"]]} for event in events]
+        beats = [
+            {
+                "event_ids": [event["event_id"]],
+                "dialogue_ids": ([event["dialogue_id"]] if "dialogue_id" in event else []),
+            }
+            for event in events
+        ]
         mentions = []
         for event in events:
             if "bus" in str(event["text"]):

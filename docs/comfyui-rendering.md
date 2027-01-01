@@ -20,22 +20,117 @@ export NEMU_COMFYUI_BASE_URL=http://127.0.0.1:8188
 
 The base URL must be an HTTP loopback literal (`127.0.0.1`, `localhost`, or
 `::1`) with an explicit port, no credentials, path, query, or fragment. Settings
-validation never opens a socket. The supported server contract is
-`system.comfyui_version == "0.47.0"`; other versions are rejected before any
-upload or submission. `/object_info/<class>` metadata must declare every mapped
-slot and the selected checkpoint must be installed.
+validation never opens a socket. The adapter accepts only the exact audited
+versions below; every other version is rejected before any upload or submission.
 
-The stock `baseline-v1` recipe uses only core nodes:
+| ComfyUI version | Built-in recipe render (`baseline-v1`, `manga-storyboard-v1`, `manga-storyboard-v2`) | Targeted cancellation |
+|---|---|---|
+| `0.47.0` | Supported: `/system_stats`, `/object_info`, `/upload/image`, `/prompt`, `/history`, `/queue`, `/ws`, `/view` | Supported: `POST /api/jobs/<prompt_id>/cancel` |
+| `0.15.0` | Supported: the same stock endpoints and node metadata | Not supported: the targeted job route is absent; `render cancel` fails closed with `render_cancel_unsupported` and keeps the durable no-publication intent |
+
+For both versions, `/object_info/<class>` metadata must declare every mapped
+slot and the selected checkpoint must be installed. Missing nodes, missing
+slots, an `api_node` class, a remote-node class, or a missing checkpoint still
+fails closed with `render_unavailable`. Version `0.15.0` exposes queue deletion
+and prompt-targeted interruption instead of a targeted cancel route; NemuGraph
+does not substitute those operations because they cannot provide the same
+targeted acknowledgement contract.
+
+## Built-in recipes
+
+Four recipes ship with Core. All use only stock nodes, and all require the
+operator to select an installed checkpoint at runtime with `--model`; no
+checkpoint filename is baked into a bundled recipe.
+
+| Recipe | Use when | Prompt profile |
+|---|---|---|
+| `baseline-v1` | Generic panel or concept render, photoreal or mixed checkpoints, and existing projects that must keep their current output. | Direction-led prompt: shot, angle, blocking, eyelines, action, emotion, emphasis, pacing, and approved design text. |
+| `manga-storyboard-v1` | Reproducing existing manga/nemu storyboard renders. Frozen for A/B comparison. | Fixed monochrome manga anchors, structured direction, optional blocking/eyelines/environment, and an anti-photoreal default negative. |
+| `manga-storyboard-v2` | New manga/nemu storyboard panels that need stronger scene semantics. | Compact manga style anchor, shot/angle, cast placement, clause-condensed subject/action/environment, and a scene-agnostic negative. |
+| `manga-composition-img2img-v1` | One explicitly approved composition guide, rendered with stock img2img. Experimental; structural fidelity is not guaranteed. | v2 prompt profile plus compact confirmed-object and relation clauses. Requires `--composition-id` and an explicit `--denoise`. |
+
+`manga-composition-img2img-v1` uses `LoadImage` -> `ImageScale` ->
+`VAEEncode` -> `KSampler` with the guide as the initial latent. The guide must
+already match the requested raster exactly; preflight rejects a mismatch rather
+than silently resizing it. The scene guide is a confirmed-object sketch for one
+panel, **not** the Structural Nemu page SVG. See
+[Composition-controlled rendering](composition-controlled-rendering.md).
+
+`manga-storyboard-v1` is optimized for storyboard/nemu output, not
+photorealistic rendering. It prepends `monochrome manga`, `black and white`,
+`manga panel`, `inked lineart`, `clean linework`, `screentones`,
+`high contrast`, `storyboard sketch`, `japanese comic style`, `no color`,
+`cinematic composition`, `readable silhouettes`, and `clear focal subject`.
+It then preserves the panel's shot scale and camera angle, the directed action
+and emotion, any readable blocking and eyelines, the selected scene/location,
+and approved design text. When blocking is empty it does not invent characters;
+establishing panels keep their establishing/environment intent.
+
+`manga-storyboard-v2` keeps the same sampling graph as v1 so a paired render
+isolates the prompt change. It uses a shorter style anchor, then shot scale and
+camera angle, then cast placement (when blocking exists), then the panel's
+subject/action/environment prose condensed into clauses, then a known location.
+Direction prose is split only on sentence and comma boundaries and clauses that
+mostly repeat earlier content are dropped, so the subject and action stay early
+and are not crowded out by generic tags. It does not add a generic environment
+sentence, emphasis/pacing filler, or character terms for an establishing shot
+with no blocking. Its default negative is scene-agnostic: the v1 vehicle/room
+terms are not injected into every panel. Approved project avoid-rules are still
+appended and deduplicated. The recipe deliberately does not chase additional
+Animagine quality tags.
+
+For Animagine XL 3.1, prefer comma-separated visual phrases over long narrative
+sentences. Quality tags improve generic finish, not whether the bus, its
+opening doors, or the wet curb are recognizable; v2 therefore keeps a small
+style anchor instead of growing the quality-tag list.
+
+The v1 and v2 default negatives reject photorealistic/live-action/3D/CGI output,
+full-color or painterly illustration, malformed anatomy and perspective,
+clutter, text/watermarks, and blur. Approved project avoid-rules are appended
+and deduplicated after the defaults.
+
+### A/B comparison
+
+Render the same target, model, seed, and size with `manga-storyboard-v1` and
+`manga-storyboard-v2`; only the recipe and draft ID differ. See
+[`tests/test_render_inputs.py`](../tests/test_render_inputs.py) and
+[`tests/test_panel_prompt_adapter.py`](../tests/test_panel_prompt_adapter.py)
+for the offline assertions.
+
+### Checkpoint guidance
+
+Because the checkpoint remains an explicit operator choice, pick one that
+produces manga/anime linework:
+
+- **SDXL:** Animagine XL 3.1, Hassaku XL
+- **SD1.5:** MeinaMix, Anything v5, AbyssOrangeMix
+
+Set `--model` to the installed checkpoint filename and use `--model-version` as
+your own operator label. Keep `--width` and `--height` explicit and appropriate
+for the checkpoint (for example, SDXL storyboard panels often use a tall
+1024×1536 or 832×1216 frame).
+
+```sh
+nemu render panel \
+  --project-root ./project --draft-id <uuid> \
+  --direction-id <sha256> --structural-manifest-id <sha256> --page 1 --panel-id <uuid> \
+  --recipe manga-storyboard-v1 \
+  --model meinamix_meinaV11.safetensors --model-version meina-1 \
+  --seed 42 --width 832 --height 1216
+```
+
+Both built-in recipes use the same stock-node graph:
 `CheckpointLoaderSimple → CLIPTextEncode ×2 → EmptyLatentImage → KSampler →
 VAEDecode → SaveImage`, with Euler/normal, 20 steps, CFG 7, denoise 1, batch 1.
-It needs an installed checkpoint, not custom nodes. LoRA, ControlNet, and
+They need an installed checkpoint, not custom nodes. LoRA, ControlNet, and
 IP-Adapter are supported only through an explicitly trusted project recipe with
 installed nodes and models; nothing is auto-installed.
 
 ## Project recipes
 
 A trusted recipe is `.nemu/render-recipes/project-<id>.json` (API format, at most
-512 KiB). `baseline-v1` is reserved and cannot be shadowed. Only declared
+512 KiB). `baseline-v1`, `manga-storyboard-v1`, and `manga-storyboard-v2` are
+reserved and cannot be shadowed. Only declared
 bindings may change; story content never supplies a path or URL. The required
 scalar bindings are `checkpoint`, `positive`, `negative`, `seed`, `width`,
 `height`, and `filename_prefix`. Exactly one stock `SaveImage` node is allowed,
@@ -102,7 +197,10 @@ writes verified PNG bytes to stdout and diagnostics to stderr.
 ## What is rendered
 
 - **Panel:** the exact completed direction page, its pinned visual revision and
-  continuity capture, and the verified structural layout frame. The raster size
+  continuity capture, and the verified structural layout frame. The selected
+  `--recipe` chooses the deterministic prompt profile; `baseline-v1` keeps the
+  generic profile, `manga-storyboard-v1` keeps the original manga profile, and
+  `manga-storyboard-v2` applies the structured scene profile. The raster size
   is requested independently; the frame is placement provenance only.
 - **Concept:** the exact published brief version (or the exact verified planned
   brief package) and sheet. Approved design references come from the active,
@@ -162,7 +260,10 @@ only when the response says `{"cancelled": true}`; that acknowledgement means
 negative ACK leaves the intent pending for a later resume, and absence from
 history never permits a blind resubmit. If the route is unsupported, the command
 returns `render_cancel_unsupported` while retaining the durable no-publication
-intent.
+intent. ComfyUI `0.15.0` has no targeted job-cancel route, so its cancellation
+capability fails closed before any request is sent; dispatching and retrieving
+`baseline-v1`, `manga-storyboard-v1`, and `manga-storyboard-v2` renders remain
+supported.
 
 ## Regeneration
 

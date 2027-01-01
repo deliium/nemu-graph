@@ -261,6 +261,43 @@ class StoryPlanFailedError(NemuError):
         self.code = error_code
 
 
+class CompositionInvalidError(InvalidDataError):
+    """A composition is internally inconsistent or does not match its source."""
+
+    code = "composition_invalid"
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("composition is invalid")
+        self.reason = reason
+
+
+class CompositionUnapprovedError(WorkflowConflictError):
+    """A render names a composition with no matching explicit approval."""
+
+    code = "composition_unapproved"
+
+    def __init__(self) -> None:
+        super().__init__("composition has no matching approval")
+
+
+class CompositionStaleError(WorkflowConflictError):
+    """An approval exists for the composition but not for its current guide."""
+
+    code = "composition_stale"
+
+    def __init__(self) -> None:
+        super().__init__("composition approval is stale")
+
+
+class CompositionRequiredError(InvalidDataError):
+    """The composition-controlled recipe needs an approved composition."""
+
+    code = "composition_required"
+
+    def __init__(self) -> None:
+        super().__init__("composition-controlled rendering requires a composition")
+
+
 class RenderUnavailableError(NemuError):
     """Rendering is disabled or its optional local configuration is unusable."""
 

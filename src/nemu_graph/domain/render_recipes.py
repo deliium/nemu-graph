@@ -18,6 +18,16 @@ from nemu_graph.domain.values import FrozenDomainModel, NonBlankText, PositiveIn
 
 MAX_RECIPE_BYTES = 512 * 1024
 MAX_RECIPE_NODES = 256
+BASELINE_RECIPE_ID = "baseline-v1"
+MANGA_STORYBOARD_RECIPE_ID = "manga-storyboard-v1"
+MANGA_STORYBOARD_V2_RECIPE_ID = "manga-storyboard-v2"
+MANGA_COMPOSITION_RECIPE_ID = "manga-composition-img2img-v1"
+BUNDLED_RECIPE_IDS = (
+    BASELINE_RECIPE_ID,
+    MANGA_STORYBOARD_RECIPE_ID,
+    MANGA_STORYBOARD_V2_RECIPE_ID,
+    MANGA_COMPOSITION_RECIPE_ID,
+)
 REQUIRED_BINDINGS = (
     "checkpoint",
     "positive",
@@ -27,7 +37,8 @@ REQUIRED_BINDINGS = (
     "height",
     "filename_prefix",
 )
-SCALAR_BINDING_KEYS = frozenset(REQUIRED_BINDINGS)
+OPTIONAL_BINDING_KEYS = frozenset({"denoise"})
+SCALAR_BINDING_KEYS = frozenset((*REQUIRED_BINDINGS, *OPTIONAL_BINDING_KEYS))
 NodeId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
 
@@ -37,10 +48,19 @@ class NodeBindingV1(FrozenDomainModel):
 
 
 class ReferenceBindingV1(FrozenDomainModel):
-    asset_id: NonBlankText
+    asset_id: NonBlankText | None = None
     asset_version: PositiveInt | None = None
+    role: Literal["composition_guide"] | None = None
     node_id: NodeId
     input_name: NonBlankText = "image"
+
+    @model_validator(mode="after")
+    def _binding_selects_one_reference(self) -> ReferenceBindingV1:
+        if (self.asset_id is None) == (self.role is None):
+            raise ValueError("recipe reference binding is ambiguous")
+        if self.asset_version is not None and self.asset_id is None:
+            raise ValueError("recipe reference version has no asset")
+        return self
 
 
 class RenderRecipeV1(FrozenDomainModel):
@@ -67,8 +87,11 @@ class RenderRecipeV1(FrozenDomainModel):
                 raise ValueError("recipe node inputs are invalid")
             for value in inputs.values():
                 _validate_value(value, self.graph)
-        if set(self.bindings) != SCALAR_BINDING_KEYS:
+        declared_bindings = set(self.bindings)
+        if not set(REQUIRED_BINDINGS).issubset(declared_bindings):
             raise ValueError("recipe scalar bindings are incomplete")
+        if not declared_bindings.issubset(SCALAR_BINDING_KEYS):
+            raise ValueError("recipe scalar bindings are unsupported")
         claimed: set[tuple[str, str]] = set()
         for name, binding in self.bindings.items():
             _require_slot(self.graph, binding.node_id, binding.input_name)
@@ -99,7 +122,7 @@ class RenderRecipeV1(FrozenDomainModel):
                 raise ValueError("recipe bindings conflict")
             claimed.add(key)
         for reference in self.references:
-            if not reference.asset_id.strip():
+            if reference.asset_id is not None and not reference.asset_id.strip():
                 raise ValueError("recipe reference asset is invalid")
         for capability in self.capabilities:
             if capability not in self.graph:
@@ -209,11 +232,12 @@ def materialize_graph(
     height: int,
     output_prefix: str,
     reference_names: dict[str, str],
+    denoise: float | None = None,
 ) -> dict[str, dict[str, object]]:
     """Return a fresh API graph with only declared slots bound."""
 
     graph = copy.deepcopy(recipe.graph)
-    values = {
+    values: dict[str, object] = {
         "checkpoint": checkpoint,
         "positive": positive,
         "negative": negative,
@@ -222,17 +246,28 @@ def materialize_graph(
         "height": height,
         "filename_prefix": output_prefix,
     }
+    if "denoise" in recipe.bindings:
+        if denoise is None:
+            raise ValueError("recipe denoise is not bound")
+        values["denoise"] = denoise
     for name, binding in recipe.bindings.items():
         _set_slot(graph, binding.node_id, binding.input_name, values[name])
     for reference in recipe.references:
-        exact = f"{reference.asset_id}@{reference.asset_version}"
-        loose = reference.asset_id
-        if reference.asset_version is not None and exact in reference_names:
-            name = reference_names[exact]
-        elif reference.asset_version is None and loose in reference_names:
-            name = reference_names[loose]
+        if reference.role is not None:
+            key = f"role:{reference.role}"
+            if key not in reference_names:
+                raise ValueError("recipe reference is not bound")
+            name = reference_names[key]
         else:
-            raise ValueError("recipe reference is not bound")
+            assert reference.asset_id is not None
+            exact = f"{reference.asset_id}@{reference.asset_version}"
+            loose = reference.asset_id
+            if reference.asset_version is not None and exact in reference_names:
+                name = reference_names[exact]
+            elif reference.asset_version is None and loose in reference_names:
+                name = reference_names[loose]
+            else:
+                raise ValueError("recipe reference is not bound")
         _set_slot(graph, reference.node_id, reference.input_name, name)
     return graph
 
@@ -250,8 +285,14 @@ def _set_slot(
 
 
 __all__ = [
+    "BASELINE_RECIPE_ID",
+    "BUNDLED_RECIPE_IDS",
+    "MANGA_COMPOSITION_RECIPE_ID",
+    "MANGA_STORYBOARD_RECIPE_ID",
+    "MANGA_STORYBOARD_V2_RECIPE_ID",
     "MAX_RECIPE_BYTES",
     "NodeBindingV1",
+    "OPTIONAL_BINDING_KEYS",
     "REQUIRED_BINDINGS",
     "ReferenceBindingV1",
     "RenderRecipeV1",

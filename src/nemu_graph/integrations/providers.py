@@ -33,5 +33,6 @@ def build_llm_provider(
             base_url=settings.deepseek_base_url,
             model=settings.deepseek_model,
             api_key=api_key,
+            thinking_mode=settings.deepseek_thinking_mode,
         )
     raise ConfigError("llm_provider: unsupported")

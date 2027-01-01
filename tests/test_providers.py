@@ -36,7 +36,7 @@ def _settings(**overrides: object) -> Settings:
         "llm_provider": "deepseek",
         "deepseek_api_key": SecretStr("sk-synthetic-test"),
         "deepseek_base_url": BASE_URL,
-        "deepseek_model": "deepseek-chat",
+        "deepseek_model": "deepseek-flash",
     }
     values.update(overrides)
     return Settings(**values)
@@ -125,7 +125,7 @@ def test_factory_builds_without_a_request_and_uses_exact_wire_contract() -> None
     assert captured["authorization"] == AUTH
     assert captured["content-type"] == "application/json"
     assert captured["body"] == {
-        "model": "deepseek-chat",
+        "model": "deepseek-flash",
         "messages": [{"role": "user", "content": "panel prompt"}],
         "stream": False,
     }
@@ -305,7 +305,7 @@ def _structured_request() -> object:
 
     return StructuredLLMRequest(
         messages=(ChatMessage(role="user", content="stage input"),),
-        model="deepseek-chat",
+        model="deepseek-flash",
         max_output_tokens=64,
     )
 
@@ -325,6 +325,8 @@ def _structured_success(
 
 def _structured_provider(
     handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    thinking_mode: str = "disabled",
 ) -> tuple[object, httpx.Client]:
     from nemu_graph.integrations.deepseek import DeepSeekProvider
 
@@ -332,8 +334,9 @@ def _structured_provider(
     provider = DeepSeekProvider(
         client=client,
         base_url=BASE_URL,
-        model="deepseek-chat",
+        model="deepseek-flash",
         api_key=SecretStr("sk-synthetic-test"),
+        thinking_mode=thinking_mode,  # type: ignore[arg-type]
         async_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(handler),
             trust_env=False,
@@ -361,12 +364,47 @@ def test_structured_wire_contract_is_single_attempt_json_object() -> None:
     assert body["stream"] is False
     assert body["response_format"] == {"type": "json_object"}
     assert body["max_tokens"] == 64
+    assert body["thinking"] == {"type": "disabled"}
     assert captured["encoding"] == "identity"
     assert result.text == '{"ok":true}'
     assert result.finish_reason == "stop"
     assert result.usage.input_tokens == 7
     assert result.usage.output_tokens == 3
     assert result.usage.total_tokens is None
+
+
+def test_structured_thinking_mode_is_configurable_and_not_caller_overridable() -> None:
+    from nemu_graph.domain.execution import ExecutionControl
+    from nemu_graph.generation.models import ChatMessage, StructuredLLMRequest
+
+    captured: dict[str, object] = {}
+    provider, client = _structured_provider(
+        lambda raw: captured.update(body=json.loads(raw.content)) or _structured_success(),
+        thinking_mode="enabled",
+    )
+    provider.generate_structured(_structured_request(), ExecutionControl())  # type: ignore[attr-defined]
+    client.close()
+
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["thinking"] == {"type": "enabled"}
+
+    with pytest.raises(ValueError):
+        StructuredLLMRequest(
+            messages=(ChatMessage(role="user", content="ctx"),),
+            model="deepseek-flash",
+            max_output_tokens=64,
+            options={"thinking": {"type": "disabled"}},
+        )
+
+
+def test_factory_passes_thinking_mode_to_the_structured_adapter() -> None:
+    client = _client(lambda request: _structured_success())
+    provider = build_llm_provider(_settings(deepseek_thinking_mode="enabled"), client)
+
+    assert provider is not None
+    assert provider._thinking_mode == "enabled"  # type: ignore[attr-defined]
+    client.close()
 
 
 def test_structured_missing_usage_fields_stay_unknown() -> None:
@@ -649,7 +687,7 @@ def test_structured_options_cannot_override_wire_fields() -> None:
 
     request = StructuredLLMRequest(
         messages=(ChatMessage(role="user", content="ctx"),),
-        model="deepseek-chat",
+        model="deepseek-flash",
         max_output_tokens=64,
         options={"temperature": 0.2},
     )
@@ -664,15 +702,16 @@ def test_structured_options_cannot_override_wire_fields() -> None:
     body = captured["body"]
     assert isinstance(body, dict)
     assert body["temperature"] == 0.2
-    assert body["model"] == "deepseek-chat"
+    assert body["model"] == "deepseek-flash"
     assert body["stream"] is False
     assert body["response_format"] == {"type": "json_object"}
+    assert body["thinking"] == {"type": "disabled"}
     assert "tools" not in body
 
     with pytest.raises(ValueError):
         StructuredLLMRequest(
             messages=(ChatMessage(role="user", content="ctx"),),
-            model="deepseek-chat",
+            model="deepseek-flash",
             max_output_tokens=64,
             options={"model": "override"},
         )
@@ -763,7 +802,7 @@ def _smoke_settings(**overrides: object) -> Settings:
         "llm_provider": "deepseek",
         "deepseek_api_key": SecretStr("sk-synthetic-test"),
         "deepseek_base_url": "https://api.deepseek.com",
-        "deepseek_model": "deepseek-chat",
+        "deepseek_model": "deepseek-flash",
         "generation_input_price_usd_per_million": Decimal("1"),
         "generation_output_price_usd_per_million": Decimal("2"),
     }
@@ -779,11 +818,11 @@ def test_deepseek_smoke_refuses_without_authorization() -> None:
 
 def test_deepseek_smoke_refuses_bad_endpoint_model_and_prices() -> None:
     cases = [
-        ("https://api.example.invalid", "deepseek-chat", Decimal("1"), "endpoint_not_allowed"),
+        ("https://api.example.invalid", "deepseek-flash", Decimal("1"), "endpoint_not_allowed"),
         ("https://api.deepseek.com", "other-model", Decimal("1"), "model_not_allowed"),
         (
             "https://api.deepseek.com",
-            "deepseek-chat",
+            "deepseek-flash",
             Decimal("0.000001"),
             "over_budget",
         ),
@@ -802,7 +841,7 @@ def test_deepseek_smoke_refuses_bad_endpoint_model_and_prices() -> None:
 
 def test_deepseek_smoke_preflight_builds_one_bounded_request() -> None:
     plan = prepare_smoke(_smoke_settings(), authorized=True, max_usd="1")
-    assert plan.request.model == "deepseek-chat"
+    assert plan.request.model == "deepseek-flash"
     assert plan.request.max_output_tokens == 64
     assert plan.request.messages[0].role == "user"
     assert "ready" in plan.request.messages[0].content
@@ -851,7 +890,7 @@ def test_deepseek_smoke_adapter_sends_one_request_without_following_redirects() 
     provider = DeepSeekProvider(
         client=client,
         base_url="https://api.deepseek.com",
-        model="deepseek-chat",
+        model="deepseek-flash",
         api_key=SecretStr("sk-synthetic-test"),
         async_client_factory=lambda: httpx.AsyncClient(
             transport=httpx.MockTransport(handler),

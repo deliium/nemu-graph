@@ -298,7 +298,7 @@ def regenerate_page_direction(
     request = StructuredLLMRequest(
         messages=stage_input.messages,
         model=policy.model,
-        max_output_tokens=policy.output_token_ceiling,
+        max_output_tokens=policy.output_token_limit("direction"),
     )
     result = provider.generate_structured(request, ExecutionControl())
     if on_result is not None:

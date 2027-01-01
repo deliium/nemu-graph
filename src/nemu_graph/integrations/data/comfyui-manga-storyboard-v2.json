@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "id": "manga-storyboard-v2",
+  "version": 2,
+  "graph": {
+    "1": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": {
+          "bind": "checkpoint"
+        }
+      }
+    },
+    "2": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": {
+          "bind": "positive"
+        },
+        "clip": [
+          "1",
+          1
+        ]
+      }
+    },
+    "3": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": {
+          "bind": "negative"
+        },
+        "clip": [
+          "1",
+          1
+        ]
+      }
+    },
+    "4": {
+      "class_type": "EmptyLatentImage",
+      "inputs": {
+        "width": {
+          "bind": "width"
+        },
+        "height": {
+          "bind": "height"
+        },
+        "batch_size": 1
+      }
+    },
+    "5": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": {
+          "bind": "seed"
+        },
+        "steps": 20,
+        "cfg": 7.0,
+        "sampler_name": "euler",
+        "scheduler": "normal",
+        "denoise": 1.0,
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "2",
+          0
+        ],
+        "negative": [
+          "3",
+          0
+        ],
+        "latent_image": [
+          "4",
+          0
+        ]
+      }
+    },
+    "6": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "5",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      }
+    },
+    "7": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "6",
+          0
+        ],
+        "filename_prefix": {
+          "bind": "filename_prefix"
+        }
+      }
+    }
+  },
+  "bindings": {
+    "checkpoint": {
+      "node_id": "1",
+      "input_name": "ckpt_name"
+    },
+    "positive": {
+      "node_id": "2",
+      "input_name": "text"
+    },
+    "negative": {
+      "node_id": "3",
+      "input_name": "text"
+    },
+    "seed": {
+      "node_id": "5",
+      "input_name": "seed"
+    },
+    "width": {
+      "node_id": "4",
+      "input_name": "width"
+    },
+    "height": {
+      "node_id": "4",
+      "input_name": "height"
+    },
+    "filename_prefix": {
+      "node_id": "7",
+      "input_name": "filename_prefix"
+    }
+  },
+  "references": [],
+  "capabilities": [],
+  "output_node_id": "7"
+}

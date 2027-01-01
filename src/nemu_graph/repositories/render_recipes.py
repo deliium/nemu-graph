@@ -5,6 +5,11 @@ from __future__ import annotations
 from importlib.resources import files
 
 from nemu_graph.domain.render_recipes import (
+    BASELINE_RECIPE_ID,
+    BUNDLED_RECIPE_IDS,
+    MANGA_COMPOSITION_RECIPE_ID,
+    MANGA_STORYBOARD_RECIPE_ID,
+    MANGA_STORYBOARD_V2_RECIPE_ID,
     MAX_RECIPE_BYTES,
     RenderRecipeV1,
     parse_render_recipe,
@@ -13,9 +18,15 @@ from nemu_graph.domain.render_recipes import (
 from nemu_graph.errors import InvalidDataError, NotFoundError, StorageError
 from nemu_graph.repositories.workspace import Workspace, owned_path
 
-BASELINE_RECIPE_ID = "baseline-v1"
 _RECIPE_DIRECTORY = ".nemu/render-recipes"
 _PROJECT_RECIPE_ID = "project-"
+_BUNDLED_RECIPE_FILES = {
+    BASELINE_RECIPE_ID: "comfyui-baseline-v1.json",
+    MANGA_STORYBOARD_RECIPE_ID: "comfyui-manga-storyboard-v1.json",
+    MANGA_STORYBOARD_V2_RECIPE_ID: "comfyui-manga-storyboard-v2.json",
+    MANGA_COMPOSITION_RECIPE_ID: "comfyui-manga-composition-img2img-v1.json",
+}
+assert set(_BUNDLED_RECIPE_FILES) == set(BUNDLED_RECIPE_IDS)
 
 
 class RenderRecipeRepository:
@@ -27,8 +38,9 @@ class RenderRecipeRepository:
     def load(self, recipe_id: str) -> tuple[RenderRecipeV1, str]:
         if not isinstance(recipe_id, str) or not recipe_id.strip():
             raise InvalidDataError("render recipe is invalid")
-        if recipe_id == BASELINE_RECIPE_ID:
-            data = _baseline_bytes()
+        bundled = _BUNDLED_RECIPE_FILES.get(recipe_id)
+        if bundled is not None:
+            data = _bundled_bytes(bundled)
         else:
             if not recipe_id.startswith(_PROJECT_RECIPE_ID) or "/" in recipe_id:
                 raise InvalidDataError("render recipe is not trusted")
@@ -51,12 +63,19 @@ class RenderRecipeRepository:
         return recipe, recipe_digest(recipe)
 
 
-def _baseline_bytes() -> bytes:
+def _bundled_bytes(filename: str) -> bytes:
     try:
-        resource = files("nemu_graph.integrations.data").joinpath("comfyui-baseline-v1.json")
+        resource = files("nemu_graph.integrations.data").joinpath(filename)
         return resource.read_bytes()
     except (OSError, ModuleNotFoundError):
-        raise StorageError("baseline render recipe is missing") from None
+        raise StorageError("bundled render recipe is missing") from None
 
 
-__all__ = ["BASELINE_RECIPE_ID", "RenderRecipeRepository"]
+__all__ = [
+    "BASELINE_RECIPE_ID",
+    "BUNDLED_RECIPE_IDS",
+    "MANGA_COMPOSITION_RECIPE_ID",
+    "MANGA_STORYBOARD_RECIPE_ID",
+    "MANGA_STORYBOARD_V2_RECIPE_ID",
+    "RenderRecipeRepository",
+]

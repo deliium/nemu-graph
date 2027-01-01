@@ -26,6 +26,7 @@ from nemu_graph.domain.visual_bible import (
 StructuredMode = Literal["json_object"]
 ChatRole = Literal["system", "user", "assistant"]
 FinishReason = Literal["stop", "length", "content_filter", "tool_calls", "unknown"]
+ThinkingMode = Literal["enabled", "disabled"]
 
 MAX_PROMPT_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024

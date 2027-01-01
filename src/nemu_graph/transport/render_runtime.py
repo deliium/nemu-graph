@@ -50,10 +50,15 @@ from nemu_graph.domain.render_drafts import (
     target_key,
     value_digest,
 )
+from nemu_graph.domain.render_recipes import (
+    MANGA_COMPOSITION_RECIPE_ID,
+    MANGA_STORYBOARD_V2_RECIPE_ID,
+)
 from nemu_graph.domain.revision_bundle import ProjectRevision
 from nemu_graph.domain.values import VersionRef
 from nemu_graph.domain.visual_bible import ConceptBrief, DesignApproval, DesignVariant
 from nemu_graph.errors import (
+    CompositionRequiredError,
     InvalidDataError,
     NotFoundError,
     StorageError,
@@ -73,6 +78,7 @@ from nemu_graph.repositories.sqlite import SQLiteProjectStore
 from nemu_graph.repositories.structural_exports import StructuralExportRepository
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
 from nemu_graph.repositories.workspace import Workspace
+from nemu_graph.services.composition_plans import composition_prompt_fragments
 from nemu_graph.services.concept_media import verify_concept_references
 from nemu_graph.services.ports import RenderJobBackend
 from nemu_graph.services.render_inputs import (
@@ -90,6 +96,12 @@ from nemu_graph.services.render_inputs import (
 )
 from nemu_graph.services.render_jobs import RenderJobCoordinator
 from nemu_graph.settings import Settings, load_settings
+from nemu_graph.transport.composition_runtime import (
+    ApprovedComposition,
+    composition_guide_reference,
+    load_render_composition,
+    read_guide_bytes,
+)
 
 _LOGGER = logging.getLogger("nemu_graph.transport.render_runtime")
 
@@ -105,6 +117,8 @@ class RenderStartOptions:
     width: int
     height: int
     parent_draft_id: UUID | None = None
+    composition_id: str | None = None
+    denoise_permille: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +145,7 @@ def _parameters(options: RenderStartOptions) -> RenderParametersV1:
         model_version=options.model_version,
         recipe_id=options.recipe_id,
         recipe_version=1,
+        denoise_permille=options.denoise_permille,
     )
 
 
@@ -306,13 +321,47 @@ def prepare_panel_render(
         raise StorageError("structural layout does not contain the render panel")
     if layout_panel.beat_ids != panel.beat_ids:
         raise StorageError("structural layout panel beats are inconsistent")
+    layout_sha256 = structural_manifest.pages[target.page_number - 1].layout_sha256
 
     snapshot = selected_capture(page, panel)
 
+    approved: ApprovedComposition | None = None
+    if options.composition_id is not None:
+        if options.recipe_id != MANGA_COMPOSITION_RECIPE_ID:
+            raise InvalidDataError("composition requires the composition recipe")
+        if options.denoise_permille is None:
+            raise InvalidDataError("composition render requires an explicit denoise")
+        approved = load_render_composition(
+            workspace.root,
+            options.composition_id,
+            page=page,
+            panel=panel,
+            layout_panel=layout_panel,
+            direction_id=target.direction_id,
+            page_sha256=page_ref.page_sha256,
+            seed_sha256=page_ref.seed_sha256,
+            layout_sha256=layout_sha256,
+        )
+    elif options.recipe_id == MANGA_COMPOSITION_RECIPE_ID:
+        raise CompositionRequiredError()
+
+    prompt_recipe = MANGA_STORYBOARD_V2_RECIPE_ID if approved is not None else options.recipe_id
     positive_fragments, negative_fragments, _references = assemble_comfyui_panel_prompt_fragments(
-        page, panel.id
+        page, panel.id, recipe_id=prompt_recipe
     )
+    if approved is not None:
+        positive_fragments = (
+            *positive_fragments,
+            *composition_prompt_fragments(approved.composition),
+        )
     payloads = lettering_payloads(seed)
+    if prompt_recipe == MANGA_STORYBOARD_V2_RECIPE_ID:
+        # v2 condenses direction prose into clauses. Screen the unsplit source
+        # first so a verbatim lettering payload cannot be fragmented past the
+        # assembly-time screen and leak into the prompt.
+        for source in (panel.action_focus, panel.emotional_intent):
+            if not screen_fragments((source,), payloads):
+                raise InvalidDataError("render prompt repeats source lettering")
     positive_parts = screen_fragments(positive_fragments, payloads)
     negative_parts = screen_fragments(negative_fragments, payloads)
     if snapshot is not None:
@@ -328,6 +377,8 @@ def prepare_panel_render(
 
     revision = _load_revision(workspace.root, page.visual_revision_id)
     references = _verified_render_references(page, panel.id, revision, workspace)
+    if approved is not None:
+        references = _ordered([*references, composition_guide_reference(approved.composition)])
 
     frame = ArtFrameV1(
         x=layout_panel.art.x,
@@ -335,6 +386,14 @@ def prepare_panel_render(
         width=layout_panel.art.width,
         height=layout_panel.art.height,
     )
+    source_material = (
+        f"{target.direction_id}:{page_ref.page_sha256}:{page_ref.seed_sha256}:"
+        f"{target.structural_manifest_id}:{layout.page_id}"
+    )
+    if approved is not None:
+        source_material = (
+            f"{source_material}:{approved.composition_id}:{approved.composition.guide.sha256}"
+        )
     provenance = RenderProvenanceV1(
         target_kind="panel",
         project_id=page.project_id,
@@ -345,14 +404,14 @@ def prepare_panel_render(
         seed_sha256=page_ref.seed_sha256,
         continuity_id=page.continuity_id,
         structural_manifest_id=target.structural_manifest_id,
-        layout_sha256=structural_manifest.pages[target.page_number - 1].layout_sha256,
-        source_sha256=_sha256(
-            f"{target.direction_id}:{page_ref.page_sha256}:{page_ref.seed_sha256}:"
-            f"{target.structural_manifest_id}:{layout.page_id}"
-        ),
+        layout_sha256=layout_sha256,
+        source_sha256=_sha256(source_material),
         prompt_sha256=prompt_digest(positive, negative),
         logical_target=target_key(target),
         panel_art_frame=frame,
+        composition_id=None if approved is None else approved.composition_id,
+        composition_guide_sha256=(None if approved is None else approved.composition.guide.sha256),
+        composition_plan_sha256=None if approved is None else approved.composition_id,
         assembler_version=PANEL_PROMPT_TEMPLATE_VERSION,
     )
     _LOGGER.debug(
@@ -646,6 +705,7 @@ class RenderCommandService:
         self._backend = backend
         self._owned_backend = backend is None
         self._client: httpx.AsyncClient | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def settings(self) -> Settings:
@@ -689,6 +749,8 @@ class RenderCommandService:
         artifacts = FilesystemArtifactStore(self._workspace)
 
         def read_reference(reference: RenderReferenceV1) -> bytes:
+            if reference.role == "composition_guide":
+                return read_guide_bytes(self._root, reference.sha256)
             return artifacts.read_catalog_blob(
                 CatalogBlobRef(
                     blob_id=reference.blob_id,
@@ -708,10 +770,65 @@ class RenderCommandService:
             total_wait=self.settings.render_total_wait_seconds,
         )
 
+    def _event_loop(self) -> asyncio.AbstractEventLoop:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            self._loop = loop
+        return loop
+
+    def _run[T](self, awaitable: Coroutine[Any, Any, T]) -> T:
+        """Dispatch work on the service-owned loop, reusing it for cleanup."""
+
+        return self._event_loop().run_until_complete(awaitable)
+
     def close(self) -> None:
-        if self._client is not None:
-            asyncio.run(self._client.aclose())
+        """Close the owned client and loop without masking an in-flight error.
+
+        The AsyncClient binds its transports to the first loop that uses it. The
+        command service therefore owns one loop for every dispatch and closes the
+        client on that same loop. Cleanup failures are logged but never replace
+        the exception that caused the caller to unwind.
+        """
+
+        client = self._client
+        loop = self._loop
+        self._client = None
+        self._loop = None
+        try:
+            if client is not None:
+                try:
+                    self._run_on(loop, client.aclose())
+                except Exception:
+                    _LOGGER.warning(
+                        "render client cleanup failed",
+                        extra={"event": "render_cleanup_failed"},
+                    )
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+        finally:
             self._client = None
+            self._loop = None
+
+    @staticmethod
+    def _run_on[T](
+        loop: asyncio.AbstractEventLoop | None,
+        awaitable: Coroutine[Any, Any, T],
+    ) -> T:
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(awaitable)
+            finally:
+                loop.close()
+        return loop.run_until_complete(awaitable)
 
     def status(self, draft_id: UUID) -> RenderJobV1:
         job = self._store.get(draft_id)
@@ -735,6 +852,7 @@ class RenderCommandService:
                 width=options.width,
                 height=options.height,
                 parent_draft_id=options.parent_draft_id,
+                denoise_permille=options.denoise_permille,
             )
             if job.selector_fingerprint != expected:
                 raise WorkflowConflictError("render draft selectors conflict")
@@ -746,7 +864,7 @@ class RenderCommandService:
         prepared = self._prepare(options)
         recipe, _digest = RenderRecipeRepository(self._workspace).load(options.recipe_id)
         coordinator = self._coordinator()
-        result = _run(
+        result = self._run(
             coordinator.start(
                 prepared=prepared,
                 recipe=recipe,
@@ -771,7 +889,7 @@ class RenderCommandService:
             return job
         if self.settings.render_backend != "comfyui" and self._backend is None:
             return job
-        return _run(self._coordinator().cancel(job))
+        return self._run(self._coordinator().cancel(job))
 
     def _prepare(self, options: RenderStartOptions) -> PreparedRenderInputV1:
         target = options.target
@@ -794,7 +912,7 @@ class RenderCommandService:
             except StorageError:
                 if self.settings.render_backend != "comfyui" and self._backend is None:
                     raise
-                result = _run(
+                result = self._run(
                     self._coordinator().resume(
                         job=job,
                         prepared=None,
@@ -824,7 +942,7 @@ class RenderCommandService:
             prepared = self._prepare(options)
             recipe, _digest = RenderRecipeRepository(self._workspace).load(job.parameters.recipe_id)
         coordinator = self._coordinator()
-        result = _run(
+        result = self._run(
             coordinator.resume(
                 job=job,
                 prepared=prepared,
@@ -941,11 +1059,9 @@ def _options_from_job(job: RenderJobV1) -> RenderStartOptions:
         width=params.width,
         height=params.height,
         parent_draft_id=job.parent_draft_id,
+        composition_id=provenance.composition_id,
+        denoise_permille=params.denoise_permille,
     )
-
-
-def _run[T](awaitable: Coroutine[Any, Any, T]) -> T:
-    return asyncio.run(awaitable)
 
 
 def _backend_endpoint_digest(backend: RenderJobBackend | None, settings: Settings) -> str:

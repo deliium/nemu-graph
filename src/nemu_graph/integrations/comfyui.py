@@ -10,8 +10,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import struct
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -35,6 +38,30 @@ from nemu_graph.services.ports import (
 _LOGGER = logging.getLogger("nemu_graph.integrations.comfyui")
 
 SUPPORTED_COMFYUI_VERSION = "0.47.0"
+
+
+@dataclass(frozen=True, slots=True)
+class ComfyUICapabilities:
+    """Explicit, version-keyed capabilities used by the adapter.
+
+    Only versions that have been audited for the stock baseline recipe are
+    listed. A version outside this table fails closed in preflight. The
+    cancellation flag records a real wire difference: 0.47.0 exposes the
+    targeted ``POST /api/jobs/<prompt_id>/cancel`` route, while 0.15.0 only
+    exposes queue deletion and a prompt-targeted interrupt endpoint.
+    """
+
+    version: str
+    targeted_cancel: bool
+
+
+_COMFYUI_CAPABILITIES: Mapping[str, ComfyUICapabilities] = MappingProxyType(
+    {
+        "0.15.0": ComfyUICapabilities(version="0.15.0", targeted_cancel=False),
+        "0.47.0": ComfyUICapabilities(version="0.47.0", targeted_cancel=True),
+    }
+)
+SUPPORTED_COMFYUI_VERSIONS = tuple(_COMFYUI_CAPABILITIES)
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_PNG_BYTES = 32 * 1024 * 1024
 MAX_WS_FRAME_BYTES = 256 * 1024
@@ -45,6 +72,24 @@ _REMOTE_PREFIXES = ("api", "comfy_api", "remote")
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def png_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 33 or not data.startswith(_PNG_SIGNATURE):
+        raise RenderUnavailableError()
+    return struct.unpack(">II", data[16:24])
+
+
+def _bound_denoise(prepared: PreparedRenderInputV1, recipe: RenderRecipeV1) -> float | None:
+    """A denoise binding and a prepared value must agree exactly."""
+
+    bound = "denoise" in recipe.bindings
+    value = prepared.parameters.denoise_permille
+    if bound and value is None:
+        raise RenderUnavailableError()
+    if not bound and value is not None:
+        raise RenderUnavailableError()
+    return None if value is None else value / 1000.0
 
 
 def canonical_workflow(graph: Mapping[str, object]) -> bytes:
@@ -60,6 +105,15 @@ def canonical_workflow(graph: Mapping[str, object]) -> bytes:
 
 def endpoint_digest(base_url: str) -> str:
     return _sha256(base_url.encode("utf-8"))
+
+
+def comfyui_capabilities(version: str) -> ComfyUICapabilities:
+    """Return the audited capability profile for one exact server version."""
+
+    capabilities = _COMFYUI_CAPABILITIES.get(version)
+    if capabilities is None:
+        raise RenderUnavailableError()
+    return capabilities
 
 
 def _validated_base_url(value: str) -> str:
@@ -113,6 +167,7 @@ class ComfyUIRenderBackend:
         self._sleep = sleep
         self._drafts: dict[str, str] = {}
         self._progress: dict[str, int] = {}
+        self._capabilities: ComfyUICapabilities | None = None
 
     @property
     def endpoint_digest(self) -> str:
@@ -124,9 +179,7 @@ class ComfyUIRenderBackend:
         recipe: RenderRecipeV1,
         prompt_id: UUID,
     ) -> RenderPreflight:
-        version = await self._server_version()
-        if version != SUPPORTED_COMFYUI_VERSION:
-            raise RenderUnavailableError()
+        await self._server_capabilities()
         metadata: dict[str, dict[str, object]] = {}
         for class_type in sorted({str(node["class_type"]) for node in recipe.graph.values()}):
             info = await self._object_info(class_type)
@@ -142,6 +195,7 @@ class ComfyUIRenderBackend:
         choices = self._choices(metadata["CheckpointLoaderSimple"], "ckpt_name")
         if choices is not None and checkpoint not in choices:
             raise RenderUnavailableError()
+        denoise = _bound_denoise(prepared, recipe)
         reference_names = await self._upload_references(prepared, recipe, prompt_id)
         graph = materialize_graph(
             recipe,
@@ -153,6 +207,7 @@ class ComfyUIRenderBackend:
             height=prepared.parameters.height,
             output_prefix=f"nemu/{prompt_id}",
             reference_names=reference_names,
+            denoise=denoise,
         )
         payload = canonical_workflow(graph)
         return RenderPreflight(
@@ -236,6 +291,9 @@ class ComfyUIRenderBackend:
         return data
 
     async def cancel(self, prompt_id: UUID) -> bool:
+        capabilities = await self._server_capabilities()
+        if not capabilities.targeted_cancel:
+            raise RenderCancelUnsupportedError()
         try:
             response = await self._client.post(
                 f"{self._base_url}/api/jobs/{prompt_id}/cancel",
@@ -259,6 +317,11 @@ class ComfyUIRenderBackend:
         if not isinstance(system, dict) or not isinstance(system.get("comfyui_version"), str):
             raise RenderUnavailableError()
         return str(system["comfyui_version"])
+
+    async def _server_capabilities(self) -> ComfyUICapabilities:
+        if self._capabilities is None:
+            self._capabilities = comfyui_capabilities(await self._server_version())
+        return self._capabilities
 
     async def _object_info(self, class_type: str) -> dict[str, object] | None:
         data = await self._get_json(f"/object_info/{class_type}")
@@ -309,8 +372,15 @@ class ComfyUIRenderBackend:
             data = self._read_reference(reference)
             if _sha256(data) != reference.sha256 or not data.startswith(_PNG_SIGNATURE):
                 raise RenderUnavailableError()
+            if reference.role == "composition_guide":
+                if png_dimensions(data) != (
+                    prepared.parameters.width,
+                    prepared.parameters.height,
+                ):
+                    raise RenderUnavailableError()
             filename = f"{reference.sha256}.png"
             uploaded = await self._upload(data, filename, subfolder)
+            names[f"role:{reference.role}"] = uploaded
             names[f"{reference.asset.id}@{reference.asset.version}"] = uploaded
             names[str(reference.asset.id)] = uploaded
         return names
@@ -489,18 +559,27 @@ def _bound_references(
     prepared: PreparedRenderInputV1, recipe: RenderRecipeV1
 ) -> list[RenderReferenceV1]:
     bound: list[RenderReferenceV1] = []
-    seen: set[tuple[str, int]] = set()
+    seen: set[tuple[str, str, int]] = set()
     for binding in recipe.references:
-        matches = [
-            reference
-            for reference in prepared.references
-            if str(reference.asset.id) == binding.asset_id
-            and (binding.asset_version is None or reference.asset.version == binding.asset_version)
-        ]
+        if binding.role is not None:
+            matches = [
+                reference for reference in prepared.references if reference.role == binding.role
+            ]
+        else:
+            assert binding.asset_id is not None
+            matches = [
+                reference
+                for reference in prepared.references
+                if str(reference.asset.id) == binding.asset_id
+                and (
+                    binding.asset_version is None
+                    or reference.asset.version == binding.asset_version
+                )
+            ]
         if len(matches) != 1:
             raise RenderUnavailableError()
         reference = matches[0]
-        key = (str(reference.asset.id), reference.asset.version)
+        key = (reference.role, str(reference.asset.id), reference.asset.version)
         if key in seen:
             continue
         seen.add(key)
@@ -606,8 +685,12 @@ async def _read_bytes(response: httpx.Response, limit: int) -> bytes:
 
 
 __all__ = [
+    "ComfyUICapabilities",
     "ComfyUIRenderBackend",
     "SUPPORTED_COMFYUI_VERSION",
+    "SUPPORTED_COMFYUI_VERSIONS",
     "canonical_workflow",
+    "comfyui_capabilities",
     "endpoint_digest",
+    "png_dimensions",
 ]

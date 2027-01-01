@@ -19,6 +19,7 @@ from nemu_graph.domain.story_plan import (
     ScriptMarkdownError,
     SourceSpan,
     StoryPlanOptions,
+    dialogue_id_for_event,
 )
 from nemu_graph.errors import InvalidDataError
 
@@ -40,6 +41,14 @@ class SourceEvent:
     payload: str | None = None
     payload_span: SourceSpan | None = None
     fence: bool = False
+
+    @property
+    def dialogue_id(self) -> str | None:
+        """Stable identifier for an explicit dialogue record, if any."""
+
+        if self.kind != "dialogue":
+            return None
+        return dialogue_id_for_event(self.event_id)
 
 
 @dataclass(frozen=True, slots=True)

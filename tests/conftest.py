@@ -25,8 +25,22 @@ def clean_environment() -> dict[str, str]:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _isolate_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> Iterator[None]:
+    authorized_live = (
+        request.node.get_closest_marker("deepseek_live") is not None
+        and os.environ.get("NEMU_DEEPSEEK_LIVE") == "1"
+        and os.environ.get("NEMU_LLM_PROVIDER") == "deepseek"
+        and os.environ.get("NEMU_DEEPSEEK_SMOKE_AUTHORIZED") == "1"
+    )
+
     for key in list(os.environ):
         if key.startswith(_CLEARED_PREFIXES):
+            if authorized_live and key.startswith("NEMU_"):
+                continue
+
             monkeypatch.delenv(key, raising=False)
+
     yield

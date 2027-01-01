@@ -1,0 +1,226 @@
+{
+  "1": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          2,
+          1
+        ],
+        "r": "s",
+        "f": "w",
+        "a": "e",
+        "c": [],
+        "e": [],
+        "x": "Rain gathers on the shelter roof.",
+        "m": "quiet anticipation",
+        "h": "n",
+        "p": "s",
+        "t": "s",
+        "i": "e",
+        "o": "n",
+        "g": [
+          "u"
+        ]
+      },
+      {
+        "b": [
+          2
+        ],
+        "r": "r",
+        "f": "c",
+        "a": "h",
+        "c": [],
+        "e": [],
+        "x": "A held breath under the awning.",
+        "m": "restrained tension",
+        "h": "l",
+        "p": "h",
+        "t": "m",
+        "i": "n",
+        "o": "n",
+        "g": [
+          "a"
+        ]
+      }
+    ]
+  },
+  "2": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          1
+        ],
+        "r": "s",
+        "f": "e",
+        "a": "l",
+        "c": [],
+        "e": [],
+        "x": "The bus hisses to a stop.",
+        "m": "warm invitation",
+        "h": "h",
+        "p": "s",
+        "t": "p",
+        "i": "e",
+        "o": "h",
+        "g": [
+          "u"
+        ]
+      }
+    ]
+  },
+  "3": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          1
+        ],
+        "r": "s",
+        "f": "c",
+        "a": "e",
+        "c": [],
+        "e": [],
+        "x": "Empty seats behind the open doors.",
+        "m": "hesitation",
+        "h": "n",
+        "p": "h",
+        "t": "p",
+        "i": "e",
+        "o": "h",
+        "g": [
+          "a"
+        ]
+      }
+    ]
+  },
+  "4": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          1,
+          2
+        ],
+        "r": "s",
+        "f": "m",
+        "a": "e",
+        "c": [
+          [
+            1,
+            "c",
+            "m"
+          ]
+        ],
+        "e": [
+          [
+            1,
+            "a",
+            null
+          ]
+        ],
+        "x": "Aoi turns the umbrella and lets the doors close.",
+        "m": "unspoken question",
+        "h": "h",
+        "p": "s",
+        "t": "p",
+        "i": "e",
+        "o": "n",
+        "g": [
+          "u",
+          "a"
+        ]
+      }
+    ]
+  },
+  "5": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          1
+        ],
+        "r": "s",
+        "f": "e",
+        "a": "l",
+        "c": [],
+        "e": [],
+        "x": "The bus pulls away through the rain.",
+        "m": "quiet departure",
+        "h": "h",
+        "p": "s",
+        "t": "p",
+        "i": "e",
+        "o": "h",
+        "g": [
+          "u"
+        ]
+      }
+    ]
+  },
+  "6": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          1
+        ],
+        "r": "s",
+        "f": "w",
+        "a": "h",
+        "c": [],
+        "e": [],
+        "x": "Aoi walks past the dark shop windows.",
+        "m": "solitude",
+        "h": "n",
+        "p": "s",
+        "t": "p",
+        "i": "e",
+        "o": "h",
+        "g": [
+          "a"
+        ]
+      }
+    ]
+  },
+  "7": {
+    "schema_version": 1,
+    "b": [
+      {
+        "b": [
+          1,
+          2
+        ],
+        "r": "s",
+        "f": "m",
+        "a": "e",
+        "c": [
+          [
+            1,
+            "l",
+            "m"
+          ]
+        ],
+        "e": [
+          [
+            1,
+            "a",
+            null
+          ]
+        ],
+        "x": "Aoi stops under the streetlight and looks back once.",
+        "m": "faint resolve",
+        "h": "h",
+        "p": "s",
+        "t": "p",
+        "i": "e",
+        "o": "n",
+        "g": [
+          "u",
+          "a"
+        ]
+      }
+    ]
+  }
+}

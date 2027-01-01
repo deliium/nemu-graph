@@ -146,6 +146,63 @@ def test_later_page_failure_exposes_no_partial_artifact(tmp_path: Path) -> None:
         read_direction(ctx["workspace"].root, run_id=RUN_ID)
 
 
+def test_relative_and_absolute_roots_resolve_same_runtime_storage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ctx = support.publish_direction_context_fixture(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    relative = WorkflowRuntimeRepository(Path("./project"))
+    absolute = WorkflowRuntimeRepository(ctx["workspace"].root)
+    assert relative.paths == absolute.paths
+
+
+def test_relative_project_root_reads_published_direction(tmp_path: Path, monkeypatch) -> None:
+    ctx = support.publish_direction_context_fixture(tmp_path)
+    service = _service(ctx["workspace"].root, [])
+    assert start_panel_direction(ctx["workspace"].root, _options(), service).status == "completed"
+    absolute = read_direction(ctx["workspace"].root, run_id=RUN_ID, page=1)
+    monkeypatch.chdir(tmp_path)
+    relative = read_direction(Path("./project"), run_id=RUN_ID, page=1)
+    assert relative.direction_id == absolute.direction_id
+    assert relative.page is not None and relative.page.page_number == 1
+    assert relative.page_sha256 == absolute.page_sha256
+
+
+def test_failed_direction_reads_as_not_ready_from_relative_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ctx = support.publish_direction_context_fixture(tmp_path)
+    service = _service(ctx["workspace"].root, [], fail_page=1)
+    status = start_panel_direction(ctx["workspace"].root, _options(), service)
+    assert status.status == "failed"
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(DirectionNotReadyError):
+        read_direction(Path("project"), run_id=RUN_ID)
+    with pytest.raises(DirectionNotReadyError):
+        read_direction(
+            Path("project"),
+            run_id=UUID("11111111-1111-4111-8111-111111111111"),
+        )
+
+
+def test_seven_page_direction_workflow_completes_offline(tmp_path: Path) -> None:
+    ctx = support.publish_direction_context_fixture(tmp_path, max_pages=7, pacing_weight=3)
+    assert len(ctx["plan"].pages) == 7
+    calls: list[int] = []
+    service = _service(ctx["workspace"].root, calls)
+    status = start_panel_direction(ctx["workspace"].root, _options(), service)
+    assert status.status == "completed", (status.status, status.error_code)
+    assert status.stage_statuses["direction"] == "done"
+    assert sorted(calls) == list(range(1, 8))
+    result = read_direction(ctx["workspace"].root, run_id=RUN_ID)
+    assert len(result.manifest.pages) == 7
+    for page_number in range(1, 8):
+        page = read_direction(ctx["workspace"].root, run_id=RUN_ID, page=page_number)
+        assert page.page is not None
+        assert page.page.page_number == page_number
+        assert page.page_sha256 == result.manifest.pages[page_number - 1].page_sha256
+
+
 def test_exact_replay_does_not_dispatch_again(tmp_path: Path) -> None:
     ctx = support.publish_direction_context_fixture(tmp_path)
     calls: list[int] = []
@@ -552,3 +609,74 @@ def test_documented_read_panel_direction_entry_point(tmp_path: Path) -> None:
     assert result.page is not None
     assert result.direction_id
     assert result.page_sha256
+
+
+def test_direction_failure_persists_alias_level_findings(tmp_path: Path) -> None:
+    ctx = support.publish_direction_context_fixture(tmp_path)
+    target: dict[str, int | None] = {"page": None}
+
+    def factory(request: StructuredLLMRequest, execution: ExecutionControl) -> StructuredLLMResult:
+        del execution
+        payload = _stage_payload(request)
+        page = payload["page"]
+        assert isinstance(page, dict)
+        number = int(page["n"])
+        body = support.direction_reply_for_payload(
+            payload,
+            page_number=number,
+            page_count=int(page["c"]),
+            reveal_event_ids=page["r"],
+        )
+        beats = payload["beats"]
+        assert isinstance(beats, list)
+        if target["page"] is None and len(beats) > 1:
+            target["page"] = number
+        if target["page"] == number:
+            story = next(panel for panel in body["b"] if panel["r"] == "story")
+            story["b"] = [story["b"][0]]
+        return StructuredLLMResult(
+            text=json.dumps(body, ensure_ascii=False, separators=(",", ":")),
+            finish_reason="stop",
+            usage=TokenUsage(input_tokens=80, output_tokens=40, total_tokens=120),
+            latency_ms=1,
+        )
+
+    provider = FixtureLLMProvider(factory=factory)
+    env_file = ctx["workspace"].root / ".direction-findings.env"
+    env_file.write_text(
+        "NEMU_GENERATION_INPUT_TOKEN_CEILING=32768\n"
+        "NEMU_GENERATION_OUTPUT_TOKEN_CEILING=4096\n"
+        "NEMU_GENERATION_REQUEST_LIMIT_PER_MINUTE=60\n"
+        "NEMU_GENERATION_TOKEN_LIMIT_PER_MINUTE=1000000\n",
+        encoding="utf-8",
+    )
+    service = open_workflow_service(
+        ctx["workspace"].root,
+        env_file=env_file,
+        provider_factory=lambda: provider,
+        provider_backend="fixture",
+    )
+    status = start_panel_direction(ctx["workspace"].root, _options(), service)
+    assert status.status == "failed"
+    assert target["page"] is not None
+
+    effects = ctx["workspace"].root / ".nemu" / "workflow-effects.sqlite3"
+    connection = sqlite3.connect(effects)
+    try:
+        rows = connection.execute(
+            "SELECT findings FROM workflow_story_plan_attempt_finding"
+        ).fetchall()
+    finally:
+        connection.close()
+    findings: list[dict[str, object]] = []
+    for row in rows:
+        encoded = row[0]
+        assert isinstance(encoded, (bytes, bytearray))
+        payload = json.loads(bytes(encoded).decode("utf-8"))
+        findings.extend(payload["findings"])
+    finding = next(item for item in findings if item["code"] == "beat_coverage")
+    assert finding["category"] in {"missing_beats", "coverage_mismatch"}
+    assert finding["invariant"] == "beat.coverage.exact_once_in_order"
+    assert finding["panel_index"] == 0
+    assert finding["expected_beat_range"]
+    assert finding["actual_beat_aliases"]

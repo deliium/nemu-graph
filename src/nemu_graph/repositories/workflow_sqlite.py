@@ -2945,7 +2945,9 @@ class WorkflowRuntimeRepository:
         *,
         checkpointer_factory: Callable[[sqlite3.Connection], Any] | None = None,
     ) -> None:
-        self._root = Path(root)
+        # ``owned_path`` compares the resolved target with the project root, so
+        # a relative root such as ``./demo-manga`` must be resolved first.
+        self._root = Path(root).expanduser().resolve()
         self._paths = _paths(self._root)
         self._checkpointer_factory = checkpointer_factory or _default_checkpointer
 

@@ -280,7 +280,7 @@ Admission uses a reproducible estimate (UTF-8 bytes of canonical rendered
 messages plus a fixed framing allowance), not a provider tokenizer. The builder
 reserves a fixed repair-hint allowance inside the same ceiling so a bounded
 repair can be sent without growing past the configured input limit. Defaults:
-estimated input ≤ 4096, `max_tokens` output ≤ 1024, wire request/response ≤ 64
+estimated input ≤ 5120, `max_tokens` output ≤ 1024, wire request/response ≤ 64
 KiB, one repair credit, one throttle credit, and 30 seconds per stage. Optional
 descriptions, review constraints, and catalog rows are dropped in a fixed order
 before the budget is enforced; required spans, candidates, and beats still
@@ -359,7 +359,7 @@ dispatch and requires inspection.
           "outcome": "completed",
           "latency_ms": 812,
           "estimated_input_tokens": 3165,
-          "input_token_ceiling": 4096,
+          "input_token_ceiling": 5120,
           "output_token_ceiling": 1024,
           "input_tokens": 1204,
           "output_tokens": 233,
@@ -464,8 +464,13 @@ The `segment_unheaded_v1` unit returns ordered, contiguous local ranges that
 cover every event exactly once or an `ambiguous` list. The `plan_scene_v1` unit
 returns ordered beat event ranges, emphasis, pacing weight `1..3`, an optional
 break-after, an optional reveal-at-beat-start, opaque-event speech guesses, and
-source-backed mention claims. Replies can never contain rewritten dialogue: a
-replacement field is reported as `dialogue_rewrite`.
+source-backed mention claims. Explicit dialogue is never reproduced by the
+model: each dialogue event carries a stable `dialogue_id` and every beat must
+reference the supplied ids it owns, in source order. A beat may own several
+dialogue ids. Dialogue text is resolved only from the canonical script, so
+Unicode and punctuation remain byte-exact. A replacement `dialogue` or
+`rewritten_dialogue` field is still reported as `dialogue_rewrite`; unknown,
+duplicated, reordered, missing, and wrongly owned references fail closed.
 
 Validation rebases local ids only after the reply is proven to cover every event
 in original order. Missing explicit dialogue is `dropped_dialogue`; overlaps,
@@ -492,9 +497,10 @@ The published `StoryPlan` v1 is canonical UTF-8 JSON keyed by its SHA-256. It is
 independent of the storyboard, project revision, creative `user_version`, and
 panel generation. It carries project/chapter/base-revision IDs, source digest and
 length, the structural/anchor ledger, effective options, scenes, beats, pages,
-verbatim explicit dialogue with payload spans and digests, advisory/blocking
-findings, and `VisualRequirement(kind, label, source_event_ids, origin,
-catalog_ref?)` for `character`, `location`, `prop`, and `style`.
+verbatim explicit dialogue with stable source event ids, payload spans and
+digests, advisory/blocking findings, and `VisualRequirement(kind, label,
+source_event_ids, origin, catalog_ref?)` for `character`, `location`, `prop`,
+and `style`.
 
 Encoding and decoding require a gap-free byte partition, event IDs `1..N`, scene
 and beat ranges that flatten to `1..N` in order, page beat references that
@@ -509,9 +515,12 @@ published. Identical provenance and bytes deduplicate across runs.
 Failures print exactly one JSON object to stderr with `error_code`, `findings`
 (each `code`, `severity`, `event_ids`, `spans`, fixed `remediation`), and
 `findings_truncated`; no stdout is written and no source line or provider string
-is exposed. `not_found` and `story_plan_not_ready` exit `2` (the conflict class);
-a recorded terminal planning code such as `ambiguous_segmentation` or
-`dropped_dialogue` exits `1`; corrupt storage reports `storage_error`.
+is exposed. Structured-stage schema findings additionally carry safe `schema`,
+`field_path`, `category`, and `expected` values; rejected field values, prompts,
+headers, and credentials are never included. `not_found` and `story_plan_not_ready`
+exit `2` (the conflict class); a recorded terminal planning code such as
+`ambiguous_segmentation` or `dropped_dialogue` exits `1`; corrupt storage reports
+`storage_error`.
 
 ### Unit cache and restart
 
@@ -750,11 +759,13 @@ documented in [Project Format](project-format.md#concept-and-visual-development-
 `panel-direction` is an opt-in, checkpointed creative recipe that turns one
 published StoryPlan plus one published continuity artifact into typed,
 renderer-neutral page directions. It runs `load → direction → END`; every other
-stage is `skipped`. The creative model chooses only shot scale, camera angle,
-blocking, eyelines, action clarity, emotional intent, emphasis, pacing,
-transitions, page-turn hooks, and semantic text reservations. It never returns
-renderer prompts, identifiers, exact dialogue, geometry, image bytes, or design
-references.
+stage is `skipped`. The creative model chooses shot scale, camera angle,
+blocking, eyelines, beat grouping, action clarity, emotional intent, emphasis,
+pacing, later-panel transitions, page-turn hooks, and optional region placement
+preferences. Page-opening transitions, reveals, the depicted segment, text
+allocations, and default axis state are derived from verified page evidence. It
+never returns renderer prompts, identifiers, exact dialogue, geometry, image
+bytes, or design references.
 
 ```sh
 nemu workflow direction-start --project-root ./project --run-id <uuid> \
@@ -788,18 +799,44 @@ excerpts. Approved style rules are the only source of renderer negative prompts
 later. New seeds and pages use schema `2`; canonical schema-`1` seeds and pages
 still decode and re-encode byte-identically.
 
-The model returns alias-only JSON using a compact short-key schema. Deterministic
-validation flattens story-panel beats to the page's exact ordered list, requires
-one depicted segment belonging to a covered beat, and rejects staging characters
-who are absent from that segment. It allows silent/reaction panels only as
-one-adjacent-beat echoes, checks text aliases against source events and distinct
-regions, and rejects unsupported characters, missing target blocking,
-contradictory eyelines, reversal of an established left/center/right baseline
-(including after a character goes offscreen), unmotivated axis flips, misplaced
-reveals, and illegal page turns. A neutral panel followed by an in-scene reset is
-the supported way to change the axis. Invalid replies consume the gateway's
-bounded repair credits; a failed later page leaves the run failed with no
-partially readable direction.
+The model returns alias-only JSON using a compact short-key schema generated from
+the typed draft: `schema_version` and the required panel keys (`b`, `r`, `f`,
+`a`, `x`, `m`, `h`, `p`) are declared; `c`, `e`, `t`, `i`, `o`, and `g` are
+optional; positional rows carry exact arity and code enums; and the prompt
+describes the same contract. Story-panel `b` groups must be contiguous ascending
+lists whose concatenation is exactly the page beat aliases `1..N`, each once in
+order. Heading-only beats are structural scene labels: when omitted they are
+attached deterministically to the nearest compatible story group, never dropped.
+Silent/reaction panels may only echo one adjacent story beat and reserve no text.
+
+The advertised schema omits the source-owned segment (`s`), text-binding (`l`),
+and reveal (`v`) fields. Normalization derives the depicted segment from the
+beat grouping and verified scene/cast captures, builds exactly one
+`visual_focus` plus one region per verified text line in source order, binds
+every text alias once, sets the page-opening transition and reveal from page
+position/evidence, and supplies a default axis. `g` is optional placement advice
+only: one preference per derived region, padded or truncated deterministically.
+Legacy replies that still supply `s`, `l`, or `v` remain accepted but verified
+evidence wins.
+
+Deterministic validation rejects missing, duplicated, split, reordered, or
+unknown beats, segment/scene ownership mismatches, staging characters who are
+absent from the selected segment, text aliases outside the panel's events,
+unsupported characters, malformed target blocking, contradictory eyelines,
+reversal of an established left/center/right baseline, scene cuts that retain an
+axis without establishing/resetting, misplaced reveals, and illegal page turns.
+Eyelines are optional; a direct left/center/right/offscreen gaze may omit a
+target, and a named target makes the look mechanically determined by lane order.
+Findings are structural and machine-readable: they carry the invariant,
+category, page number, panel index, subject and target aliases, expected and
+actual values, expected and actual relationships, expected beat range, actual
+beat aliases, and relevant segment alias, never source text or provider
+payloads. Repair prompts carry the same safe alias-level context so a bounded
+repair can correct the specific violation. An explicit
+`reset` deliberately discards the current axis at any panel; a scene cut accepts
+`establish`, `reset`, or `neutral`. Invalid replies consume the gateway's bounded
+repair credits; a failed later page leaves the run failed with no partially
+readable direction.
 
 `direction-redirect` verifies one published parent manifest and its selected
 page, then recomputes only that page against the parent's immutable seed and a
@@ -827,7 +864,7 @@ Direction effects use the same gateway, cache, attempt ledger, retry budget,
 usage report, and no-resend policy as earlier structured stages. Every selected
 page is preflighted before the first paid call. Provider input and output
 ceilings are enforced with 256 input tokens reserved for a repair hint; the
-compact wire schema keeps the checked-in chapter inside the default `4096`/`1024`
+compact wire schema keeps the checked-in chapter inside the default `5120`/`1024`
 policy. If input still does not fit, deterministic reduction sheds beat excerpts
 and optional textual guidance from the end in stable order, but never drops the
 alias tables, required text, segment eligibility, approved style rules, or turn

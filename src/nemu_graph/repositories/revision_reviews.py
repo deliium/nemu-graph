@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from pydantic import TypeAdapter
@@ -232,7 +232,7 @@ def _uuid_or_none(value: object) -> UUID | None:
 def _edit_from_json(value: object) -> RevisionEditV1 | None:
     if value is None:
         return None
-    adapter: TypeAdapter[RevisionEditV1] = TypeAdapter(RevisionEditV1)
+    adapter: TypeAdapter[RevisionEditV1] = TypeAdapter(cast(Any, RevisionEditV1))
     try:
         return adapter.validate_json(str(value))
     except ValueError:
@@ -1397,7 +1397,7 @@ class RevisionReviewRepository:
     # -- row mapping ---------------------------------------------------------
 
     def _run_from_row(self, row: sqlite3.Row) -> ReviewRunRecordV1:
-        adapter: TypeAdapter[ReviewTargetV1] = TypeAdapter(ReviewTargetV1)
+        adapter: TypeAdapter[ReviewTargetV1] = TypeAdapter(cast(Any, ReviewTargetV1))
         return ReviewRunRecordV1(
             run_id=_uuid(row["run_id"]),
             project_id=_uuid(row["project_id"]),

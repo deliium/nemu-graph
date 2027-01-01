@@ -52,6 +52,10 @@ FINDING_CODES = frozenset(
         "ambiguous_dialogue",
         "dropped_dialogue",
         "dialogue_rewrite",
+        "invalid_dialogue_reference",
+        "unknown_dialogue_reference",
+        "duplicate_dialogue_reference",
+        "reordered_dialogue",
         "missing_event",
         "duplicate_event",
         "reordered_event",
@@ -67,6 +71,10 @@ BLOCKING_FINDING_CODES = frozenset(
         "ambiguous_segmentation",
         "dropped_dialogue",
         "dialogue_rewrite",
+        "invalid_dialogue_reference",
+        "unknown_dialogue_reference",
+        "duplicate_dialogue_reference",
+        "reordered_dialogue",
         "missing_event",
         "duplicate_event",
         "reordered_event",
@@ -93,6 +101,10 @@ _REMEDIATION = {
     "ambiguous_segmentation": "add_scene_heading_or_boundary",
     "dropped_dialogue": "restore_missing_dialogue_event",
     "dialogue_rewrite": "restore_verbatim_dialogue",
+    "invalid_dialogue_reference": "restore_dialogue_reference",
+    "unknown_dialogue_reference": "reference_existing_dialogue",
+    "duplicate_dialogue_reference": "remove_duplicate_dialogue_reference",
+    "reordered_dialogue": "restore_dialogue_order",
     "unsupported_assumption": "supply_catalog_fact_or_source_literal",
     "ambiguous_dialogue": "add_explicit_dialogue_syntax",
     "reveal_not_placed": "add_pages_or_remove_reveal",
@@ -106,6 +118,12 @@ _REMEDIATION = {
 }
 
 _PLAN_FROZEN = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
+
+
+def dialogue_id_for_event(event_id: int) -> str:
+    """Return the stable source dialogue identifier for one event ordinal."""
+
+    return f"d{event_id:04d}"
 
 
 class StoryPlanOptions(DomainModel):
@@ -170,6 +188,12 @@ class StoryDialogue(DomainModel):
     payload: NonBlankText
     payload_span: SourceSpan
     sha256: Sha256
+
+    @property
+    def dialogue_id(self) -> str:
+        """Stable identifier for this canonical dialogue record."""
+
+        return dialogue_id_for_event(self.event_id)
 
 
 class StorySceneRecord(DomainModel):
@@ -542,6 +566,7 @@ __all__ = [
     "VisualRequirement",
     "blocking_finding",
     "decode_story_plan",
+    "dialogue_id_for_event",
     "encode_story_plan",
     "remediation_for",
     "story_plan_digest",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
@@ -82,6 +83,41 @@ def test_panel_render_projects_one_verified_target(panel_context) -> None:
     assert prepared.provenance.layout_sha256
     assert prepared.provenance.assembler_version == 2
     assert prepared.parameters.seed == 42
+
+
+def test_manga_storyboard_recipe_changes_only_the_panel_prompt_profile(
+    panel_context,
+) -> None:
+    baseline = prepare_panel_render(
+        panel_context["root"], panel_context["options"], panel_context["target"]
+    )
+    options = replace(panel_context["options"], recipe_id="manga-storyboard-v1")
+    manga = prepare_panel_render(panel_context["root"], options, panel_context["target"])
+    assert baseline.parameters.recipe_id == "baseline-v1"
+    assert manga.parameters.recipe_id == "manga-storyboard-v1"
+    assert "monochrome manga" not in baseline.positive
+    assert "photorealistic" not in (baseline.negative or "")
+    assert "monochrome manga" in manga.positive
+    assert "inked lineart" in manga.positive
+    assert "photorealistic" in manga.negative
+    assert "full color" in manga.negative
+    assert manga.target == baseline.target
+    assert manga.provenance.assembler_version == baseline.provenance.assembler_version
+
+
+def test_manga_v2_recipe_uses_the_structured_prompt_profile(panel_context) -> None:
+    v1_options = replace(panel_context["options"], recipe_id="manga-storyboard-v1")
+    v2_options = replace(panel_context["options"], recipe_id="manga-storyboard-v2")
+    v1 = prepare_panel_render(panel_context["root"], v1_options, panel_context["target"])
+    v2 = prepare_panel_render(panel_context["root"], v2_options, panel_context["target"])
+
+    assert v2.parameters.recipe_id == "manga-storyboard-v2"
+    assert v2.target == v1.target
+    assert "monochrome manga" in v2.positive
+    assert "inked lineart" in v2.positive
+    assert "photorealistic" in v2.negative
+    assert "vehicle" not in v2.negative
+    assert len(v2.positive.split()) < len(v1.positive.split())
 
 
 def test_panel_prompt_excludes_every_source_lettering_payload(panel_context) -> None:

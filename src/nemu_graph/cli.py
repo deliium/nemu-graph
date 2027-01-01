@@ -17,6 +17,7 @@ from types import FrameType
 from uuid import UUID
 
 from nemu_graph.errors import (
+    CompositionInvalidError,
     ConfigError,
     GenerationInputError,
     InvalidDataError,
@@ -30,6 +31,17 @@ from nemu_graph.errors import (
 )
 from nemu_graph.logging import configure_logging
 from nemu_graph.settings import load_settings
+from nemu_graph.transport.composition_runtime import (
+    MANGA_COMPOSITION_RECIPE_ID,
+    CompositionProposeOptions,
+    CompositionSketchOptions,
+    approval_status,
+    approve_composition,
+    propose_composition,
+    read_composition,
+    read_guide,
+    sketch_composition,
+)
 from nemu_graph.transport.workflow_runtime import (
     ApprovalResume,
     BuildOptions,
@@ -111,6 +123,10 @@ _VALIDATION_CODES = frozenset(
         "render_failed",
         "render_unresolved",
         "render_cancel_unsupported",
+        "composition_invalid",
+        "composition_unapproved",
+        "composition_stale",
+        "composition_required",
     }
 )
 _LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -459,6 +475,13 @@ def _build_render_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
     panel.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
     panel.add_argument("--page", type=int, required=True, metavar="N")
     panel.add_argument("--panel-id", required=True, metavar="UUID")
+    panel.add_argument("--composition-id", default=None, metavar="SHA256")
+    panel.add_argument(
+        "--denoise",
+        default=None,
+        metavar="0..1",
+        help="explicit img2img denoise for the composition recipe (e.g. 0.55)",
+    )
 
     concept = commands.add_parser("concept", help="render one exact concept brief")
     start_common(concept)
@@ -501,6 +524,72 @@ def _build_render_parser(subparsers: argparse._SubParsersAction[argparse.Argumen
     media.add_argument("--project-root", type=Path, required=True, metavar="PATH")
     media.add_argument("--draft-id", required=True, metavar="UUID")
     media.add_argument("--media-id", required=True, metavar="SHA256")
+
+
+def _build_composition_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    composition = subparsers.add_parser(
+        "composition",
+        help="propose, inspect, sketch, and approve one panel composition",
+    )
+    commands = composition.add_subparsers(dest="composition_command")
+
+    propose = commands.add_parser("propose", help="validate and publish one composition plan")
+    propose.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    propose.add_argument("--direction-id", required=True, metavar="SHA256")
+    propose.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
+    propose.add_argument("--page", type=int, required=True, metavar="N")
+    propose.add_argument("--panel-id", required=True, metavar="UUID")
+    propose.add_argument(
+        "--composition-input",
+        type=Path,
+        required=True,
+        metavar="PATH",
+        help="operator-authored semantic composition JSON",
+    )
+    propose.add_argument("--width", type=int, required=True, metavar="N")
+    propose.add_argument("--height", type=int, required=True, metavar="N")
+
+    sketch = commands.add_parser(
+        "sketch",
+        help="publish a new plan bound to an artist-exported composition PNG",
+    )
+    sketch.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    sketch.add_argument("--direction-id", required=True, metavar="SHA256")
+    sketch.add_argument("--structural-manifest-id", required=True, metavar="SHA256")
+    sketch.add_argument("--page", type=int, required=True, metavar="N")
+    sketch.add_argument("--panel-id", required=True, metavar="UUID")
+    sketch.add_argument(
+        "--composition-input",
+        type=Path,
+        required=True,
+        metavar="PATH",
+        help="operator-authored semantic composition JSON",
+    )
+    sketch.add_argument(
+        "--guide",
+        type=Path,
+        required=True,
+        metavar="PATH",
+        help="artist-exported PNG at the exact render dimensions",
+    )
+    sketch.add_argument("--width", type=int, required=True, metavar="N")
+    sketch.add_argument("--height", type=int, required=True, metavar="N")
+
+    guide = commands.add_parser("guide", help="write the composed guide PNG to stdout")
+    guide.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    guide.add_argument("--composition-id", required=True, metavar="SHA256")
+
+    approve = commands.add_parser("approve", help="record one explicit human approval")
+    approve.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    approve.add_argument("--composition-id", required=True, metavar="SHA256")
+    approve.add_argument("--reviewer-id", required=True, metavar="UUID")
+    approve.add_argument("--note", default=None, metavar="TEXT")
+
+    show = commands.add_parser("show", help="read one plan, its guide, and approvals")
+    show.add_argument("--project-root", type=Path, required=True, metavar="PATH")
+    show.add_argument("--composition-id", required=True, metavar="SHA256")
 
 
 def _build_mvp_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -705,6 +794,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _build_workflow_parser(subparsers)
     _build_render_parser(subparsers)
+    _build_composition_parser(subparsers)
     _build_serve_parser(subparsers)
     _build_mvp_parser(subparsers)
     return parser
@@ -1672,6 +1762,20 @@ def _render_failure(error: NemuError, log_level: str) -> int:
     return 2 if error.code in _VALIDATION_CODES else 1
 
 
+def _denoise_permille(value: str) -> int:
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation:
+        raise InvalidDataError("denoise is invalid") from None
+    scaled = parsed * 1000
+    if not parsed.is_finite() or scaled != scaled.to_integral_value():
+        raise InvalidDataError("denoise is invalid")
+    permille = int(scaled)
+    if not 0 <= permille <= 1000:
+        raise InvalidDataError("denoise is invalid")
+    return permille
+
+
 def _render(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     if args.render_command is None:
@@ -1679,7 +1783,19 @@ def _render(args: argparse.Namespace) -> int:
     try:
         if args.render_command in ("panel", "concept"):
             target: PanelRenderTargetV1 | ConceptRenderTargetV1
+            composition_id: str | None = None
+            denoise_permille: int | None = None
             if args.render_command == "panel":
+                composition_id = args.composition_id
+                denoise_permille = None if args.denoise is None else _denoise_permille(args.denoise)
+                if composition_id is not None and args.recipe != MANGA_COMPOSITION_RECIPE_ID:
+                    raise InvalidDataError("composition requires the composition recipe")
+                if composition_id is None and args.recipe == MANGA_COMPOSITION_RECIPE_ID:
+                    raise InvalidDataError("composition recipe requires --composition-id")
+                if composition_id is not None and denoise_permille is None:
+                    raise InvalidDataError("composition render requires --denoise")
+                if denoise_permille is not None and args.recipe != MANGA_COMPOSITION_RECIPE_ID:
+                    raise InvalidDataError("--denoise requires the composition recipe")
                 target = PanelRenderTargetV1(
                     direction_id=args.direction_id,
                     structural_manifest_id=args.structural_manifest_id,
@@ -1726,6 +1842,8 @@ def _render(args: argparse.Namespace) -> int:
                 parent_draft_id=(
                     None if args.regenerate_from is None else _uuid(args.regenerate_from)
                 ),
+                composition_id=composition_id,
+                denoise_permille=denoise_permille,
             )
             result = render_start(args.project_root, options, env_file=args.env_file)
             print(
@@ -2099,6 +2217,131 @@ def _editor_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _composition_failure(error: NemuError, command: str) -> int:
+    configure_logging("INFO")
+    _LOGGER.warning(
+        "composition command failed",
+        extra={
+            "event": "composition_command_failed",
+            "command": command,
+            "error_code": error.code,
+        },
+    )
+    payload: dict[str, object] = {
+        "error_code": error.code,
+        "message": error.message,
+    }
+    if isinstance(error, CompositionInvalidError):
+        payload["reason"] = error.reason
+    print(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        file=sys.stderr,
+    )
+    return 2 if error.code in _VALIDATION_CODES else 1
+
+
+def _composition(args: argparse.Namespace) -> int:
+    configure_logging("INFO")
+    if args.composition_command is None:
+        return 0
+    try:
+        if args.composition_command == "propose":
+            proposal = propose_composition(
+                args.project_root,
+                CompositionProposeOptions(
+                    direction_id=args.direction_id,
+                    structural_manifest_id=args.structural_manifest_id,
+                    page_number=args.page,
+                    panel_id=_uuid(args.panel_id),
+                    input_path=args.composition_input,
+                    width=args.width,
+                    height=args.height,
+                ),
+            )
+            print(
+                json.dumps(
+                    {
+                        "composition_id": proposal.composition_id,
+                        "guide_sha256": proposal.guide_sha256,
+                        "plan_path": proposal.plan_path,
+                        "guide_path": proposal.guide_path,
+                        "element_count": len(proposal.composition.elements),
+                        "unknown_count": len(proposal.composition.unknown_elements),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if args.composition_command == "sketch":
+            sketch = sketch_composition(
+                args.project_root,
+                CompositionSketchOptions(
+                    direction_id=args.direction_id,
+                    structural_manifest_id=args.structural_manifest_id,
+                    page_number=args.page,
+                    panel_id=_uuid(args.panel_id),
+                    input_path=args.composition_input,
+                    width=args.width,
+                    height=args.height,
+                    guide_path=args.guide,
+                ),
+            )
+            print(
+                json.dumps(
+                    {
+                        "composition_id": sketch.composition_id,
+                        "guide_sha256": sketch.guide_sha256,
+                        "guide_kind": sketch.composition.guide.kind,
+                        "plan_path": sketch.plan_path,
+                        "guide_path": sketch.guide_path,
+                        "element_count": len(sketch.composition.elements),
+                        "unknown_count": len(sketch.composition.unknown_elements),
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if args.composition_command == "guide":
+            sys.stdout.buffer.write(read_guide(args.project_root, args.composition_id))
+            return 0
+        if args.composition_command == "approve":
+            approval = approve_composition(
+                args.project_root,
+                composition_id=args.composition_id,
+                reviewer_id=_uuid(args.reviewer_id),
+                note=args.note,
+            )
+            print(
+                json.dumps(
+                    approval.model_dump(mode="json"),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+            return 0
+        if args.composition_command == "show":
+            read_result = read_composition(args.project_root, args.composition_id)
+            payload = read_result.composition.model_dump(mode="json")
+            payload["composition_id"] = read_result.composition_id
+            payload["approval_status"] = approval_status(
+                read_result.composition, read_result.approvals
+            )
+            payload["approvals"] = [
+                approval.model_dump(mode="json") for approval in read_result.approvals
+            ]
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+            return 0
+        raise InvalidDataError("composition command is invalid")
+    except NemuError as error:
+        return _composition_failure(error, "composition")
+    except ValueError:
+        return _composition_failure(
+            InvalidDataError("composition request is invalid"), "composition"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
 
@@ -2114,6 +2357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _workflow(args)
     if args.command == "render":
         return _render(args)
+    if args.command == "composition":
+        return _composition(args)
     if args.command == "structural-nemu":
         return _structural_nemu(args)
     if args.command == "page-export":

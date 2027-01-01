@@ -29,7 +29,8 @@ def test_defaults_are_offline_and_side_effect_free(
     assert settings.llm_provider == "disabled"
     assert settings.deepseek_api_key is None
     assert settings.deepseek_base_url == "https://api.deepseek.com"
-    assert settings.deepseek_model == "deepseek-chat"
+    assert settings.deepseek_model == "deepseek-flash"
+    assert settings.deepseek_thinking_mode == "disabled"
     assert settings.render_backend == "disabled"
     assert not (tmp_path / "workspaces").exists()
 
@@ -175,8 +176,15 @@ def test_blank_model_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_structured_generation_defaults_are_bounded_and_offline() -> None:
     settings = load_settings()
 
-    assert settings.generation_input_token_ceiling == 4096
+    assert settings.generation_input_token_ceiling == 5120
     assert settings.generation_output_token_ceiling == 1024
+    assert settings.generation_stage_output_token_ceilings == {
+        "script_parse": 2048,
+        "narrative_plan": 2048,
+        "continuity": 2048,
+        "concept_brief": 1024,
+        "direction": 4096,
+    }
     assert settings.generation_stage_timeout_seconds == 30.0
     assert settings.generation_request_limit_per_minute == 6
     assert settings.generation_token_limit_per_minute == 30720
@@ -184,6 +192,48 @@ def test_structured_generation_defaults_are_bounded_and_offline() -> None:
     assert settings.generation_throttle_credits == 1
     assert settings.generation_input_price_usd_per_million is None
     assert settings.generation_output_price_usd_per_million is None
+
+
+def test_deepseek_thinking_and_stage_output_ceilings_are_configurable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NEMU_DEEPSEEK_THINKING_MODE", "enabled")
+    monkeypatch.setenv(
+        "NEMU_GENERATION_STAGE_OUTPUT_TOKEN_CEILINGS",
+        '{"narrative_plan":8192,"continuity":512}',
+    )
+
+    settings = load_settings()
+
+    assert settings.deepseek_thinking_mode == "enabled"
+    assert settings.generation_stage_output_token_ceilings["narrative_plan"] == 8192
+    assert settings.generation_stage_output_token_ceilings["continuity"] == 512
+    # Omitted stages keep their defaults.
+    assert settings.generation_stage_output_token_ceilings["script_parse"] == 2048
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"unknown":1024}',
+        '{"narrative_plan":0}',
+        '{"narrative_plan":999999}',
+        '{"narrative_plan":true}',
+        "not-a-json-object",
+    ],
+)
+def test_stage_output_ceilings_are_validated(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv("NEMU_GENERATION_STAGE_OUTPUT_TOKEN_CEILINGS", value)
+
+    with pytest.raises(ConfigError):
+        load_settings()
+
+
+def test_unknown_thinking_mode_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEMU_DEEPSEEK_THINKING_MODE", "sometimes")
+
+    with pytest.raises(ConfigError):
+        load_settings()
 
 
 def test_structured_generation_prices_are_decimal_and_never_negative(

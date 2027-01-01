@@ -1425,6 +1425,10 @@ def policy_from_settings(settings: Settings, *, backend: str) -> GenerationPolic
         model=settings.deepseek_model,
         input_token_ceiling=settings.generation_input_token_ceiling,
         output_token_ceiling=settings.generation_output_token_ceiling,
+        stage_output_token_ceilings=tuple(
+            sorted(settings.generation_stage_output_token_ceilings.items())
+        ),
+        thinking_mode=settings.deepseek_thinking_mode,
         stage_timeout_seconds=settings.generation_stage_timeout_seconds,
         request_limit_per_minute=settings.generation_request_limit_per_minute,
         token_limit_per_minute=settings.generation_token_limit_per_minute,

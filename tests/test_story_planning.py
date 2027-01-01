@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -194,6 +195,181 @@ def test_dialogue_rewrite_is_rejected(tmp_path: Path) -> None:
         normalized_scene(parsed, revision, chapter, 0, draft)
     assert caught.value.validation_class == "dialogue_rewrite"
 
+    draft = ScenePlanDraftV1(
+        schema_version=1,
+        beats=tuple({"event_ids": [local]} for local in range(1, segment.event_count + 1)),
+        rewritten_dialogue="「待った？」",
+    )
+    with pytest.raises(StageValidationError) as caught:
+        normalized_scene(parsed, revision, chapter, 0, draft)
+    assert caught.value.validation_class == "dialogue_rewrite"
+
+
+def test_scene_schema_references_dialogue_instead_of_text_fields() -> None:
+    schema = json.loads(SCENE_PLAN_SPEC.schema())
+    rendered = json.dumps(schema)
+    assert '"dialogue"' not in rendered
+    assert "rewritten_dialogue" not in rendered
+    assert "dialogue_ids" in rendered
+
+
+def _events(unit):
+    events = unit.stage_input.payload.get("events")
+    assert isinstance(events, list)
+    return events
+
+
+def _dialogue_refs(events):
+    return [event["dialogue_id"] for event in events if isinstance(event.get("dialogue_id"), str)]
+
+
+def _draft_with_references(events, *, refs_by_local=None):
+    refs_by_local = refs_by_local or {
+        event["event_id"]: (
+            [event["dialogue_id"]] if isinstance(event.get("dialogue_id"), str) else []
+        )
+        for event in events
+    }
+    return ScenePlanDraftV1.model_validate(
+        {
+            "schema_version": 1,
+            "beats": [
+                {
+                    "event_ids": [event["event_id"]],
+                    "dialogue_ids": refs_by_local[event["event_id"]],
+                }
+                for event in events
+            ],
+        }
+    )
+
+
+def test_dialogue_references_preserve_exact_order_and_unicode(tmp_path: Path) -> None:
+    revision, chapter = revision_and_chapter(tmp_path)
+    parsed = parse_chapter_markdown(fixture_raw(), StoryPlanOptions())
+    decisions = []
+    for index, segment in enumerate(parsed.segments):
+        unit = scene_unit(parsed, revision, chapter, index)
+        events = _events(unit)
+        decision = SCENE_PLAN_SPEC.normalize(
+            _draft_with_references(events),
+            unit.stage_input,
+        )
+        assert sum(len(beat.dialogue_ids) for beat in decision.beats) == len(_dialogue_refs(events))
+        decisions.append(SceneDecisionResult(segment, decision))
+
+    plan = assemble_story_plan(
+        parsed,
+        project_id=PROJECT_ID,
+        chapter_id=CHAPTER_ID,
+        base_revision_id=REVISION_ID,
+        options=StoryPlanOptions(max_pages=4),
+        segments=parsed.segments,
+        decisions=tuple(decisions),
+    )
+    assert [line.payload for line in plan.dialogue] == [
+        "「待った？」",
+        "The rain answers for her.",
+        "「また明日」",
+    ]
+    assert [line.speaker for line in plan.dialogue] == ["Aoi", "Narrator", "Aoi"]
+    assert [line.dialogue_id for line in plan.dialogue] == ["d0004", "d0005", "d0007"]
+
+
+def test_multiple_dialogue_lines_can_share_one_beat(tmp_path: Path) -> None:
+    revision, chapter = revision_and_chapter(tmp_path)
+    raw = ("## Scene: Two voices\n**Aoi:** 「待った？」\n**Ren:** 「……うん、待った。」\n").encode()
+    parsed = parse_chapter_markdown(raw, StoryPlanOptions(boundary_mode="explicit"))
+    segment = parsed.segments[0]
+    unit = scene_unit(parsed, revision, chapter, 0)
+    events = _events(unit)
+    references = _dialogue_refs(events)
+    assert len(references) == 2
+
+    draft = ScenePlanDraftV1.model_validate(
+        {
+            "schema_version": 1,
+            "beats": [{"event_ids": [1, 2], "dialogue_ids": references}],
+        }
+    )
+    decision = SCENE_PLAN_SPEC.normalize(draft, unit.stage_input)
+    assert decision.beats[0].dialogue_ids == tuple(references)
+
+    plan = assemble_story_plan(
+        parsed,
+        project_id=PROJECT_ID,
+        chapter_id=CHAPTER_ID,
+        base_revision_id=REVISION_ID,
+        options=StoryPlanOptions(max_pages=1),
+        segments=parsed.segments,
+        decisions=(SceneDecisionResult(segment, decision),),
+    )
+    assert [line.payload for line in plan.dialogue] == [
+        "「待った？」",
+        "「……うん、待った。」",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [
+        ("missing", "dropped_dialogue"),
+        ("duplicate", "duplicate_dialogue_reference"),
+        ("unknown", "unknown_dialogue_reference"),
+        ("ownership", "invalid_dialogue_reference"),
+        ("reordered", "reordered_dialogue"),
+    ],
+)
+def test_dialogue_reference_failures_are_rejected(tmp_path: Path, mutation: str, code: str) -> None:
+    revision, chapter = revision_and_chapter(tmp_path)
+    parsed = parse_chapter_markdown(fixture_raw(), StoryPlanOptions())
+    index = next(
+        position
+        for position, segment in enumerate(parsed.segments)
+        if sum(event.kind == "dialogue" for event in parsed.events_for(segment)) >= 2
+    )
+    unit = scene_unit(parsed, revision, chapter, index)
+    events = _events(unit)
+    refs = _dialogue_refs(events)
+    dialogue_locals = [
+        event["event_id"] for event in events if event["event_id"] and event.get("dialogue_id")
+    ]
+    refs_by_local = {
+        event["event_id"]: (
+            [event["dialogue_id"]] if isinstance(event.get("dialogue_id"), str) else []
+        )
+        for event in events
+    }
+    if mutation == "missing":
+        refs_by_local[dialogue_locals[-1]] = []
+    elif mutation == "duplicate":
+        refs_by_local[dialogue_locals[0]] = [refs[0], refs[0]]
+    elif mutation == "unknown":
+        refs_by_local[dialogue_locals[0]] = ["d9999"]
+    elif mutation == "ownership":
+        owner = dialogue_locals[0]
+        other = next(local for local in range(1, len(events) + 1) if local != owner)
+        refs_by_local[owner] = []
+        refs_by_local[other] = [refs[0]]
+
+    with pytest.raises(StageValidationError) as caught:
+        if mutation == "reordered":
+            draft = ScenePlanDraftV1.model_validate(
+                {
+                    "schema_version": 1,
+                    "beats": [
+                        {
+                            "event_ids": [event["event_id"] for event in events],
+                            "dialogue_ids": list(reversed(refs)),
+                        }
+                    ],
+                }
+            )
+        else:
+            draft = _draft_with_references(events, refs_by_local=refs_by_local)
+        SCENE_PLAN_SPEC.normalize(draft, unit.stage_input)
+    assert caught.value.validation_class == code
+
 
 def test_unsupported_claim_is_omitted_and_anchored(tmp_path: Path) -> None:
     revision, chapter = revision_and_chapter(tmp_path)
@@ -224,10 +400,17 @@ def test_supported_catalog_and_literal_claims_are_kept(tmp_path: Path) -> None:
     parsed = parse_chapter_markdown(fixture_raw(), StoryPlanOptions())
     unit = scene_unit(parsed, revision, chapter, 1)
     fact = next(item for item in unit.stage_input.payload["facts"] if item["kind"] == "character")  # type: ignore[index]
+    events = unit.stage_input.payload["events"]
+    assert isinstance(events, list)
+    dialogue_ids = [
+        event["dialogue_id"]
+        for event in events
+        if "dialogue_id" in event  # type: ignore[operator]
+    ]
     draft = ScenePlanDraftV1.model_validate(
         {
             "schema_version": 1,
-            "beats": [{"event_ids": [1, 2]}],
+            "beats": [{"event_ids": [1, 2], "dialogue_ids": dialogue_ids}],
             "mentions": [
                 {
                     "kind": "character",

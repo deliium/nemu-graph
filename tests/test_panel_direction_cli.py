@@ -11,7 +11,7 @@ import support
 
 from nemu_graph import cli
 from nemu_graph.domain.execution import ExecutionControl
-from nemu_graph.errors import NotFoundError, WorkflowConflictError
+from nemu_graph.errors import NotFoundError, ProviderUnavailableError, WorkflowConflictError
 from nemu_graph.generation.models import StructuredLLMRequest, StructuredLLMResult, TokenUsage
 from nemu_graph.generation.stages import estimate_input_tokens
 from nemu_graph.integrations.fixtures import FixtureLLMProvider
@@ -228,6 +228,63 @@ def _valid_reply(payload) -> dict[str, object]:
     )
 
 
+def test_direction_cli_accepts_relative_project_root(tmp_path: Path, capsys, monkeypatch) -> None:
+    _publish(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    code, out, err = _emit(
+        ["workflow", "direction", "--project-root", "./project", "--run-id", str(RUN_ID)],
+        capsys,
+    )
+    assert code == 0, err
+    assert json.loads(out)["direction_id"]
+
+    code, _, err = _emit(
+        [
+            "workflow",
+            "direction",
+            "--project-root",
+            "./project",
+            "--run-id",
+            "11111111-1111-4111-8111-111111111111",
+        ],
+        capsys,
+    )
+    assert code == 2
+    assert "direction_not_ready" in err
+    assert "escapes_root" not in err
+
+
+def test_direction_cli_relative_failed_run_is_not_a_filesystem_error(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    ctx = support.publish_direction_context_fixture(tmp_path)
+
+    def failing(request: StructuredLLMRequest, execution: ExecutionControl) -> StructuredLLMResult:
+        del request, execution
+        raise ProviderUnavailableError("simulated provider outage")
+
+    service = _default_service(ctx["workspace"].root, failing)
+    status = start_panel_direction(
+        ctx["workspace"].root,
+        DirectionStartOptions(
+            run_id=RUN_ID,
+            continuity_run_id=support.DIRECTION_CONTINUITY_RUN_ID,
+            script_input="scripts/chapter.md",
+            continuity_input="scripts/chapter-continuity.json",
+        ),
+        service,
+    )
+    assert status.status == "failed"
+    monkeypatch.chdir(tmp_path)
+    code, _, err = _emit(
+        ["workflow", "direction", "--project-root", "project", "--run-id", str(RUN_ID)],
+        capsys,
+    )
+    assert code == 2
+    assert "direction_not_ready" in err
+    assert "escapes_root" not in err
+
+
 def test_default_policy_completes_initial_and_redirect_with_repair(tmp_path: Path) -> None:
     ctx = support.publish_direction_context_fixture(tmp_path)
     estimates: list[int] = []
@@ -266,10 +323,10 @@ def test_default_policy_completes_initial_and_redirect_with_repair(tmp_path: Pat
     )
     assert status.status == "completed", (status.status, status.error_code)
     assert repaired["done"] is True
-    # The default input ceiling is 4096; the first dispatch of each page keeps
+    # The default input ceiling is 5120; the first dispatch of each page keeps
     # 256 tokens in reserve so a repair hint still fits.
-    assert estimates and max(estimates) <= 4096
-    assert estimates[0] <= 4096 - 256
+    assert estimates and max(estimates) <= 5120
+    assert estimates[0] <= 5120 - 256
     assert sorted(set(calls)) == sorted(set(range(1, len(ctx["plan"].pages) + 1)))
 
     parent = read_direction(ctx["workspace"].root, run_id=RUN_ID)
@@ -287,7 +344,7 @@ def test_default_policy_completes_initial_and_redirect_with_repair(tmp_path: Pat
     )
     assert child.status == "completed", (child.status, child.error_code)
     assert calls == [2]
-    assert estimates and max(estimates) <= 4096
+    assert estimates and max(estimates) <= 5120
 
 
 def test_repeated_start_replays_moved_bytes_and_rejects_changed_inputs(

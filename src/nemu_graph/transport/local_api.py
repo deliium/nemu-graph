@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -54,7 +54,7 @@ _MAX_ARTIFACT = 128 * 1024 * 1024
 _UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _SHA_PATTERN = r"[0-9a-f]{64}"
 
-_COMMAND_ADAPTER: TypeAdapter[CommandV1] = TypeAdapter(CommandV1)
+_COMMAND_ADAPTER: TypeAdapter[CommandV1] = TypeAdapter(cast(Any, CommandV1))
 
 
 @dataclass(frozen=True, slots=True)

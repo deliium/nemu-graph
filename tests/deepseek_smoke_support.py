@@ -18,9 +18,9 @@ from nemu_graph.settings import Settings
 
 INPUT_ALLOWANCE = 512
 OUTPUT_ALLOWANCE = 64
-FIXED_MODEL = "deepseek-chat"
+FIXED_MODEL = "deepseek-flash"
 FIXED_BASE_URL = "https://api.deepseek.com"
-FIXED_MESSAGE = 'Respond with exactly {"ready":true} and no other text.'
+FIXED_MESSAGE = 'Respond with exactly this JSON object and no other text: {"ready":true}'
 
 
 class SmokeRefused(Exception):

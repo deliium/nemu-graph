@@ -39,6 +39,7 @@ from nemu_graph.generation.models import (
     LLMResult,
     StructuredLLMRequest,
     StructuredLLMResult,
+    ThinkingMode,
     TokenUsage,
 )
 
@@ -82,6 +83,7 @@ class DeepSeekProvider:
         model: str,
         api_key: SecretStr,
         *,
+        thinking_mode: ThinkingMode = "disabled",
         async_client: httpx.AsyncClient | None = None,
         async_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     ) -> None:
@@ -89,6 +91,7 @@ class DeepSeekProvider:
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._api_key = api_key
+        self._thinking_mode = thinking_mode
         self._async_client = async_client
         self._async_client_factory = async_client_factory
 
@@ -169,6 +172,10 @@ class DeepSeekProvider:
             "stream": False,
             "response_format": {"type": request.structured_mode},
             "max_tokens": request.max_output_tokens,
+            # deepseek-flash defaults to thinking mode, and reasoning tokens are
+            # charged against max_tokens. Structured JSON must use the configured
+            # mode so reasoning cannot consume the entire output budget.
+            "thinking": {"type": self._thinking_mode},
         }
         body = _encode_body(payload)
         if len(body) > MAX_PROMPT_BYTES:

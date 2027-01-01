@@ -102,6 +102,7 @@ class RenderJobCoordinator:
             width=prepared.parameters.width,
             height=prepared.parameters.height,
             parent_draft_id=parent_draft_id,
+            denoise_permille=prepared.parameters.denoise_permille,
         )
         request = _request_fingerprint(prepared, endpoint_digest, recipe)
         job, created = self._store.reserve(

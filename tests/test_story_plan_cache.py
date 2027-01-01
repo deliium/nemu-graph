@@ -12,11 +12,12 @@ import pytest
 import support
 
 from nemu_graph.domain.story_plan import StoryPlanOptions
-from nemu_graph.errors import StorageError
+from nemu_graph.errors import StorageError, StoryPlanFailedError, WorkflowInterruptedError
 from nemu_graph.integrations.fixtures import FixtureLLMProvider
 from nemu_graph.repositories.workflow_sqlite import WorkflowRuntimeRepository
-from nemu_graph.services.workflow_runs import StartWorkflow
+from nemu_graph.services.workflow_runs import ContinueRun, StartWorkflow
 from nemu_graph.transport.workflow_runtime import open_workflow_service, read_story_plan
+from nemu_graph.workflows.workflow_nodes import StageNodes
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -71,6 +72,69 @@ def test_second_run_reuses_all_units(tmp_path: Path) -> None:
     first = read_story_plan(workspace.root, run_id=first_run)
     second = read_story_plan(workspace.root, run_id=second_run)
     assert first.plan_id == second.plan_id
+
+
+def test_failed_scene_unit_replays_failure_and_reuses_committed_units(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("NEMU_GENERATION_REQUEST_LIMIT_PER_MINUTE", "600")
+    monkeypatch.setenv("NEMU_GENERATION_TOKEN_LIMIT_PER_MINUTE", "10000000")
+    workspace, revision_id = prepare(tmp_path)
+    state = {"fail": True, "scenes": []}
+
+    def factory(request, execution):
+        message, context = support.story_plan_stage_context(request)
+        if "Stage: segment_unheaded_v1" in message:
+            return support.story_plan_reply_factory(request, execution)
+        label = str(context["scene"]["label"])
+        state["scenes"].append(label)
+        if state["fail"] and label == "Evening street":
+            events = context["events"]
+            body = {
+                "schema_version": 1,
+                "beats": [
+                    {
+                        "event_ids": [event["event_id"]],
+                        "dialogue_ids": ([event["dialogue_id"]] if "dialogue_id" in event else []),
+                    }
+                    for event in events
+                ],
+                "dialogue": "The rain rewrites her line.",
+            }
+            return support.story_plan_llm_result(body)
+        return support.story_plan_reply_factory(request, execution)
+
+    llm = FixtureLLMProvider(factory=factory)
+    service = open_workflow_service(
+        workspace.root, provider_factory=lambda: llm, provider_backend="fixture"
+    )
+    first_run = uuid4()
+    with monkeypatch.context() as patch:
+
+        def interrupted_fail(self, state, stage, code):
+            raise WorkflowInterruptedError()
+
+        patch.setattr(StageNodes, "_fail", interrupted_fail)
+        with pytest.raises(WorkflowInterruptedError):
+            start(service, workspace, revision_id, run_id=first_run)
+    with pytest.raises(StoryPlanFailedError) as caught:
+        read_story_plan(workspace.root, run_id=first_run)
+    assert caught.value.failure_code == "dialogue_rewrite"
+    first_calls = list(state["scenes"])
+    assert first_calls.count("Bus stop") == 1
+    assert first_calls.count("Evening street") >= 1
+
+    resumed = service.resume(first_run, ContinueRun(), script_path="scripts/chapter.md")
+    assert resumed.status == "failed"
+    assert resumed.error_code == "dialogue_rewrite"
+    assert state["scenes"] == first_calls
+
+    state["fail"] = False
+    state["scenes"].clear()
+    second_run, second_status = start(service, workspace, revision_id)
+    assert second_status.status == "completed"
+    assert state["scenes"] == ["Evening street"]
+    assert read_story_plan(workspace.root, run_id=second_run).plan.dialogue
 
 
 def test_page_cap_change_does_not_dispatch(tmp_path: Path) -> None:
@@ -206,7 +270,13 @@ def test_advisories_survive_cache_reuse(tmp_path: Path) -> None:
         events = context["events"]
         body = {
             "schema_version": 1,
-            "beats": [{"event_ids": [event["event_id"]]} for event in events],
+            "beats": [
+                {
+                    "event_ids": [event["event_id"]],
+                    "dialogue_ids": ([event["dialogue_id"]] if "dialogue_id" in event else []),
+                }
+                for event in events
+            ],
             "mentions": [
                 {
                     "kind": "character",

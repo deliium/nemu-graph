@@ -21,6 +21,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.deepseek_live
 def test_live_provider_returns_one_bounded_reply() -> None:
     if os.environ.get("NEMU_DEEPSEEK_SMOKE_AUTHORIZED") != "1":
         pytest.skip("NEMU_DEEPSEEK_SMOKE_AUTHORIZED=1 is required for a paid call")
@@ -34,6 +35,7 @@ def test_live_provider_returns_one_bounded_reply() -> None:
         settings.deepseek_base_url,
         settings.deepseek_model,
         key,
+        thinking_mode=settings.deepseek_thinking_mode,
     )
     started = time.monotonic()
     try:

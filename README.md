@@ -150,15 +150,17 @@ selects one. Defaults are:
 | `NEMU_LLM_PROVIDER` | `disabled` | `disabled` or `deepseek`. |
 | `NEMU_DEEPSEEK_API_KEY` | unset | Required only when DeepSeek is selected. |
 | `NEMU_DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | HTTPS, no credentials, query, or fragment. |
-| `NEMU_DEEPSEEK_MODEL` | `deepseek-chat` | Nonblank. |
+| `NEMU_DEEPSEEK_MODEL` | `deepseek-flash` | Nonblank. |
+| `NEMU_DEEPSEEK_THINKING_MODE` | `disabled` | `enabled` or `disabled`; structured JSON uses non-thinking by default. |
 | `NEMU_RENDER_BACKEND` | `disabled` | `disabled` or opt-in `comfyui`. |
 | `NEMU_COMFYUI_BASE_URL` | `http://127.0.0.1:8188` | HTTP loopback literal, explicit port, no credentials/path/query/fragment. |
 | `NEMU_RENDER_CONNECT_TIMEOUT_SECONDS` | `3` | Bounded connect timeout. |
 | `NEMU_RENDER_REQUEST_TIMEOUT_SECONDS` | `15` | Per-request bound. |
 | `NEMU_RENDER_POLL_INTERVAL_SECONDS` | `1` | Observation/WS wait slice. |
 | `NEMU_RENDER_TOTAL_WAIT_SECONDS` | `120` | Absolute command wait budget. |
-| `NEMU_GENERATION_INPUT_TOKEN_CEILING` | `4096` | Conservative admission estimate per stage attempt. |
-| `NEMU_GENERATION_OUTPUT_TOKEN_CEILING` | `1024` | `max_tokens` per attempt. |
+| `NEMU_GENERATION_INPUT_TOKEN_CEILING` | `5120` | Conservative admission estimate per stage attempt. |
+| `NEMU_GENERATION_OUTPUT_TOKEN_CEILING` | `1024` | Global fallback `max_tokens` per attempt. |
+| `NEMU_GENERATION_STAGE_OUTPUT_TOKEN_CEILINGS` | `{"script_parse":2048,"narrative_plan":2048,"continuity":2048,"concept_brief":1024,"direction":4096}` | JSON object of per-stage output ceilings; omitted stages use the global fallback. |
 | `NEMU_GENERATION_STAGE_TIMEOUT_SECONDS` | `30` | Includes waits and repairs. |
 | `NEMU_GENERATION_REPAIR_CREDITS` | `1` | `0` or `1`. |
 | `NEMU_GENERATION_THROTTLE_CREDITS` | `1` | `0` or `1`. |

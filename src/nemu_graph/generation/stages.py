@@ -10,6 +10,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
 
 from nemu_graph.domain.concepts import ConceptBriefReplyV1
 from nemu_graph.errors import GenerationInputError
@@ -41,18 +42,183 @@ SPEC_VERSION = "1"
 
 
 class StageValidationError(ValueError):
-    """A reply is well-formed JSON but violates the stage contract."""
+    """A reply is well-formed JSON but violates the stage contract.
+
+    Diagnostics are deliberately structural: schema/model name, a JSON field
+    path, a stable category, and the expected type or constraint. Raw input
+    values, prompts, headers, and credentials are never copied into findings.
+    """
 
     def __init__(
         self,
         validation_class: str,
         *,
         event_ids: tuple[int, ...] = (),
+        schema_name: str | None = None,
+        field_path: str | None = None,
+        error_category: str | None = None,
+        expected: str | None = None,
+        panel_index: int | None = None,
+        region_ordinal: int | None = None,
+        text_alias: int | None = None,
+        invariant: str | None = None,
+        expected_beat_range: tuple[int, int] | None = None,
+        actual_beat_aliases: tuple[int, ...] | None = None,
+        segment_alias: int | None = None,
+        scene_alias: int | None = None,
+        page_number: int | None = None,
+        actual: str | None = None,
+        subject_alias: int | None = None,
+        target_alias: int | None = None,
+        expected_relationship: str | None = None,
+        actual_relationship: str | None = None,
     ) -> None:
         super().__init__(validation_class)
         self.validation_class = validation_class
         # Local, unit-scoped event anchors for safe user-facing findings.
         self.event_ids = event_ids
+        self.schema_name = schema_name
+        self.field_path = field_path
+        self.error_category = error_category
+        self.expected = expected
+        # Structural locators only: no text, prompt text, or raw reply content.
+        self.panel_index = panel_index
+        self.region_ordinal = region_ordinal
+        self.text_alias = text_alias
+        # Stable invariant and alias-level evidence. These are one-based
+        # page-local references, never source text or provider payloads.
+        self.invariant = invariant
+        self.expected_beat_range = expected_beat_range
+        self.actual_beat_aliases = actual_beat_aliases
+        self.segment_alias = segment_alias
+        self.scene_alias = scene_alias
+        self.page_number = page_number
+        # ``actual`` is restricted to domain enum spellings or stable codes,
+        # never free text from a provider reply. Relationship strings are
+        # likewise assembled only from aliases and domain enum spellings.
+        self.actual = actual
+        self.subject_alias = subject_alias
+        self.target_alias = target_alias
+        self.expected_relationship = expected_relationship
+        self.actual_relationship = actual_relationship
+
+
+def stage_validation_error_from_pydantic(
+    error: PydanticValidationError,
+    *,
+    schema_name: str,
+) -> StageValidationError:
+    """Map a Pydantic validation failure onto safe, bounded diagnostics.
+
+    Only the location, the stable Pydantic error code, and whitelisted
+    constraint metadata are retained. ``include_input=False`` guarantees that
+    the rejected value itself cannot leak into logs or persisted findings.
+    """
+
+    details = error.errors(include_url=False, include_context=True, include_input=False)
+    first = details[0] if details else None
+    error_type = str(first.get("type", "invalid")) if first is not None else "invalid"
+    location = first.get("loc", ()) if first is not None else ()
+    raw_context = first.get("ctx", {}) if first is not None else {}
+    expected = _expected_constraint(
+        error_type,
+        raw_context if isinstance(raw_context, dict) else {},
+    )
+    return StageValidationError(
+        "schema_mismatch",
+        schema_name=schema_name,
+        field_path=_safe_field_path(location),
+        error_category=_safe_error_category(error_type),
+        expected=expected,
+    )
+
+
+def _safe_field_path(location: object) -> str:
+    if not isinstance(location, (list, tuple)) or not location:
+        return "<root>"
+    return ".".join(str(part) for part in location)
+
+
+def _safe_error_category(error_type: str) -> str:
+    if error_type == "missing":
+        return "missing"
+    if error_type == "extra_forbidden":
+        return "unexpected_field"
+    if error_type in {"literal_error", "enum"}:
+        return "enum"
+    if error_type == "value_error":
+        return "invariant"
+    if error_type in {
+        "greater_than",
+        "greater_than_equal",
+        "less_than",
+        "less_than_equal",
+        "multiple_of",
+        "too_long",
+        "too_short",
+        "string_too_long",
+        "string_too_short",
+        "string_pattern_mismatch",
+    }:
+        return "constraint"
+    if error_type.endswith("_type") or "parsing" in error_type or error_type == "none_required":
+        return "type"
+    return "invalid"
+
+
+def _expected_constraint(error_type: str, context: Mapping[str, object]) -> str:
+    if error_type == "missing":
+        return "required field"
+    if error_type == "extra_forbidden":
+        return "no additional properties"
+    if error_type in {"literal_error", "enum"}:
+        expected = context.get("expected")
+        if isinstance(expected, str) and expected:
+            return expected
+        return "one of the allowed values"
+    if error_type in {"greater_than_equal", "greater_than"}:
+        boundary = context.get("ge", context.get("gt"))
+        return f">= {boundary}" if error_type == "greater_than_equal" else f"> {boundary}"
+    if error_type in {"less_than_equal", "less_than"}:
+        boundary = context.get("le", context.get("lt"))
+        return f"<= {boundary}" if error_type == "less_than_equal" else f"< {boundary}"
+    if error_type == "too_short":
+        limit = context.get("min_length")
+        return f"at least {limit} items"
+    if error_type == "too_long":
+        limit = context.get("max_length")
+        return f"at most {limit} items"
+    if error_type == "string_too_short":
+        limit = context.get("min_length")
+        return f"at least {limit} characters"
+    if error_type == "string_too_long":
+        limit = context.get("max_length")
+        return f"at most {limit} characters"
+    if error_type == "value_error":
+        detail = context.get("error")
+        text = str(detail) if detail is not None else ""
+        # Domain validators use stable ``scope: reason`` codes. Anything else
+        # is treated as opaque so a third-party message cannot become a finding.
+        if 0 < len(text) <= 96 and all(
+            character.isalnum() or character in ":_ -" for character in text
+        ):
+            return text
+        return "invariant constraint"
+    return {
+        "int_type": "integer",
+        "int_parsing": "integer",
+        "int_from_float": "integer",
+        "string_type": "string",
+        "string_unicode": "string",
+        "bool_type": "boolean",
+        "bool_parsing": "boolean",
+        "tuple_type": "array",
+        "list_type": "array",
+        "dict_type": "object",
+        "model_type": "object",
+        "model_attributes_type": "object",
+        "none_required": "null",
+    }.get(error_type, error_type)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,4 +644,5 @@ __all__ = [
     "estimate_input_tokens",
     "render_messages",
     "spec_for",
+    "stage_validation_error_from_pydantic",
 ]

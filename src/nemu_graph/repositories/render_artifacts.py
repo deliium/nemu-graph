@@ -352,7 +352,11 @@ class FilesystemRenderArtifactStore:
             seed=params.seed,
             width=params.width,
             height=params.height,
+            denoise_permille=params.denoise_permille,
             references=job.references,
+            composition_id=provenance.composition_id,
+            composition_guide_sha256=provenance.composition_guide_sha256,
+            composition_plan_sha256=provenance.composition_plan_sha256,
             png_sha256=_sha256(sanitized),
             response_sha256=response_sha256,
             media_id=_sha256(sanitized),
@@ -413,6 +417,9 @@ class FilesystemRenderArtifactStore:
             or manifest.brief_id != provenance.brief_id
             or manifest.brief_version != provenance.brief_version
             or manifest.sheet != provenance.sheet
+            or manifest.composition_id != provenance.composition_id
+            or manifest.composition_guide_sha256 != provenance.composition_guide_sha256
+            or manifest.composition_plan_sha256 != provenance.composition_plan_sha256
         ):
             raise StorageError("render manifest does not match its draft")
         if (
@@ -423,6 +430,7 @@ class FilesystemRenderArtifactStore:
             or manifest.seed != job.parameters.seed
             or manifest.width != job.parameters.width
             or manifest.height != job.parameters.height
+            or manifest.denoise_permille != job.parameters.denoise_permille
             or manifest.references != job.references
         ):
             raise StorageError("render manifest parameters are inconsistent")

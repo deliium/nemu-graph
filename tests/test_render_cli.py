@@ -8,8 +8,9 @@ import json
 import time
 from dataclasses import replace
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid5
 
+import httpx
 import pytest
 import support
 from test_concept_planning import evidence as evidence  # noqa: F401
@@ -121,6 +122,31 @@ def test_panel_render_publishes_a_verified_immutable_draft(panel_source) -> None
     assert media.startswith(b"\x89PNG")
     assert _tree_digest(root, "pages/exported") == before_svg
     assert _tree_digest(root, "scripts") == before_dialogue
+
+
+def test_manga_storyboard_recipe_uses_the_existing_publish_flow(panel_source) -> None:
+    root = panel_source["root"]
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111140")
+    options = replace(
+        _panel_options(panel_source, draft_id),
+        recipe_id="manga-storyboard-v1",
+    )
+    backend = _fake(support.make_png(64, 64))
+    result = render_start(root, options, _settings(), backend=backend)
+    assert result.job.state == "published"
+    assert result.manifest is not None
+    assert result.job.parameters.recipe_id == "manga-storyboard-v1"
+    prepared = backend.preflight_inputs[0]
+    assert prepared.parameters.recipe_id == "manga-storyboard-v1"
+    assert prepared.parameters.model == "model.safetensors"
+    assert "monochrome manga" in prepared.positive
+    assert "photorealistic" in prepared.negative
+    assert backend.calls == {
+        "preflight": 1,
+        "submit": 1,
+        "observe": 3,
+        "fetch_output": 1,
+    }
 
 
 def test_completed_replay_needs_no_live_backend_or_settings(panel_source) -> None:
@@ -446,6 +472,80 @@ def test_uncertain_submit_is_never_resent_on_resume(panel_source) -> None:
     assert second.job.state == "dispatching"
     assert resumed_backend.calls.get("submit", 0) == 0
     assert resumed_backend.calls.get("preflight", 0) == 0
+
+
+def test_built_client_dispatches_and_closes_on_one_event_loop(panel_source, monkeypatch) -> None:
+    from test_comfyui_backend import Server
+
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111130")
+    namespace = UUID("6f9619ff-8b86-d011-b42d-00cf4fc964ff")
+    prompt_id = uuid5(namespace, f"nemu-render-prompt:{draft_id}")
+    server = Server()
+    server.version = "0.15.0"
+    server.history = {
+        "status": {"status_str": "success", "completed": True},
+        "outputs": {
+            "7": {
+                "images": [
+                    {
+                        "filename": f"{prompt_id}_00001_.png",
+                        "subfolder": "nemu",
+                        "type": "output",
+                    }
+                ]
+            }
+        },
+    }
+    transport = httpx.MockTransport(server.handler)
+    loops: dict[str, int] = {}
+    real_client = httpx.AsyncClient
+
+    class RecordingClient(real_client):  # type: ignore[misc, valid-type]
+        async def get(self, *args: object, **kwargs: object) -> httpx.Response:
+            loops.setdefault("dispatch", id(asyncio.get_running_loop()))
+            return await super().get(*args, **kwargs)
+
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            loops.setdefault("dispatch", id(asyncio.get_running_loop()))
+            return await super().post(*args, **kwargs)
+
+        async def aclose(self) -> None:
+            loops["cleanup"] = id(asyncio.get_running_loop())
+            await super().aclose()
+
+    def factory(*args: object, **kwargs: object) -> RecordingClient:
+        kwargs["transport"] = transport
+        return RecordingClient(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    result = render_start(panel_source["root"], _panel_options(panel_source, draft_id), _settings())
+
+    assert result.job.state == "published"
+    assert loops["dispatch"] == loops["cleanup"]
+
+
+def test_client_cleanup_error_does_not_mask_the_original_failure(panel_source, monkeypatch) -> None:
+    from test_comfyui_backend import Server
+
+    draft_id = UUID("11111111-aaaa-4aaa-8aaa-111111111131")
+    server = Server()
+    server.version = "9.9.9"
+    transport = httpx.MockTransport(server.handler)
+    real_client = httpx.AsyncClient
+
+    class FailingCloseClient(real_client):  # type: ignore[misc, valid-type]
+        async def aclose(self) -> None:
+            raise RuntimeError("cleanup must not escape")
+
+    def factory(*args: object, **kwargs: object) -> FailingCloseClient:
+        kwargs["transport"] = transport
+        return FailingCloseClient(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    with pytest.raises(RenderUnavailableError) as caught:
+        render_start(panel_source["root"], _panel_options(panel_source, draft_id), _settings())
+
+    assert "cleanup must not escape" not in str(caught.value)
 
 
 def test_concept_regeneration_uses_a_new_draft(tmp_path: Path) -> None:

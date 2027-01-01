@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from nemu_graph.domain.story_plan import Emphasis, RequirementKind
 from nemu_graph.domain.values import DomainModel, NonBlankText
@@ -24,6 +25,8 @@ LocalEventId = Annotated[int, Field(strict=True, ge=1)]
 PacingWeight = Annotated[int, Field(strict=True, ge=1, le=3)]
 LabelText = Annotated[NonBlankText, Field(max_length=120)]
 CatalogRef = Annotated[NonBlankText, Field(max_length=200)]
+DialogueId = Annotated[str, Field(pattern=r"^d[0-9]{4}$")]
+DialogueReference = LocalEventId | DialogueId
 
 ADVISORY_CODES = frozenset({"unsupported_assumption", "ambiguous_dialogue", "reveal_not_placed"})
 SPEECH_EVIDENCE_CODES = frozenset({"unsupported_assumption", "ambiguous_dialogue"})
@@ -53,10 +56,20 @@ class SegmentationDecisionV1(DomainModel):
 
 class BeatDraft(DomainModel):
     event_ids: tuple[LocalEventId, ...] = Field(min_length=1)
+    dialogue_ids: tuple[DialogueReference, ...] = Field(
+        default=(),
+        validation_alias=AliasChoices("dialogue_ids", "dialogue_event_ids"),
+    )
     emphasis: Emphasis = "normal"
     pacing_weight: PacingWeight = 2
     break_after: bool = False
     reveal_at_start: bool = False
+
+    @property
+    def dialogue_event_ids(self) -> tuple[DialogueReference, ...]:
+        """Read-compatible alias for callers that use the event-id spelling."""
+
+        return self.dialogue_ids
 
 
 class MentionDraft(DomainModel):
@@ -71,18 +84,28 @@ class ScenePlanDraftV1(DomainModel):
     beats: tuple[BeatDraft, ...] = Field(min_length=1)
     mentions: tuple[MentionDraft, ...] = ()
     speech_event_ids: tuple[LocalEventId, ...] = ()
-    # Replacement prose is never accepted; the field exists so the validator can
-    # report a stable ``dialogue_rewrite`` class instead of a generic schema error.
-    dialogue: str | None = None
-    rewritten_dialogue: str | None = None
+    # Replacement prose is never accepted; the fields stay hidden from the
+    # advertised schema so a model is not invited to reproduce dialogue text.
+    dialogue: Annotated[str | None, SkipJsonSchema()] = None
+    rewritten_dialogue: Annotated[str | None, SkipJsonSchema()] = None
 
 
 class BeatDecision(DomainModel):
     local_event_ids: tuple[LocalEventId, ...] = Field(min_length=1)
+    dialogue_ids: tuple[DialogueReference, ...] = Field(
+        default=(),
+        validation_alias=AliasChoices("dialogue_ids", "dialogue_event_ids"),
+    )
     emphasis: Emphasis = "normal"
     pacing_weight: PacingWeight = 2
     break_after: bool = False
     reveal_at_start: bool = False
+
+    @property
+    def dialogue_event_ids(self) -> tuple[DialogueReference, ...]:
+        """Read-compatible alias for callers that use the event-id spelling."""
+
+        return self.dialogue_ids
 
 
 class MentionClaim(DomainModel):
@@ -129,6 +152,90 @@ def _event_table(stage_input: StageInput) -> list[dict[str, object]]:
     return table
 
 
+def _dialogue_index(
+    events: list[dict[str, object]],
+) -> tuple[dict[str, int], dict[int, str]]:
+    """Map stable dialogue ids to local events and back without storing text."""
+
+    by_id: dict[str, int] = {}
+    by_local: dict[int, str] = {}
+    for event in events:
+        raw_id = event.get("event_id")
+        if type(raw_id) is not int:
+            raise StageValidationError("schema_mismatch")
+        if str(event.get("kind", "opaque")) != "dialogue":
+            continue
+        raw_dialogue_id = event.get("dialogue_id")
+        if not isinstance(raw_dialogue_id, str):
+            raise StageValidationError("schema_mismatch")
+        if raw_dialogue_id in by_id:
+            raise StageValidationError("schema_mismatch")
+        by_id[raw_dialogue_id] = raw_id
+        by_local[raw_id] = raw_dialogue_id
+    return by_id, by_local
+
+
+def _resolve_dialogue_reference(
+    reference: DialogueReference,
+    *,
+    kinds: dict[int, str],
+    by_id: dict[str, int],
+    by_local: dict[int, str],
+) -> tuple[int, str]:
+    if isinstance(reference, int):
+        if reference not in kinds:
+            raise StageValidationError("unknown_dialogue_reference")
+        stable = by_local.get(reference)
+        if stable is None:
+            raise StageValidationError("invalid_dialogue_reference", event_ids=(reference,))
+        return reference, stable
+    local = by_id.get(reference)
+    if local is None:
+        raise StageValidationError("unknown_dialogue_reference")
+    return local, reference
+
+
+def _validate_dialogue_assignment(
+    beat_event_ids: list[tuple[int, ...]],
+    beat_dialogue_refs: list[tuple[DialogueReference, ...]],
+    *,
+    kinds: dict[int, str],
+    by_id: dict[str, int],
+    by_local: dict[int, str],
+) -> list[tuple[str, ...]]:
+    """Validate selection, ownership, order, coverage, and uniqueness."""
+
+    seen: set[int] = set()
+    previous_global = -1
+    resolved: list[tuple[str, ...]] = []
+    for ids, references in zip(beat_event_ids, beat_dialogue_refs, strict=True):
+        owned = set(ids)
+        previous_local = -1
+        stable_refs: list[str] = []
+        for reference in references:
+            local, stable = _resolve_dialogue_reference(
+                reference,
+                kinds=kinds,
+                by_id=by_id,
+                by_local=by_local,
+            )
+            if local in seen:
+                raise StageValidationError("duplicate_dialogue_reference", event_ids=(local,))
+            if local not in owned:
+                raise StageValidationError("invalid_dialogue_reference", event_ids=(local,))
+            if local < previous_local or local < previous_global:
+                raise StageValidationError("reordered_dialogue", event_ids=(local,))
+            previous_local = local
+            previous_global = local
+            seen.add(local)
+            stable_refs.append(stable)
+        resolved.append(tuple(stable_refs))
+    missing = set(by_local) - seen
+    if missing:
+        raise StageValidationError("dropped_dialogue", event_ids=tuple(sorted(missing)))
+    return resolved
+
+
 def _normalize_segmentation(draft: object, stage_input: StageInput) -> SegmentationDecisionV1:
     parsed = draft if isinstance(draft, SegmentationDraftV1) else None
     if parsed is None:
@@ -171,9 +278,11 @@ def _normalize_scene(draft: object, stage_input: StageInput) -> SceneDecisionV1:
             raise StageValidationError("schema_mismatch")
         kinds[raw_id] = str(event.get("kind", "opaque"))
     dialogue_ids = {event_id for event_id, kind in kinds.items() if kind == "dialogue"}
+    by_dialogue_id, by_local_id = _dialogue_index(events)
 
     expected = 1
-    beats: list[BeatDecision] = []
+    beat_event_ids: list[tuple[int, ...]] = []
+    beat_dialogue_refs: list[tuple[DialogueReference, ...]] = []
     for beat_item in parsed.beats:
         ids = list(beat_item.event_ids)
         if ids[0] != expected:
@@ -201,15 +310,8 @@ def _normalize_scene(draft: object, stage_input: StageInput) -> SceneDecisionV1:
         if ids[-1] > count:
             raise StageValidationError("unknown_event_reference", event_ids=(ids[-1],))
         expected = ids[-1] + 1
-        beats.append(
-            BeatDecision(
-                local_event_ids=tuple(ids),
-                emphasis=beat_item.emphasis,
-                pacing_weight=beat_item.pacing_weight,
-                break_after=beat_item.break_after,
-                reveal_at_start=beat_item.reveal_at_start,
-            )
-        )
+        beat_event_ids.append(tuple(ids))
+        beat_dialogue_refs.append(tuple(beat_item.dialogue_ids))
     if expected != count + 1:
         missing = set(range(expected, count + 1))
         if missing & dialogue_ids:
@@ -217,6 +319,27 @@ def _normalize_scene(draft: object, stage_input: StageInput) -> SceneDecisionV1:
                 "dropped_dialogue", event_ids=tuple(sorted(missing & dialogue_ids))
             )
         raise StageValidationError("missing_event", event_ids=tuple(sorted(missing)))
+
+    resolved_dialogue_refs = _validate_dialogue_assignment(
+        beat_event_ids,
+        beat_dialogue_refs,
+        kinds=kinds,
+        by_id=by_dialogue_id,
+        by_local=by_local_id,
+    )
+    beats = [
+        BeatDecision(
+            local_event_ids=ids,
+            dialogue_ids=references,
+            emphasis=beat_item.emphasis,
+            pacing_weight=beat_item.pacing_weight,
+            break_after=beat_item.break_after,
+            reveal_at_start=beat_item.reveal_at_start,
+        )
+        for beat_item, ids, references in zip(
+            parsed.beats, beat_event_ids, resolved_dialogue_refs, strict=True
+        )
+    ]
 
     facts = _facts(stage_input)
     mentions: list[MentionClaim] = []
@@ -332,8 +455,10 @@ def _validate_normalized_scene(output: BaseModel, stage_input: StageInput) -> No
             raise StageValidationError("schema_mismatch")
         kinds[raw_id] = str(event.get("kind", "opaque"))
     dialogue_ids = {event_id for event_id, kind in kinds.items() if kind == "dialogue"}
+    by_dialogue_id, by_local_id = _dialogue_index(events)
 
     expected = 1
+    beat_event_ids: list[tuple[int, ...]] = []
     for beat in output.beats:
         ids = list(beat.local_event_ids)
         if not ids or ids[0] != expected:
@@ -344,6 +469,7 @@ def _validate_normalized_scene(output: BaseModel, stage_input: StageInput) -> No
         if ids[-1] > count:
             raise StageValidationError("unknown_event_reference", event_ids=(ids[-1],))
         expected = ids[-1] + 1
+        beat_event_ids.append(tuple(ids))
     if expected != count + 1:
         missing = set(range(expected, count + 1))
         if missing & dialogue_ids:
@@ -351,6 +477,14 @@ def _validate_normalized_scene(output: BaseModel, stage_input: StageInput) -> No
                 "dropped_dialogue", event_ids=tuple(sorted(missing & dialogue_ids))
             )
         raise StageValidationError("missing_event", event_ids=tuple(sorted(missing)))
+
+    _validate_dialogue_assignment(
+        beat_event_ids,
+        [tuple(beat.dialogue_ids) for beat in output.beats],
+        kinds=kinds,
+        by_id=by_dialogue_id,
+        by_local=by_local_id,
+    )
 
     facts = _facts(stage_input)
     for mention in output.mentions:
@@ -383,9 +517,11 @@ _SEGMENTATION_PROMPT = (
 _SCENE_PROMPT = (
     "You plan one bounded manga scene as ordered beats. Return exactly one JSON "
     "object. Beats must partition every supplied event_id exactly once in source "
-    "order. Never rewrite or add dialogue. Claim a character, location, prop, or "
-    "style only when the label appears literally in the cited events or matches a "
-    "supplied pinned fact id and version."
+    "order. Assign each supplied dialogue_id to exactly one beat that owns its "
+    "event, in source order; a beat may own several dialogue_ids. Never emit "
+    "dialogue text. Claim a character, location, prop, or style only when the "
+    "label appears literally in the cited events or matches a supplied pinned "
+    "fact id and version."
 )
 
 
@@ -421,6 +557,8 @@ __all__ = [
     "AdvisoryCode",
     "BeatDecision",
     "BeatDraft",
+    "DialogueId",
+    "DialogueReference",
     "MentionClaim",
     "MentionDraft",
     "SCENE_PLAN_SPEC",

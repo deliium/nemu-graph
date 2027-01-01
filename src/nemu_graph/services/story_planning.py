@@ -85,6 +85,8 @@ def _event_payload(event: SourceEvent) -> dict[str, object]:
     }
     if event.speaker is not None:
         payload["speaker"] = event.speaker
+    if event.dialogue_id is not None:
+        payload["dialogue_id"] = event.dialogue_id
     return payload
 
 

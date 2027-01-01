@@ -1206,9 +1206,11 @@ def story_plan_reply_factory(request, execution):
         text = "\n".join(str(event["text"]) for event in events)
         beats = []
         for position, event in enumerate(events):
+            dialogue_id = event.get("dialogue_id")
             beats.append(
                 {
                     "event_ids": [event["event_id"]],
+                    "dialogue_ids": [dialogue_id] if isinstance(dialogue_id, str) else [],
                     "emphasis": "high" if position == 0 else "normal",
                     "pacing_weight": 1,
                     "reveal_at_start": position == 1,
@@ -1321,7 +1323,12 @@ CONTINUITY_TEMPLATE = FIXTURES_V2.parent / "chapter-continuity.json"
 
 
 def publish_story_plan_fixture(
-    tmp_path: Path, fixture: str = "chapter-story-plan.md", *, published_project=None
+    tmp_path: Path,
+    fixture: str = "chapter-story-plan.md",
+    *,
+    published_project=None,
+    max_pages: int = 4,
+    pacing_weight: int = 1,
 ):
     """Publish the checked-in chapter plan through the real story-plan route."""
 
@@ -1337,7 +1344,17 @@ def publish_story_plan_fixture(
     scripts = workspace.root / "scripts"
     scripts.mkdir(exist_ok=True)
     shutil.copyfile(FIXTURES_V2.parent / fixture, scripts / "chapter.md")
-    provider = FixtureLLMProvider(factory=story_plan_reply_factory)
+
+    def factory(request, execution):
+        result = story_plan_reply_factory(request, execution)
+        if pacing_weight == 1:
+            return result
+        body = json.loads(result.text)
+        for beat in body.get("beats", []):
+            beat["pacing_weight"] = pacing_weight
+        return story_plan_llm_result(body)
+
+    provider = FixtureLLMProvider(factory=factory)
     service = open_workflow_service(
         workspace.root,
         provider_factory=lambda: provider,
@@ -1349,7 +1366,7 @@ def publish_story_plan_fixture(
         chapter_id=CHAPTER_ID,
         revision_id=revision_id,
         generation_mode="story-plan",
-        story_options=StoryPlanOptions(max_pages=4),
+        story_options=StoryPlanOptions(max_pages=max_pages),
     )
     status = service.start(request, script_path="scripts/chapter.md")
     assert status.status == "completed"
@@ -1439,9 +1456,9 @@ def direction_reply_for_payload(
         allocations = [text for text in texts if text["e"] in events and text["a"] not in consumed]
         for text in allocations:
             consumed.add(text["a"])
-        regions = [["f", "u"]]
-        for text in allocations:
-            regions.append([text["k"], "a"])
+        # Placement advice follows the derived region order: visual focus first,
+        # then the panel's text lines in source order.
+        regions = ["u", *(["a"] * len(allocations))]
         segment = segments_by_beat[group[0]][0]
         subject_aliases = list(segment["u"])
         blocking = []
@@ -1474,7 +1491,6 @@ def direction_reply_for_payload(
         panels.append(
             {
                 "b": group,
-                "s": segment["a"],
                 "r": "story",
                 "f": "medium" if index % 2 == 0 else "wide",
                 "a": "eye_level" if index % 2 == 0 else "low",
@@ -1487,8 +1503,6 @@ def direction_reply_for_payload(
                 "t": incoming,
                 "i": axis,
                 "o": ("hold" if index == len(groups) - 1 and page_number < page_count else "none"),
-                "v": "reveal" if index == 0 and reveal_event_ids else "none",
-                "l": [[text["a"], position + 2] for position, text in enumerate(allocations)],
                 "g": regions,
             }
         )
@@ -1497,7 +1511,6 @@ def direction_reply_for_payload(
             1,
             {
                 "b": [groups[0][-1]],
-                "s": segments_by_beat[groups[0][-1]][0]["a"],
                 "r": "reaction",
                 "f": "close",
                 "a": "high",
@@ -1510,9 +1523,7 @@ def direction_reply_for_payload(
                 "t": "moment",
                 "i": "neutral",
                 "o": "none",
-                "v": "none",
-                "l": [],
-                "g": [["f", "a"]],
+                "g": [],
             },
         )
     return {"schema_version": 1, "b": panels}
@@ -1523,6 +1534,8 @@ def publish_direction_context_fixture(
     fixture: str = "chapter-story-plan.md",
     *,
     published_project=None,
+    max_pages: int = 4,
+    pacing_weight: int = 1,
 ):
     """Publish plan and continuity fixtures through the real verified routes."""
 
@@ -1540,7 +1553,11 @@ def publish_direction_context_fixture(
     )
 
     workspace, revision_id, plan_result, plan_run_id = publish_story_plan_fixture(
-        tmp_path, fixture, published_project=published_project
+        tmp_path,
+        fixture,
+        published_project=published_project,
+        max_pages=max_pages,
+        pacing_weight=pacing_weight,
     )
     document = materialize_continuity_document(
         continuity_template(), plan_result.plan, plan_result.plan_id
@@ -1759,10 +1776,19 @@ class FakeRenderJobBackend:
             height=prepared.parameters.height,
             output_prefix=f"nemu/{prompt_id}",
             reference_names={
-                f"{item.asset.id}@{item.asset.version}": f"nemu-references/{prompt_id}/"
-                f"{item.sha256}.png"
+                key: f"nemu-references/{prompt_id}/{item.sha256}.png"
                 for item in prepared.references
+                for key in (
+                    f"{item.asset.id}@{item.asset.version}",
+                    str(item.asset.id),
+                    f"role:{item.role}",
+                )
             },
+            denoise=(
+                None
+                if prepared.parameters.denoise_permille is None
+                else prepared.parameters.denoise_permille / 1000.0
+            ),
         )
         digest = hashlib.sha256(canonical_workflow(graph)).hexdigest()
         return RenderPreflight(

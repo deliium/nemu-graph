@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1248" height="1848" viewBox="-24 -24 1248 1848" xml:lang="ja" id="page-af75d53d-791d-52f8-bb28-0f8629121c9e">
+<clipPath id="clip-8a307210-a8f5-5b36-a1f8-3896826d34c9"><rect x="96" y="96" width="1008" height="1608"/></clipPath>
+<rect x="-24" y="-24" width="1248" height="1848" fill="#ffffff"/>
+<g id="panel-8a307210-a8f5-5b36-a1f8-3896826d34c9" data-rtl-ordinal="1" clip-path="url(#clip-8a307210-a8f5-5b36-a1f8-3896826d34c9)">
+<rect x="97" y="97" width="1006" height="1606" fill="#ffffff" stroke="#000000" stroke-width="2"/>
+<rect x="109" y="157" width="982" height="1534" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="110" y="158" width="980" height="1532" fill="none" stroke="#000000" stroke-width="2" stroke-dasharray="8 6"/>
+<g>
+<text x="110" y="124" font-size="16" fill="#000000">wide</text>
+<text x="110" y="142" font-size="16" fill="#000000">high</text>
+</g>
+</g>
+</svg>

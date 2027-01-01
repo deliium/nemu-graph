@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid5
 
 from pydantic import TypeAdapter
@@ -484,7 +484,7 @@ class LocalApiCommands:
         edit: Any = None
         if command.edit is not None:
             try:
-                edit = TypeAdapter(RevisionEditV1).validate_python(command.edit)
+                edit = TypeAdapter(cast(Any, RevisionEditV1)).validate_python(command.edit)
             except ValueError:
                 raise InvalidDataError("review edit is invalid") from None
         native = RevisionDecisionV1(

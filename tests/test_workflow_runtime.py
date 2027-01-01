@@ -413,9 +413,29 @@ def test_cold_resume_rejects_provider_policy_drift_before_dispatch(tmp_path: Pat
     stored = policy_from_settings(load_settings(), backend="deepseek")
     request = StructuredLLMRequest(
         messages=(ChatMessage(role="user", content="bounded"),),
-        model="deepseek-chat",
+        model="deepseek-flash",
         max_output_tokens=64,
     )
     provider = _LazyProvider(env_file, None, "deepseek", stored)
     with pytest.raises(GenerationConfigError):
         provider.generate_structured(request, ExecutionControl())
+
+
+def test_policy_from_settings_binds_thinking_and_stage_output_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemu_graph.settings import load_settings
+    from nemu_graph.transport.workflow_runtime import policy_from_settings
+
+    monkeypatch.setenv("NEMU_DEEPSEEK_THINKING_MODE", "enabled")
+    monkeypatch.setenv(
+        "NEMU_GENERATION_STAGE_OUTPUT_TOKEN_CEILINGS",
+        '{"narrative_plan":8192,"continuity":512}',
+    )
+
+    policy = policy_from_settings(load_settings(), backend="deepseek")
+
+    assert policy.thinking_mode == "enabled"
+    assert policy.output_token_limit("narrative_plan") == 8192
+    assert policy.output_token_limit("continuity") == 512
+    assert policy.output_token_limit("unknown") == policy.output_token_ceiling

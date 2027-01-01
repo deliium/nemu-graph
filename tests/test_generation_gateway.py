@@ -27,6 +27,7 @@ from nemu_graph.generation.models import (
 )
 from nemu_graph.generation.stages import (
     CONTINUITY_SPEC,
+    NARRATIVE_PLAN_SPEC,
     SCRIPT_PARSE_SPEC,
     StageInput,
 )
@@ -291,15 +292,89 @@ def test_persistent_invalid_output_exhausts_the_repair_budget() -> None:
     assert [record.outcome for record in store.attempts("e" * 64)] == ["invalid", "invalid"]
 
 
-def test_truncated_reply_consumes_repair_credit() -> None:
+def test_finish_reason_length_is_not_retried_into_the_same_limit() -> None:
     store = MemoryGenerationStore()
-    long_reply = replace(_valid_script(), finish_reason="length")
-    provider = FixtureLLMProvider([long_reply, _valid_script()])
+    truncated = replace(
+        _valid_script(),
+        text='{"schema_version":1,"scenes":[',
+        finish_reason="length",
+        usage=TokenUsage(input_tokens=100, output_tokens=256),
+    )
+    provider = FixtureLLMProvider([truncated, _valid_script()])
+
+    with pytest.raises(StructuredOutputExhaustedError) as excinfo:
+        _gateway(store, provider).generate(_context())
+
+    assert provider.call_count == 1
+    assert [record.outcome for record in store.attempts("e" * 64)] == ["invalid"]
+    assert store.attempts("e" * 64)[0].error_code == "output_truncated"
+    assert store.results == {}
+    assert excinfo.value.findings == ({"code": "output_truncated", "local_event_ids": []},)
+
+
+def test_truncated_json_with_stop_reason_consumes_repair_credit() -> None:
+    store = MemoryGenerationStore()
+    malformed = replace(
+        _valid_script(),
+        text='{"schema_version":1,"scenes":[',
+        finish_reason="stop",
+    )
+    provider = FixtureLLMProvider([malformed, _valid_script()])
 
     outcome = _gateway(store, provider).generate(_context())
 
     assert outcome.disposition == "completed"
+    assert provider.call_count == 2
     assert [record.outcome for record in store.attempts("e" * 64)] == ["invalid", "completed"]
+    assert store.attempts("e" * 64)[0].error_code == "invalid_json"
+
+
+def test_large_narrative_plan_uses_its_stage_output_ceiling() -> None:
+    store = MemoryGenerationStore()
+    candidates = tuple(f"s001b{index:03d}" for index in range(1, 65))
+    body = {
+        "schema_version": 1,
+        "beats": [
+            {
+                "candidate_key": candidate,
+                "objective": "x" * 400,
+            }
+            for candidate in candidates
+        ],
+    }
+    provider = FixtureLLMProvider([_reply(body, output_tokens=4096)])
+    policy = _policy(
+        output_token_ceiling=256,
+        stage_output_token_ceilings=(("narrative_plan", 4096),),
+    )
+
+    outcome = _gateway(store, provider, policy).generate(
+        _context(
+            spec=NARRATIVE_PLAN_SPEC,
+            stage_input=_input(upstream_keys=candidates),
+            policy=policy,
+        )
+    )
+
+    assert outcome.disposition == "completed"
+    assert provider.call_count == 1
+    assert provider.requests[0].max_output_tokens == 4096
+    assert len(outcome.output.beats) == 64  # type: ignore[attr-defined]
+    assert store.attempts("e" * 64)[0].reserved_output_tokens == 4096
+
+
+def test_policy_stage_limits_and_thinking_round_trip() -> None:
+    policy = _policy(
+        output_token_ceiling=512,
+        stage_output_token_ceilings=(("narrative_plan", 4096),),
+        thinking_mode="enabled",
+    )
+
+    restored = GenerationPolicy.from_payload(policy.to_payload())
+
+    assert restored == policy
+    assert restored.output_token_limit("narrative_plan") == 4096
+    assert restored.output_token_limit("continuity") == 512
 
 
 def test_rate_limited_then_success_uses_one_throttle_credit() -> None:
@@ -415,8 +490,15 @@ def test_cache_key_mutations_are_independent() -> None:
         compute_cache_key(replace(base, upstream_digests=("a" * 64,))),
         compute_cache_key(replace(base, policy=_policy(model="other-model"))),
         compute_cache_key(replace(base, policy=_policy(output_token_ceiling=512))),
+        compute_cache_key(
+            replace(
+                base,
+                policy=_policy(stage_output_token_ceilings=(("script_parse", 512),)),
+            )
+        ),
+        compute_cache_key(replace(base, policy=_policy(thinking_mode="enabled"))),
     }
-    assert len(keys) == 5
+    assert len(keys) == 7
 
 
 def test_cost_uses_decimal_prices_without_inventing_usage() -> None:

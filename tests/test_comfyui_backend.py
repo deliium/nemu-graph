@@ -27,7 +27,9 @@ from nemu_graph.errors import (
 )
 from nemu_graph.integrations.comfyui import (
     SUPPORTED_COMFYUI_VERSION,
+    SUPPORTED_COMFYUI_VERSIONS,
     ComfyUIRenderBackend,
+    comfyui_capabilities,
 )
 from nemu_graph.repositories.render_recipes import RenderRecipeRepository
 from nemu_graph.repositories.workspace import Workspace
@@ -47,6 +49,8 @@ class Server:
         self.oversize = False
         self.cancel_404 = False
         self.cancel_false = False
+        self.cancel_requests = 0
+        self.drop_node: str | None = None
         self.input_bytes = support.make_png(64, 64, color=(1, 2, 3))
         self.output_bytes = support.make_png(64, 64, color=(4, 5, 6))
         self.existing_inputs: dict[str, bytes] = {}
@@ -65,6 +69,8 @@ class Server:
             if self.oversize:
                 return httpx.Response(200, content=b"x" * (9 * 1024 * 1024))
             class_type = path.split("/")[-1]
+            if class_type == self.drop_node:
+                return httpx.Response(200, json={})
             info = _info(class_type)
             if class_type == "CheckpointLoaderSimple" and self.bad_model:
                 info["input"]["required"]["ckpt_name"] = [["other.safetensors"], {}]
@@ -118,6 +124,7 @@ class Server:
                 200, content=self.output_bytes, headers={"content-type": "image/png"}
             )
         if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            self.cancel_requests += 1
             if self.cancel_404:
                 return httpx.Response(404)
             if self.cancel_false:
@@ -290,6 +297,75 @@ def test_version_mismatch_uploads_and_submits_nothing(tmp_path: Path) -> None:
         try:
             with pytest.raises(RenderUnavailableError):
                 await backend.preflight(_prepared(), recipe, UUID(int=1))
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+    assert server.uploads == []
+    assert server.prompts == []
+
+
+@pytest.mark.parametrize("version", SUPPORTED_COMFYUI_VERSIONS)
+def test_audited_versions_pass_baseline_preflight(tmp_path: Path, version: str) -> None:
+    import asyncio
+
+    server = Server()
+    server.version = version
+    backend, client = _backend(server)
+    recipe, _ = _recipe(tmp_path)
+
+    async def scenario():
+        try:
+            profile = comfyui_capabilities(version)
+            assert profile.version == version
+            preflight = await backend.preflight(
+                _prepared(), recipe, UUID("dddddddd-0000-4000-8000-000000000020")
+            )
+            assert preflight.workflow_sha256
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+    assert server.uploads == []
+    assert server.prompts == []
+
+
+@pytest.mark.parametrize("version", ["0.15.1", "0.46.0", "0.47.1", "1.0.0"])
+def test_unlisted_versions_still_fail_closed(tmp_path: Path, version: str) -> None:
+    import asyncio
+
+    server = Server()
+    server.version = version
+    backend, client = _backend(server)
+    recipe, _ = _recipe(tmp_path)
+
+    async def scenario():
+        try:
+            with pytest.raises(RenderUnavailableError):
+                await backend.preflight(
+                    _prepared(), recipe, UUID("dddddddd-0000-4000-8000-000000000021")
+                )
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_missing_node_capability_still_fails_closed_on_0_15(tmp_path: Path) -> None:
+    import asyncio
+
+    server = Server()
+    server.version = "0.15.0"
+    server.drop_node = "KSampler"
+    backend, client = _backend(server)
+    recipe, _ = _recipe(tmp_path)
+
+    async def scenario():
+        try:
+            with pytest.raises(RenderUnavailableError):
+                await backend.preflight(
+                    _prepared(), recipe, UUID("dddddddd-0000-4000-8000-000000000022")
+                )
         finally:
             await client.aclose()
 
@@ -525,6 +601,24 @@ def test_cancel_false_is_not_acknowledged(tmp_path: Path) -> None:
             await client.aclose()
 
     asyncio.run(scenario())
+
+
+def test_0_15_cancel_fails_closed_without_the_targeted_route(tmp_path: Path) -> None:
+    import asyncio
+
+    server = Server()
+    server.version = "0.15.0"
+    backend, client = _backend(server)
+
+    async def scenario():
+        try:
+            with pytest.raises(RenderCancelUnsupportedError):
+                await backend.cancel(UUID("dddddddd-0000-4000-8000-000000000023"))
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+    assert server.cancel_requests == 0
 
 
 def test_history_output_must_match_the_prompt_and_be_unique(tmp_path: Path) -> None:

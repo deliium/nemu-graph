@@ -356,7 +356,19 @@ def _bind_evidence(
 def concept_policy(policy: GenerationPolicy) -> GenerationPolicy:
     """Bind the concept output ceiling independently of other recipes."""
 
-    return replace(policy, output_token_ceiling=min(policy.output_token_ceiling, 1024))
+    ceiling = min(policy.output_token_ceiling, 1024)
+    stages = tuple(
+        (
+            stage,
+            min(limit, 1024) if stage == "concept_brief" else limit,
+        )
+        for stage, limit in policy.stage_output_token_ceilings
+    )
+    return replace(
+        policy,
+        output_token_ceiling=ceiling,
+        stage_output_token_ceilings=stages,
+    )
 
 
 def concept_binding(request: StartWorkflow, policy: GenerationPolicy) -> GenerationBinding:
